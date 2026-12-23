@@ -114,6 +114,7 @@ public struct AttachedPDFStore: Sendable {
 }
 
 /// Finds the document shown in a window and reads all of it in the background: from its file, from its address when that is a PDF,
+/// from Zotero's library,
 /// from an open PDF file descriptor via `lsof`, or from the text the app offers to accessibility tools.
 /// Nothing is scrolled, clicked or brought to the front.
 public actor PaperFinder {
@@ -135,6 +136,7 @@ public actor PaperFinder {
     private var attachedPapers: [String: Paper] = [:]
     private var attachedOrder: [String] = []
     private let attachedStore: AttachedPDFStore
+    private let zotero = ZoteroLibrary()
 
     public init(attachedStore: AttachedPDFStore = AttachedPDFStore()) {
         self.attachedStore = attachedStore
@@ -197,7 +199,8 @@ public actor PaperFinder {
         }
         let element = Accessible.window(window)
         let windowTitle = element?.title
-        let address = element?.address ?? element?.webArea?.url ?? element?.anyWebURL
+        let safariPDF = element?.safariPDF
+        let address = element?.address ?? (safariPDF == nil ? nil : element?.safariAddress) ?? element?.webArea?.url ?? element?.anyWebURL
         let sourceKey = address?.absoluteString
             ?? (windowTitle.flatMap { $0.isEmpty ? nil : "\(window.app)|\($0)" } ?? "\(window.app)|\(window.id)")
 
@@ -228,13 +231,18 @@ public actor PaperFinder {
         var triedWebPDF = false
         if let onWeb {
             let derived = Self.academicPDFURL(from: onWeb)
-            let pdfURL: URL? = (Self.looksLikePDF(onWeb) || (element?.showsChromePDF == true)) ? onWeb : derived
+            let pdfURL: URL? = (safariPDF != nil || Self.looksLikePDF(onWeb) || (element?.showsChromePDF == true)) ? onWeb : derived
             if let pdfURL {
                 triedWebPDF = true
                 if let paper = await fetched(pdfURL) {
                     return Found(paper: paper, status: .fullPDF, sourceKey: sourceKey)
                 }
             }
+        }
+
+        let inZotero = window.app.hasPrefix("Zotero")
+        if inZotero, let windowTitle, let file = zotero.document(windowTitle: windowTitle), let paper = kept(file: file) {
+            return Found(paper: paper, status: .fullPDF, sourceKey: sourceKey)
         }
 
         if onWeb == nil, let paper = await openPDF(pid: window.pid, windowTitle: windowTitle) {
@@ -251,6 +259,7 @@ public actor PaperFinder {
 
         let reason = triedWebPDF
             ? "The PDF from \(onWeb?.host() ?? window.app) couldn't be fetched (it may require a sign-in) and no text was available, so only the selection was read."
+            : inZotero ? "The PDF shown was not found in Zotero's library, so only the selection was read."
             : "\(window.app) does not expose which document it shows, so only the selection was read."
         return Found(status: .selectionOnly(reason: reason), sourceKey: sourceKey)
     }
@@ -393,9 +402,12 @@ public actor PaperFinder {
                 return String(line.dropFirst())
             }
         guard let url = Self.matchOpenPDF(paths: paths, windowTitle: windowTitle) else { return nil }
+        return kept(file: url)
+    }
+
+    private func kept(file url: URL) -> Paper? {
         let changed = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-        let key = "\(url.standardizedFileURL.path)|\(changed?.timeIntervalSince1970 ?? 0)"
-        return keep(key) { Paper(file: url) }
+        return keep("\(url.standardizedFileURL.path)|\(changed?.timeIntervalSince1970 ?? 0)") { Paper(file: url) }
     }
 
     /// The open PDF that the window names, by its file name or by the title written in it. A program keeps files open that it
@@ -422,17 +434,7 @@ public actor PaperFinder {
             candidates.append(URL(fileURLWithPath: path))
         }
 
-        /// Whether the name stands in the title by itself, so that "main" isn't found in "Domain walls".
-        func named(_ name: String) -> Bool {
-            var from = title.startIndex
-            while let found = title.range(of: name, range: from..<title.endIndex) {
-                let before = found.lowerBound > title.startIndex ? title[title.index(before: found.lowerBound)] : " "
-                let after = found.upperBound < title.endIndex ? title[found.upperBound] : " "
-                if !before.isLetter, !before.isNumber, !after.isLetter, !after.isNumber { return true }
-                from = title.index(after: found.lowerBound)
-            }
-            return false
-        }
+        func named(_ name: String) -> Bool { stands(name, in: title) }
         func longest(_ score: (URL) -> Int) -> URL? {
             candidates.map { ($0, score($0)) }.filter { $0.1 > 0 }.max { $0.1 < $1.1 }?.0
         }
@@ -445,6 +447,18 @@ public actor PaperFinder {
             let written = documentTitle(url)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
             return written.count >= 8 && named(written) ? written.count : 0
         }
+    }
+
+    /// Whether the name stands in the title by itself, so that "main" isn't found in "Domain walls".
+    static func stands(_ name: String, in title: String) -> Bool {
+        var from = title.startIndex
+        while let found = title.range(of: name, range: from..<title.endIndex) {
+            let before = found.lowerBound > title.startIndex ? title[title.index(before: found.lowerBound)] : " "
+            let after = found.upperBound < title.endIndex ? title[found.upperBound] : " "
+            if !before.isLetter, !before.isNumber, !after.isLetter, !after.isNumber { return true }
+            from = title.index(after: found.lowerBound)
+        }
+        return false
     }
 
     /// The PDF at an address the browser already shows, kept in memory only.
@@ -466,7 +480,7 @@ public actor PaperFinder {
         // A browser starts to describe a page only once it is asked, so the first answer may be empty.
         for attempt in 0..<4 {
             if attempt > 0 { try? await Task.sleep(for: .milliseconds(500)) }
-            let pages = (element.webArea ?? element).pages()
+            let pages = (element.safariPDF ?? element.webArea ?? element).pages()
             if pages.reduce(0, { $0 + $1.count }) > 400 { return Paper(title: title, pages: pages, key: key) }
         }
         return nil
@@ -525,6 +539,33 @@ struct Accessible {
         }?.url
     }
 
+    /// Safari's own PDF viewer, when it fills the window. Safari then names no document and has no web page in its tree.
+    /// A PDF inside a web page doesn't count, as the window's address is that page's.
+    var safariPDF: Accessible? {
+        guard string(kAXIdentifierAttribute)?.hasPrefix("SafariWindow") == true,
+              let shown = search(limit: 1500, { $0.role == "AXWebArea" || $0.string(kAXSubroleAttribute) == "AXPDFPluginSubrole" }),
+              shown.role != "AXWebArea" else { return nil }
+        return shown
+    }
+
+    /// What Safari's address field holds. That is the whole address, even while the field shows only the site's name.
+    var safariAddress: URL? {
+        search(limit: 1500) { $0.string(kAXIdentifierAttribute) == "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD" }?
+            .string(kAXValueAttribute).flatMap(Self.fullAddress)
+    }
+
+    /// The address in `text`, unless it is a search or a half-typed address.
+    static func fullAddress(_ text: String) -> URL? {
+        guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)), let scheme = url.scheme?.lowercased() else { return nil }
+        if scheme == "file" { return url.path.count > 1 ? url : nil }
+        return ["http", "https"].contains(scheme) && url.host()?.isEmpty == false ? url : nil
+    }
+
+    /// Whether an element with this role and these names is a page of a PDF: Safari gives pages a role, Chrome a name.
+    static func isPage(role: String?, names: [String?]) -> Bool {
+        role == "AXPage" || names.contains { $0?.range(of: #"^Page \d+$"#, options: .regularExpression) != nil }
+    }
+
     /// Whether Chrome's own PDF viewer is in this window.
     var showsChromePDF: Bool { search(limit: 1500) { $0.role == "AXWebArea" && $0.url?.host() == "mhjfbmdgcfjbbpaeojofohoefgiehjai" } != nil }
 
@@ -554,9 +595,7 @@ struct Accessible {
                 if let text = values[1] as? String, !text.isEmpty { pages[pages.count - 1].append(text) }
                 return
             }
-            for name in [values[2], values[3]] {
-                if let name = name as? String, name.range(of: #"^Page \d+$"#, options: .regularExpression) != nil, !pages[pages.count - 1].isEmpty { pages.append([]) }
-            }
+            if Self.isPage(role: values[0] as? String, names: [values[2] as? String, values[3] as? String]), !pages[pages.count - 1].isEmpty { pages.append([]) }
             for child in values[4] as? [AXUIElement] ?? [] { visit(child, depth: depth + 1) }
         }
         visit(element, depth: 0)

@@ -157,6 +157,17 @@ final class QuodCoreTests: XCTestCase {
         XCTAssertTrue(PaperFinder.looksLikePDF(URL(string: "https://x.org/a/B.PDF?download=1")!))
         XCTAssertFalse(PaperFinder.looksLikePDF(URL(string: "https://arxiv.org/abs/1234.5678")!))
     }
+
+    func testSafariAddressFieldAndPages() {
+        XCTAssertEqual(Accessible.fullAddress("https://arxiv.org/pdf/1234.5678v1")?.absoluteString, "https://arxiv.org/pdf/1234.5678v1")
+        XCTAssertEqual(Accessible.fullAddress("file:///Users/me/a%20paper.pdf")?.isFileURL, true)
+        for text in ["", "arxiv.org", "arxiv.org/pdf/1234.5678", "inflation spectral index", "https://", "javascript:alert(1)"] {
+            XCTAssertNil(Accessible.fullAddress(text), text)
+        }
+        XCTAssertTrue(Accessible.isPage(role: "AXPage", names: [nil, nil]))
+        XCTAssertTrue(Accessible.isPage(role: "AXGroup", names: ["Page 12", nil]))
+        XCTAssertFalse(Accessible.isPage(role: "AXGroup", names: ["Page 12 of 30", "Homepage"]))
+    }
 }
 
 /// These start a Wolfram kernel, and are left out where there is none.
