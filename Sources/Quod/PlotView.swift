@@ -24,9 +24,15 @@ struct PlotView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            banner
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    header
+                    if case .idle = model.phase {
+                        Text("Press \(Shortcut.current(.plot).title) and drag over the maths to plot.").foregroundStyle(.secondary)
+                    }
+                    if case .failed(let reason) = model.phase {
+                        Text(reason).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    }
                     if let status = model.report?.contextStatus, status.isDegradedOrMissing {
                         ContextBanner(
                             status: status,
@@ -41,20 +47,18 @@ struct PlotView: View {
                     if let report = model.report { PlotReportView(model: model, report: report) }
                     if model.report != nil, let image = model.thumbnail { DisclosureGroup("The Selection") { thumbnail(image) }.font(.callout) }
                 }
-                .padding(16)
+                .padding(14)
             }
             if model.report != nil {
-                Divider()
                 RefineBar(
                     placeholder: "Refine plot (e.g. slice at ky = 0, switch to contour, overlay J = 0.5, 1)…",
                     isDisabled: model.isWorking,
                     suggestions: plotSuggestions(for: model.report),
                     onSubmit: { model.refine($0) }
                 )
-                footer
             }
         }
-        .frame(minWidth: 420, idealWidth: 520, maxWidth: .infinity, minHeight: 180, maxHeight: .infinity)
+        .frame(minWidth: 420, idealWidth: 540, maxWidth: .infinity, minHeight: 180, maxHeight: .infinity)
         .overlay {
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 8)
@@ -73,34 +77,37 @@ struct PlotView: View {
 
     private func thumbnail(_ image: CGImage) -> some View {
         Image(decorative: image, scale: 2).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 84)
-            .clipShape(.rect(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
+            .clipShape(.rect(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.line))
             .accessibilityLabel("The selection")
     }
 
-    @ViewBuilder private var header: some View {
+    @ViewBuilder private var banner: some View {
         switch model.phase {
         case .idle:
-            Text("Press \(Shortcut.current(.plot).title) and drag over the maths to plot.").foregroundStyle(.secondary)
+            Divider()
         case .working(let stage):
-            HStack(spacing: 10) {
+            StatusBanner(tint: .secondary, title: stage) {
                 ProgressView().controlSize(.small)
-                Text(stage).font(.headline)
-                Spacer()
+            } trailing: {
                 Button("Cancel") { model.cancel() }
             }
-        case .failed(let reason):
-            VStack(alignment: .leading, spacing: 6) {
-                Label("Couldn't Plot", systemImage: "exclamationmark.circle.fill").font(.headline)
-                Text(reason).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        case .failed:
+            StatusBanner(tint: Theme.red, title: "Couldn't Plot", titleColor: Theme.red) {
+                BannerSymbol(name: "exclamationmark.circle", color: Theme.red)
+            } trailing: {
                 Button("Try Again") { model.again() }
             }
         case .done:
             if let report = model.report {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.isEdited ? "Changed, Not Drawn Yet" : report.plan.kind.title).font(.title2.weight(.semibold))
-                    Text(source(report)).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                StatusBanner(tint: model.isEdited ? .secondary : Theme.blue,
+                             title: model.isEdited ? "Changed, Not Drawn Yet" : report.plan.kind.title, subtitle: source(report)) {
+                    BannerSymbol(name: model.isEdited ? "pencil.circle" : report.plan.kind.symbol, color: model.isEdited ? .secondary : Theme.blue)
+                } trailing: {
+                    if model.isEdited {
+                        Button("Redraw") { model.redraw() }.buttonStyle(.borderedProminent).disabled(model.isWorking).keyboardShortcut(.defaultAction)
+                            .help("Draw your changes with the math engine; nothing is sent to a model")
+                    }
                 }
-                .accessibilityElement(children: .combine)
             }
         }
     }
@@ -108,27 +115,6 @@ struct PlotView: View {
     private func source(_ report: PlotReport) -> String {
         guard let title = report.paperTitle else { return "Selection only, without the paper" }
         return report.page.map { "\(title), page \($0)" } ?? title
-    }
-
-    private var footer: some View {
-        HStack {
-            if let onPin {
-                Button {
-                    onPin()
-                } label: {
-                    Label("Pin", systemImage: "pin")
-                }
-                .help("Keep this plot open in its own window")
-            }
-            Spacer()
-            Button("Read Again") { model.again() }.disabled(!model.canReadAgain || model.isWorking)
-                .help(model.canReadAgain ? "Ask the model to read the selection again" : "The original selection isn't kept from earlier sessions")
-            Button("Redraw") { model.redraw() }.disabled(!model.isEdited || model.isWorking).keyboardShortcut(.defaultAction)
-                .help("Draw your changes with the math engine; nothing is sent to a model")
-        }
-        .controlSize(.small)
-        .padding(.horizontal, 16).padding(.vertical, 9)
-        .background(.bar)
     }
 
     private func plotSuggestions(for report: PlotReport?) -> [RefineSuggestion] {
@@ -152,6 +138,31 @@ struct PlotView: View {
     }
 }
 
+/// The buttons in the plot window's title bar.
+struct PlotToolbar: View {
+    @ObservedObject var model: PlotModel
+    var onPin: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 2) {
+            if model.report != nil {
+                Button { model.again() } label: { TitleBarIcon(name: "arrow.clockwise") }
+                    .disabled(!model.canReadAgain || model.isWorking)
+                    .help(model.canReadAgain ? "Read Again: ask the model to read the selection again" : "The original selection isn't kept from earlier sessions")
+                    .accessibilityLabel("Read Again")
+                if let onPin {
+                    Button(action: onPin) { TitleBarIcon(name: "pin") }
+                        .help("Pin: keep this plot open in its own window")
+                        .accessibilityLabel("Pin")
+                }
+            }
+        }
+        .buttonStyle(.borderless)
+        .fixedSize()
+        .padding(.trailing, 8)
+    }
+}
+
 private struct PlotReportView: View {
     @ObservedObject var model: PlotModel
     let report: PlotReport
@@ -160,6 +171,7 @@ private struct PlotReportView: View {
     @State private var isExportingPDF = false
     @State private var preferStaticImage = false
     @State private var interactiveState = PlotInteractiveState()
+    @AppStorage("showsPlotScript") private var showsScript = false
 
     private static let scalarKinds: [PlotKind] = [.surface, .contour, .density]
 
@@ -247,7 +259,9 @@ private struct PlotReportView: View {
                 Button("Copy Image") { if let picture = NSImage(data: report.image) { copy(picture) } }
             }
         } content: {
-            ForEach(report.tex, id: \.self) { FormulaView(tex: $0, size: 15) }
+            Card {
+            VStack(alignment: .leading, spacing: 8) {
+            VStack(spacing: 10) { ForEach(report.tex, id: \.self) { FormulaView(tex: $0, size: 17) } }.frame(maxWidth: .infinity)
             DisclosureGroup("Exact Expressions") {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(report.plan.curves) { curve in
@@ -261,6 +275,9 @@ private struct PlotReportView: View {
                 .padding(.top, 4)
             }
             .font(.callout)
+            }
+            .padding(12)
+            }
         }
         section("Over") {
             if report.plan.kind == .line {
@@ -287,6 +304,7 @@ private struct PlotReportView: View {
                 .disabled(model.isWorking)
             }
         } content: {
+            VStack(alignment: .leading, spacing: 8) {
             ForEach(report.plan.variables) { variable in
                 let canZoom = PlotMathValue.zoomRange(from: variable.from, to: variable.to, factor: 1.0, positiveOnly: false) != nil
                 HStack(spacing: 6) {
@@ -312,6 +330,10 @@ private struct PlotReportView: View {
                     }
                 }
             }
+            }
+            .padding(12)
+            .background(Theme.card, in: .rect(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.line))
         }
         if !report.plan.parameters.isEmpty {
             section("Values") {
@@ -321,6 +343,7 @@ private struct PlotReportView: View {
                         .help("Restore initial parameter values and variable ranges")
                 }
             } content: {
+                VStack(alignment: .leading, spacing: 12) {
                 ForEach(report.plan.parameters) { parameter in
                     let parsed = PlotMathValue.parse(parameter.value)
                     let isLog = logSliders.contains(parameter.id) && (parsed ?? 0) > 0
@@ -354,7 +377,7 @@ private struct PlotReportView: View {
                                 .help("Logarithmic slider scale")
                             }
                             Spacer(minLength: 0)
-                            GroundingBadge(grounding: parameter.grounding, unfound: ("Chosen", "The paper doesn't give this number; it only illustrates"), quote: parameter.quote, paper: model.previewPaper)
+                            GroundingBadge(grounding: parameter.grounding, unfound: ("Chosen", "The paper does not give this number; it only illustrates"), quote: parameter.quote, paper: model.previewPaper)
                         }
                         if let numeric = parsed, numeric.isFinite {
                             if isLog {
@@ -414,27 +437,34 @@ private struct PlotReportView: View {
                         if parameter.grounding != .user, !parameter.why.isEmpty { MathText(parameter.why, size: 11).foregroundStyle(.secondary) }
                     }
                 }
+                }
+                .padding(12)
+                .background(Theme.card, in: .rect(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.line))
             }
         }
         if !report.plan.context.isEmpty {
             section("Taken as Given") { EmptyView() } content: {
-                ForEach(report.plan.context) { item in
-                    PlotContextRow(model: model, item: item)
+                Card {
+                    ForEach(report.plan.context) { item in
+                        if item.id != report.plan.context.first?.id { Divider() }
+                        PlotContextRow(model: model, item: item).padding(.horizontal, 12).padding(.vertical, 9)
+                    }
                 }
             }
         }
         if !report.plan.reason.isEmpty { MathText(report.plan.reason, size: 11).foregroundStyle(.secondary) }
         let active = report.backend ?? .wolfram
         let shownScript = active == .sympy ? report.script : Plotter.call(report.plan)
-        section(active.scriptTitle) {
+        FoldingCard(title: active.scriptTitle, isOpen: $showsScript) {
             HStack(spacing: 6) {
                 Button(active.openActionTitle) { ExportHelpers.openScript(script: report.script, prefix: "quod-plot", fileExtension: active.fileExtension) }
                     .help(active == .sympy ? "Write a temporary .py file and open it" : "Write a temporary .wl file and open it in Mathematica / Wolfram")
                 Button("Copy Script") { ExportHelpers.copyText(report.script) }
                     .help(active == .sympy ? "Copy the standalone Python/SymPy script" : "Copy the whole script, which draws the same picture in Mathematica")
             }
-        } content: {
-            code(shownScript).padding(8).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+            .controlSize(.small)
+            code(shownScript).frame(maxWidth: .infinity, alignment: .leading)
         }
         Text("Read by \(ModelProvider.label(report.plan.model, report.effort)); drawn by \(report.kernel); \(Int(report.seconds.rounded())) seconds").font(.caption).foregroundStyle(.secondary)
             .onChange(of: report.seriesData) { _, updated in
@@ -494,7 +524,7 @@ private struct PlotReportView: View {
     }
 
     private func warning(_ text: String) -> some View {
-        Label(text, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        Label(text, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(Theme.amber).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
     }
 
     private func code(_ text: String) -> some View {
@@ -508,11 +538,8 @@ private struct PlotReportView: View {
             .onSubmit { model.redraw() }.accessibilityLabel(label)
     }
 
-    private func section<Accessory: View, Content: View>(_ title: String, @ViewBuilder accessory: () -> Accessory, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack { Text(title).font(.headline).accessibilityAddTraits(.isHeader); Spacer(); accessory().controlSize(.small) }
-            content()
-        }
+    private func section<Accessory: View, Content: View>(_ title: String, @ViewBuilder accessory: @escaping () -> Accessory, @ViewBuilder content: @escaping () -> Content) -> some View {
+        TitledSection(title: title, accessory: accessory, content: content)
     }
 
     private func copy(_ picture: NSImage) {

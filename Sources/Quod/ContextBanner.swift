@@ -27,7 +27,7 @@ struct ContextBanner: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: info.icon)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Theme.amber)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(info.title)
                             .font(.callout.weight(.semibold))
@@ -53,10 +53,10 @@ struct ContextBanner: View {
                     }
                 }
             }
-            .padding(10)
+            .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.orange.opacity(0.35)))
+            .background(Theme.amber.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.amber.opacity(0.35)))
         }
     }
 
@@ -88,42 +88,51 @@ struct RefineBar: View {
     let onSubmit: (String) -> Void
     @State private var text = ""
 
+    private var canSend: Bool { !isDisabled && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             if !suggestions.isEmpty, !isDisabled {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(suggestions) { chip in
-                            Button(chip.label) {
-                                onSubmit(chip.prompt)
+                            Button { onSubmit(chip.prompt) } label: {
+                                Text(chip.label).font(.caption).padding(.horizontal, 9).padding(.vertical, 3)
+                                    .background(Theme.card, in: .capsule)
+                                    .overlay(Capsule().strokeBorder(Theme.line))
+                                    .contentShape(.capsule)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            .clipShape(Capsule())
+                            .buttonStyle(.plain)
                             .help(chip.prompt)
                         }
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 14)
                 }
             }
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 TextField(placeholder, text: $text)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
                     .disabled(isDisabled)
                     .onSubmit { submit() }
                 Button(action: submit) {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.title3)
+                    Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(canSend ? Color.white : Color.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(canSend ? Color.accentColor : Theme.card, in: .rect(cornerRadius: 6))
                 }
-                .buttonStyle(.borderless)
-                .disabled(isDisabled || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .buttonStyle(.plain)
+                .disabled(!canSend)
                 .help("Update with a follow-up instruction")
                 .accessibilityLabel("Send refinement")
             }
-            .padding(.horizontal, 16)
+            .padding(.leading, 11).padding(.trailing, 5).padding(.vertical, 5)
+            .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Theme.line))
+            .padding(.horizontal, 14)
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 10)
         .background(.bar)
+        .overlay(alignment: .top) { Divider() }
     }
 
     private func submit() {

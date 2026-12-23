@@ -90,7 +90,7 @@ final class CheckModel: ObservableObject {
             selection = nil
             thumbnail = nil
             report = nil
-            phase = .failed("The clipboard doesn't contain an image or text to check.")
+            phase = .failed("The clipboard does not contain an image or text to check.")
             return
         }
 

@@ -193,7 +193,7 @@ final class FeaturesTests: XCTestCase {
         let plan = Plan(latex: ["a = b"], context: [ungroundedItem], steps: [], missing: [], model: "gpt-6.1-terra", defines: "a.")
         checkModel.report = Report(
             plan: plan, results: [], script: "", paperTitle: nil, effort: "high", page: nil, limits: [], kernel: "", seconds: 1.0,
-            paperKey: nil, contextStatus: .selectionOnly(reason: "App doesn't expose which document it shows, so only the selection was read.")
+            paperKey: nil, contextStatus: .selectionOnly(reason: "App does not expose which document it shows, so only the selection was read.")
         )
         checkModel.phase = .done
         let checkView = NSHostingView(rootView: ResultView(model: checkModel).background(Color(nsColor: .windowBackgroundColor)))

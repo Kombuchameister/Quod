@@ -35,6 +35,26 @@ final class WindowTests: XCTestCase {
         XCTAssertEqual(results, [CGRect(x: 50, y: 120, width: 150, height: 80), nil])
     }
 
+    func testPanelKeepsTheDraggedSizeWithinTheScreen() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "quod-window-tests"))
+        defer { defaults.removePersistentDomain(forName: "quod-window-tests") }
+        let screen = CGSize(width: 1500, height: 900)
+        XCTAssertEqual(ResultPanel.Kind.check.size(on: screen, in: defaults), CGSize(width: 500, height: 760))
+        ResultPanel.Kind.check.remember(CGSize(width: 640, height: 500), in: defaults)
+        XCTAssertEqual(ResultPanel.Kind.check.size(on: screen, in: defaults), CGSize(width: 640, height: 500))
+        XCTAssertEqual(ResultPanel.Kind.plot.size(on: screen, in: defaults), CGSize(width: 540, height: 760), "Each kind keeps its own")
+        XCTAssertEqual(ResultPanel.Kind.check.size(on: CGSize(width: 600, height: 400), in: defaults), CGSize(width: 560, height: 360))
+    }
+
+    func testEdgesAndCornersThatCanBeDragged() {
+        let size = CGSize(width: 500, height: 700)
+        let edges: [(CGFloat, CGFloat, EdgeCursors.Edge?)] = [
+            (250, 350, nil), (1, 350, .left), (499, 350, .right), (250, 1, .bottom), (250, 699, .top),
+            (2, 2, .bottomLeft), (498, 9, .bottomRight), (9, 698, .topLeft), (498, 698, .topRight), (600, 350, nil),
+        ]
+        for (x, y, edge) in edges { XCTAssertEqual(EdgeCursors.edge(at: CGPoint(x: x, y: y), in: size), edge, "\(x), \(y)") }
+    }
+
     /// Set QUOD_SNAPSHOTS to a folder to get pictures of the result window.
     func testResultWindowDraws() throws {
         let model = CheckModel()

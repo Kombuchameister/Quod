@@ -14,9 +14,11 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var historyWindow: NSWindow?
     private var glossaryWindow: NSWindow?
     private var pinnedPanels: [ResultPanel] = []
-    private lazy var panel = ResultPanel(title: "Quod", size: CGSize(width: 460, height: 620), content: ResultView(model: model, onOpenSettings: { [weak self] in self?.showSettings() }, onPin: { [weak self] in self?.pinCurrentCheck() }))
+    private lazy var panel = ResultPanel(title: "Quod", kind: .check, content: ResultView(model: model, onOpenSettings: { [weak self] in self?.showSettings() }),
+                                         toolbar: CheckToolbar(model: model, onPin: { [weak self] in self?.pinCurrentCheck() }))
     private lazy var plot = PlotModel(finder: model.finder, history: history, glossary: glossary)
-    private lazy var plotPanel = ResultPanel(title: "Quod Plot", size: CGSize(width: 520, height: 700), content: PlotView(model: plot, onOpenSettings: { [weak self] in self?.showSettings() }, onPin: { [weak self] in self?.pinCurrentPlot() }))
+    private lazy var plotPanel = ResultPanel(title: "Quod Plot", kind: .plot, content: PlotView(model: plot, onOpenSettings: { [weak self] in self?.showSettings() }),
+                                             toolbar: PlotToolbar(model: plot, onPin: { [weak self] in self?.pinCurrentPlot() }))
 
     static func main() {
         let app = NSApplication.shared
@@ -102,8 +104,9 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let title = report.paperTitle.map { "Quod — \($0)" } ?? "Quod — \(report.overall.title)"
         let pinned = ResultPanel(
             title: title,
-            size: CGSize(width: 460, height: 620),
-            content: ResultView(model: pinnedModel, onOpenSettings: { [weak self] in self?.showSettings() })
+            kind: .check,
+            content: ResultView(model: pinnedModel, onOpenSettings: { [weak self] in self?.showSettings() }),
+            toolbar: CheckToolbar(model: pinnedModel)
         )
         presentPinned(pinned, relativeTo: panel)
     }
@@ -114,8 +117,9 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let title = report.paperTitle.map { "Quod Plot — \($0)" } ?? "Quod Plot — \(report.plan.kind.title)"
         let pinned = ResultPanel(
             title: title,
-            size: CGSize(width: 520, height: 700),
-            content: PlotView(model: pinnedModel, onOpenSettings: { [weak self] in self?.showSettings() })
+            kind: .plot,
+            content: PlotView(model: pinnedModel, onOpenSettings: { [weak self] in self?.showSettings() }),
+            toolbar: PlotToolbar(model: pinnedModel)
         )
         presentPinned(pinned, relativeTo: plotPanel)
     }
@@ -377,19 +381,67 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 /// Floats over the paper without taking the keyboard from it until one of its fields is clicked.
 @MainActor
-final class ResultPanel: NSPanel {
-    init<Content: View>(title: String, size: CGSize, content: Content) {
-        super.init(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable, .nonactivatingPanel, .utilityWindow], backing: .buffered, defer: true)
+final class ResultPanel: NSPanel, NSWindowDelegate {
+    enum Kind: String {
+        case check, plot
+        var defaultSize: CGSize { self == .check ? CGSize(width: 500, height: 760) : CGSize(width: 540, height: 760) }
+        var minimumSize: CGSize { CGSize(width: self == .check ? 400 : 440, height: 360) }
+        fileprivate var sizeKey: String { "windowSize.\(rawValue)" }
+
+        /// The size last dragged to, or the default, kept within the screen.
+        func size(on screen: CGSize?, in defaults: UserDefaults = .standard) -> CGSize {
+            var size = defaults.string(forKey: sizeKey).map { NSSizeFromString($0) } ?? defaultSize
+            size.width = max(size.width, minimumSize.width)
+            size.height = max(size.height, minimumSize.height)
+            if let screen {
+                size.width = min(size.width, screen.width - 40)
+                size.height = min(size.height, screen.height - 40)
+            }
+            return size
+        }
+
+        func remember(_ size: CGSize, in defaults: UserDefaults = .standard) {
+            defaults.set(NSStringFromSize(size), forKey: sizeKey)
+        }
+    }
+
+    init<Content: View, Toolbar: View>(title: String, kind: Kind, content: Content, toolbar: Toolbar) {
+        let size = kind.size(on: NSScreen.main?.visibleFrame.size)
+        self.kind = kind
+        super.init(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable, .nonactivatingPanel, .fullSizeContentView], backing: .buffered, defer: true)
         self.title = title
+        titlebarAppearsTransparent = true
+        standardWindowButton(.miniaturizeButton)?.isHidden = true
+        standardWindowButton(.zoomButton)?.isHidden = true
         level = .floating
         isFloatingPanel = true
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = true
         isReleasedWhenClosed = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        contentView = NSHostingView(rootView: content)
+        let host = NSHostingView(rootView: content)
+        // The window's size is the user's to set, whatever the content would like.
+        host.sizingOptions = []
+        contentView = host
+        let buttons = NSTitlebarAccessoryViewController()
+        buttons.layoutAttribute = .trailing
+        buttons.view = NSHostingView(rootView: toolbar)
+        buttons.view.frame.size = CGSize(width: 100, height: 28)
+        addTitlebarAccessoryViewController(buttons)
         setContentSize(size)
+        edgeCursors.watch(host)
+        delegate = self
     }
+
+    private let kind: Kind
+    private let edgeCursors = EdgeCursors()
+
+    // A minimum set on the window is put back to nothing by the hosting view, so drags are held to it here.
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        CGSize(width: max(frameSize.width, kind.minimumSize.width), height: max(frameSize.height, kind.minimumSize.height))
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) { kind.remember(frame.size) }
 
     private var hasBeenPlaced = false
 

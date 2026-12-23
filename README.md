@@ -16,10 +16,10 @@ A menu bar app for macOS that checks and plots the maths you are reading. Press 
 | Holds as an Approximation | Holds to the order or rounding the paper keeps |
 | True by Definition | Only restates a definition or a given relation |
 | Only a Definition | Gives something a name or a form and claims nothing |
-| Conditional | Needs something the paper doesn't state; the window says what. An equation the model supplied counts as this |
+| Conditional | Needs something the paper does not state; the window says what. An equation the model supplied counts as this |
 | Missing Context | Fails, but a symbol in it is undefined, or the model brought the equation it was tested against |
 | Couldn't Check | Neither proved nor tested; the window says why |
-| Doesn't Hold | The two sides differ; the window shows where |
+| Does Not Hold | The two sides differ; the window shows where |
 
 **Read this before you trust a green badge.** Wolfram proves the expressions shown in the window. That they are what the paper says is the model's reading, so compare them with the page. You can edit any expression or assumption and choose Check Again, which runs Wolfram alone, or use the **Refine** bar (and its one-click suggestion chips) to steer the result in plain English or LaTeX. Right-click any rendered formula to copy its LaTeX, click **Pin** to keep a result open in a separate window for side-by-side comparison, **Copy Markdown** for notes or referee reports, or **Copy Script** / **Open in Mathematica** to repeat in Mathematica. Grounded and user-confirmed definitions are remembered per paper and reused automatically on later scans.
 

@@ -221,7 +221,7 @@ public actor PaperFinder {
 
         let reason = triedWebPDF
             ? "The PDF from \(onWeb?.host() ?? window.app) couldn't be fetched (it may require a sign-in) and no text was available, so only the selection was read."
-            : "\(window.app) doesn't expose which document it shows, so only the selection was read."
+            : "\(window.app) does not expose which document it shows, so only the selection was read."
         return Found(status: .selectionOnly(reason: reason), sourceKey: sourceKey)
     }
 
