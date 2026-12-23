@@ -380,9 +380,30 @@ final class RoadmapKernelTests: XCTestCase {
         let step = PlannedStep(id: 1, left: #"Abs[\[Chi][\[Omega]]]^2"#, right: #"1/(m^2 ((Subscript[\[Omega], 0]^2 - \[Omega]^2)^2 + \[Gamma]^2 \[Omega]^2))"#, uses: ["chi", "w0", "m", "k", "g", "w"])
         let run = try await Checker.run(steps: [step], context: context, missing: [], with: WolframRunner())
         XCTAssertEqual(run.results.first?.verdict, .verified)
-        let evaluated = try XCTUnwrap(run.results.first?.evaluated)
-        XCTAssertTrue(evaluated.contains("FullSimplify["), evaluated)
-        XCTAssertEqual(run.results.first?.evaluatedResult, "True")
+        // What is shown is the step as written, with the definitions bound and not put in.
+        let result = try XCTUnwrap(run.results.first)
+        let shown = Checker.laidOut(result.statement)
+        XCTAssertTrue(result.asWritten && result.decided == "True", shown)
+        for line in ["With[{", "k/m", "FullSimplify[Abs[", "m > 0 &&", "Element["] {
+            XCTAssertTrue(shown.contains(line), "\(line) is missing from\n\(shown)")
+        }
+        XCTAssertFalse(shown.contains("HoldForm"), shown)
+    }
+
+    /// An assumption "name == value" has to reach a derivative of the name before the derivative is taken.
+    func testAnEqualityAssumedIsInForceBeforeADerivative() async throws {
+        try XCTSkipIf(WolframRunner.kernels.isEmpty, "No Wolfram kernel")
+        func given(_ id: String, _ code: String) -> ContextItem { ContextItem(id: id, kind: .domain, latex: "", wolfram: code, grounding: .paper(page: 1)) }
+        let context = [given("o", "om == Sqrt[h q]"), given("h", "h > 0"), given("q", "q > 0")]
+        var solved = PlannedStep(id: 1, left: "x", right: "0")
+        solved.equations = ["e"]
+        let equation = ContextItem(id: "e", kind: .relation, latex: "", wolfram: "x == D[om, q]", grounding: .paper(page: 1))
+        let first = try await Checker.run(steps: [solved], context: context + [equation], missing: [], with: WolframRunner())
+        XCTAssertNotEqual(first.results.first?.verdict, .verified, first.results.first?.statement ?? "")
+        let rest = try await Checker.run(steps: [PlannedStep(id: 1, left: "D[om, q]", right: "0"), PlannedStep(id: 2, left: "D[om, q]", right: "h/(2 om)")],
+                                         context: context, missing: [], with: WolframRunner())
+        XCTAssertEqual(rest.results.map(\.verdict), [.wrong, .verified])
+        XCTAssertTrue(rest.results[1].statement.hasPrefix("With[{om = Sqrt[h*q]}, FullSimplify["), rest.results[1].statement)
     }
 }
 

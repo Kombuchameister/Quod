@@ -319,13 +319,15 @@ private struct StepView: View {
                              backend == .sympy ? result.statement : Checker.laidOut(result.statement))
                         used("Its answer", result.decided == "Undecided" ? "Returned neither True nor False" : result.decided)
                     } else if let evaluated = result.evaluated, !evaluated.isEmpty {
-                        used("Evaluated in \(backend.displayName)", backend == .sympy ? evaluated : Checker.laidOut(evaluated))
+                        used("Evaluated in \(backend.displayName), after Quod put the definitions in", backend == .sympy ? evaluated : Checker.laidOut(evaluated))
                         if let out = result.evaluatedResult, !out.isEmpty {
                             used("\(backend.displayName) returned", out)
                         }
                     }
-                    if !result.usedLeft.isEmpty { used(step.equations.isEmpty || step.left.isEmpty ? "Left side with the definitions put in" : "Solved from the equation", result.usedLeft) }
-                    if !result.usedRight.isEmpty { used("Right side with the definitions put in", result.usedRight) }
+                    // Where the statement as written settled it, the sides Quod worked out are not the evidence.
+                    let settled = result.asWritten && result.decided == "True"
+                    if !settled, !result.usedLeft.isEmpty { used(step.equations.isEmpty || step.left.isEmpty ? "Left side with the definitions put in" : "Solved from the equation", result.usedLeft) }
+                    if !settled, !result.usedRight.isEmpty { used("Right side with the definitions put in", result.usedRight) }
                 }
                 .padding(.top, 4)
             }
