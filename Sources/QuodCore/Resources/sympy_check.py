@@ -2280,6 +2280,49 @@ def _draw_point(
     return point
 
 
+def _far_points(
+    exprs: Sequence[Any],
+    vars_list: Sequence[sp.Symbol],
+    assump_map: Dict[str, Dict[str, Any]],
+    rng: random.Random,
+    flipped: Set[sp.Symbol] = frozenset(),
+):
+    """Large values, and values past the numbers written in the step: the random points are small, and a claim can hold there
+    and fail further out, as |x - 30| == 30 - x does."""
+    written: List[int] = []
+    for e in exprs:
+        for a in getattr(e, "atoms", lambda *_: ())(sp.Rational):
+            size = abs(a)
+            if 4 < size < 10**5 and size not in written:
+                written.append(size)
+    values = [sp.Integer(37), sp.Integer(413)]
+    for size in sorted(written)[:4]:
+        values += [size + sp.Rational(7, 10), size * sp.Rational(3, 2) + sp.Rational(1, 10)]
+    groups = [list(vars_list)] + ([[v] for v in vars_list] if len(vars_list) > 1 else [])
+    for value in values:
+        for group in groups:
+            point = _draw_point(vars_list, assump_map, rng, flipped=flipped)
+            for v in group:
+                props = assump_map.get(v.name, {})
+                large = sp.ceiling(value) if props.get("integer") else value
+                point[v] = -large if v in flipped or props.get("negative") else large
+            yield point
+
+
+def _exact_value(expr: Any, point: Dict[sp.Symbol, Any]) -> Any:
+    """The value of `expr` at a point to 30 digits, or None where that many cannot be had."""
+    try:
+        exact = {k: sp.Rational(v) if isinstance(v, sp.Float) else v for k, v in point.items()}
+        value = expr.subs(exact).evalf(30, maxn=3000, strict=True)
+        if not value.is_number or value.has(sp.nan, sp.zoo, sp.oo, -sp.oo):
+            return None
+        real, imag = value.as_real_imag()
+        with mpmath.workdps(30):
+            return mpmath.mpc(str(real), str(imag)) if imag != 0 else mpmath.mpf(str(real))
+    except Exception:
+        return None
+
+
 def _simplify_zero(diff: Any, timeout_s: float = 5.0) -> Any:
     """Attempt to prove `diff == 0` symbolically."""
     def work() -> Any:
@@ -2650,6 +2693,33 @@ def _run_single_pass(
                 return True
         return False
 
+    def _iterator_names(node: Any) -> Set[str]:
+        """The variables that the integrals, sums and products in an AST run over."""
+        out: Set[str] = set()
+        if isinstance(node, wl.Call):
+            if isinstance(node.head, wl.Sym) and node.head.name in ("Integrate", "NIntegrate", "Sum", "NSum", "Product", "NProduct"):
+                for r in node.args[1:]:
+                    if isinstance(r, wl.Lst) and r.items and isinstance(r.items[0], wl.Sym):
+                        out.add(r.items[0].name)
+                    elif isinstance(r, wl.Sym):
+                        out.add(r.name)
+            out |= _iterator_names(node.head)
+            for a in node.args:
+                out |= _iterator_names(a)
+        elif isinstance(node, wl.Lst):
+            for item in node.items:
+                out |= _iterator_names(item)
+        return out
+
+    def _uses_matrices_or_operators(node: Any) -> bool:
+        if isinstance(node, wl.Call):
+            if isinstance(node.head, wl.Sym) and node.head.name in _ALL_MAT_OP_HEADS:
+                return True
+            return _uses_matrices_or_operators(node.head) or any(_uses_matrices_or_operators(a) for a in node.args)
+        if isinstance(node, wl.Lst):
+            return any(_uses_matrices_or_operators(item) for item in node.items)
+        return False
+
     def _build_pure_sympy_block(
         st: Dict[str, Any],
         include_imports: bool = False,
@@ -2710,6 +2780,9 @@ def _run_single_pass(
         for ts_name in sorted(s.name for s in ctx.transform_symbols.values()):
             if ts_name not in free_raw_names:
                 free_raw_names.append(ts_name)
+
+        for ast in step_raw + [r.rhs for r in used_rules]:
+            free_raw_names += sorted(_iterator_names(ast) - set(free_raw_names) - needed_rule_names - defined_consts)
 
         # Keep declaration order natural: domain-constrained first, then others
         free_raw_names.sort(key=lambda n: (0 if assump_map.get(n) else 1, wl._to_safe_py_name(n, ctx)))
@@ -2836,6 +2909,9 @@ def _run_single_pass(
             r_syms = wl._collect_ast_symbols(r.rhs, ctx, defined_funcs)
             r_syms -= set(r.params)
             sym_names_set.update(r_syms)
+        # Integration and summation variables have to be declared too, or the script does not run.
+        for ast in all_raw + [r.rhs for r in rules]:
+            sym_names_set.update(_iterator_names(ast))
         free_raw_names = [n for n in sorted(sym_names_set) if n not in defined_consts]
         for ts_name in sorted(s.name for s in ctx.transform_symbols.values()):
             if ts_name not in free_raw_names:
@@ -2920,7 +2996,14 @@ def _run_single_pass(
                 body_lines.append(f"print({expr_line})")
 
         header = builder.emit_imports()
-        return (header + "\n\n" + "\n".join(body_lines).strip()) if header else "\n".join(body_lines).strip()
+        script = (header + "\n\n" + "\n".join(body_lines).strip()) if header else "\n".join(body_lines).strip()
+        # Matrices and operators are tested in ways a short script cannot repeat, and the plain symbols
+        # above do not stand for them. The expressions are listed, not run.
+        if any(_uses_matrices_or_operators(a) for a in all_raw + list(norm_assums) + [r.rhs for r in rules]):
+            note = ["# Quod checked this with matrix and operator tests of its own, which a short SymPy",
+                    "# script cannot repeat. The expressions are listed here and are not run.", ""]
+            return "\n".join(note + [f"# {line}" if line else "#" for line in script.splitlines()])
+        return script
 
     def check_one(st: Dict[str, Any]) -> Dict[str, Any]:
         start = time.monotonic()
@@ -3201,6 +3284,23 @@ def _run_single_pass(
                             "leftValue": "False",
                             "rightValue": "True",
                         })
+            if vars_list and hasattr(claim_expr, "atoms") and not claim_expr.atoms(sp.Integral, sp.Sum, sp.Product):
+                sides = list(claim_expr.args) if isinstance(claim_expr, sp.core.relational.Relational) else []
+                for pt in _far_points([claim_expr] + assum_parts, vars_list, assump_map, rng):
+                    if time.monotonic() > deadline:
+                        break
+                    if not sides or any(_eval_pred(p, pt) is False for p in assum_parts):
+                        continue
+                    values = [_exact_value(s, pt) for s in sides]
+                    if any(v is None for v in values):
+                        continue
+                    if _eval_pred(claim_expr, pt) is False:
+                        eval_out = "False"
+                        return make_answer("COUNTEREXAMPLE", {
+                            "at": ", ".join(f"{ctx.format_display(k)} = {mpmath.nstr(mpmath.re(_mp_eval(v)), 6)}" for k, v in pt.items() if k in vars_list),
+                            "leftValue": "False",
+                            "rightValue": "True",
+                        })
             if ok_count > 0:
                 eval_out = f"True (sampled at {ok_count} point{'s' if ok_count != 1 else ''})"
                 return make_answer("NUMERIC_OK", {"points": ok_count, "only": ""})
@@ -3385,6 +3485,21 @@ def _run_single_pass(
                     count += 1
                 else:
                     return count, (pt, grp, lv, rv)
+            if turned or rough or not own:
+                return count, None
+            t_end = time.monotonic() + min(4.0, max(0.5, deadline - time.monotonic()))
+            for flipped in [frozenset()] + ([frozenset(flips)] if flips else []):
+                for pt in _far_points([lhs_eval, rhs_eval] + assum_parts, vars_list, assump_map, rng, flipped=flipped):
+                    if time.monotonic() > t_end:
+                        return count, None
+                    if any(_eval_pred(p, pt) is False for p in assum_parts):
+                        continue
+                    lv, rv = _exact_value(lhs_eval, pt), _exact_value(rhs_eval, pt)
+                    ok = _compare_numeric(lv, rv, tolerance=tol)
+                    if ok:
+                        count += 1
+                    elif ok is False:
+                        return count, (pt, list(flipped), lv, rv)
             return count, None
 
         def point_info(bad: Tuple[Dict[sp.Symbol, Any], List[sp.Symbol], Any, Any]) -> Dict[str, str]:

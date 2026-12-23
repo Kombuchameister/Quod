@@ -126,28 +126,35 @@ final class FeaturesTests: XCTestCase {
             "/Library/Documentation/guide.pdf",
             home + "/Library/Caches/viewer/temp.pdf",
         ]
-        XCTAssertNil(PaperFinder.matchOpenPDF(paths: sysPaths, windowTitle: "sample.pdf", allowSingleMatch: true, fileExists: { _ in true }))
+        let untitled: (URL) -> String? = { _ in nil }
+        XCTAssertNil(PaperFinder.matchOpenPDF(paths: sysPaths, windowTitle: "sample.pdf", fileExists: { _ in true }, documentTitle: untitled))
 
         let userPaths = [
             home + "/Papers/band-structure.pdf",
             home + "/Papers/oscillator.pdf",
             home + "/Library/Mobile Documents/com~apple~CloudDocs/quantum-hall.pdf",
         ]
-        XCTAssertEqual(
-            PaperFinder.matchOpenPDF(paths: userPaths, windowTitle: "quantum-hall.pdf — Skim", allowSingleMatch: false, fileExists: { _ in true })?.lastPathComponent,
-            "quantum-hall.pdf"
-        )
-        XCTAssertEqual(
-            PaperFinder.matchOpenPDF(paths: userPaths, windowTitle: "Reading oscillator notes", allowSingleMatch: false, fileExists: { _ in true })?.lastPathComponent,
-            "oscillator.pdf"
-        )
-        // Multiple ambiguous PDFs without a title match should return nil.
-        XCTAssertNil(PaperFinder.matchOpenPDF(paths: userPaths, windowTitle: "Untitled", allowSingleMatch: true, fileExists: { _ in true }))
-        // Single valid PDF matches when allowSingleMatch is true.
-        XCTAssertEqual(
-            PaperFinder.matchOpenPDF(paths: sysPaths + [userPaths[0]], windowTitle: nil, allowSingleMatch: true, fileExists: { _ in true })?.lastPathComponent,
-            "band-structure.pdf"
-        )
+        func match(_ paths: [String], _ window: String?, _ written: @escaping (URL) -> String? = { _ in nil }) -> String? {
+            PaperFinder.matchOpenPDF(paths: paths, windowTitle: window, fileExists: { _ in true }, documentTitle: written)?.lastPathComponent
+        }
+        XCTAssertEqual(match(userPaths, "quantum-hall.pdf — Skim"), "quantum-hall.pdf")
+        XCTAssertEqual(match(userPaths, "Reading oscillator notes"), "oscillator.pdf")
+        // The only PDF a program has open may be one it does not show.
+        XCTAssertNil(match([userPaths[0]], "Untitled"))
+        XCTAssertNil(match([userPaths[0]], nil))
+        XCTAssertNil(match([home + "/Papers/main.pdf"], "Domain walls"))
+        XCTAssertEqual(match(userPaths, "Anomalous transport in kagome metals - Reader",
+                             { $0.lastPathComponent == "band-structure.pdf" ? "Anomalous Transport in Kagome Metals" : nil }), "band-structure.pdf")
+    }
+
+    func testPaperMemoryKeyKeepsDocumentsApart() {
+        let one = PaperFinder.memoryKey(address: URL(string: "https://example.org/papers/one#sec2"), app: "Safari", windowTitle: "One")
+        XCTAssertEqual(one, "https://example.org/papers/one")
+        XCTAssertNotEqual(one, PaperFinder.memoryKey(address: URL(string: "https://example.org/papers/two"), app: "Safari", windowTitle: "Two"))
+        XCTAssertEqual(PaperFinder.memoryKey(address: nil, app: "Reader", windowTitle: "Kagome notes"), "Reader|Kagome notes")
+        for title in [nil, "", "Reader", "Untitled 2"] {
+            XCTAssertEqual(PaperFinder.memoryKey(address: nil, app: "Reader", windowTitle: title), "", title ?? "no title")
+        }
     }
 
     func testContextStatusCodableAndBackwardsCompatibleReportDecoding() throws {

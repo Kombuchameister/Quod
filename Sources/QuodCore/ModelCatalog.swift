@@ -21,7 +21,20 @@ public enum ModelCatalog {
         case .gemini: gemini(try await list("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000", ["x-goog-api-key": try key(provider)]))
         }
         if found.isEmpty { throw QuodError("\(provider.title) listed no models.") }
+        remember(found, for: provider)
         return found
+    }
+
+    private static func levelsKey(_ provider: ModelProvider) -> String { "model.\(provider.rawValue).levels" }
+
+    static func remember(_ choices: [ModelChoice], for provider: ModelProvider, in defaults: UserDefaults = .standard) {
+        defaults.set(Dictionary(choices.map { ($0.id, $0.levels) }, uniquingKeysWith: { first, _ in first }), forKey: levelsKey(provider))
+    }
+
+    /// The thinking levels a model takes, as its provider last listed them, and the usual ones before it has been asked.
+    /// Empty when the model's thinking can't be set.
+    public static func levels(of model: String, from provider: ModelProvider, in defaults: UserDefaults = .standard) -> [String] {
+        (defaults.dictionary(forKey: levelsKey(provider)) as? [String: [String]])?[model] ?? ModelProvider.standardLevels(for: provider)
     }
 
     private static func key(_ provider: ModelProvider) throws -> String {

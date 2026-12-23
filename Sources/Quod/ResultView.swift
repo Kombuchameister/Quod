@@ -38,13 +38,15 @@ struct ResultView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header
-                    if let status = model.report?.contextStatus, status.isDegradedOrMissing {
+                    if let status = model.report?.contextStatus, status.isDegradedOrMissing || status == .attachedPDF {
                         ContextBanner(
                             status: status,
                             canAttachPDF: model.canAttachPDF,
                             isWorking: model.isWorking,
                             onAttachPDF: { model.attachPDF($0) },
-                            onOpenSettings: onOpenSettings
+                            onOpenSettings: onOpenSettings,
+                            paperName: model.report?.paperTitle,
+                            onRemovePDF: model.canDetachPDF ? { model.detachPDF() } : nil
                         )
                     }
                     if !model.refineProblem.isEmpty {
@@ -198,20 +200,21 @@ private struct ReportView: View {
                 }
             }
         }
-        if !report.results.isEmpty {
+        if !report.results.isEmpty, !report.script.isEmpty {
             let active = report.backend ?? .wolfram
-            let standalone = active == .sympy
-                ? (report.script.isEmpty ? SymPyRunner.standaloneCheckScript(steps: report.plan.steps, context: report.plan.context, results: report.results) : report.script)
-                : Checker.standaloneScript(steps: report.plan.steps, context: report.plan.context, results: report.results)
             section(active.scriptTitle) {
                 HStack(spacing: 6) {
-                    Button(active.openActionTitle) { ExportHelpers.openScript(script: standalone, prefix: "quod-check", fileExtension: active.fileExtension) }
-                        .help(active == .sympy ? "Write a standalone .py file and open it" : "Write a standalone .wl file and open it in Mathematica / Wolfram")
-                    Button("Copy Script") { ExportHelpers.copyText(standalone) }
-                        .help("Copy the standalone \(active.displayName) script for manual verification")
+                    Button(active.openActionTitle) { ExportHelpers.openScript(script: report.script, prefix: "quod-check", fileExtension: active.fileExtension) }
+                        .help(active == .sympy ? "Write a temporary .py file and open it" : "Write a temporary .wl file and open it in Mathematica / Wolfram")
+                    Button("Copy Script") { ExportHelpers.copyText(report.script) }
+                        .help(active == .sympy ? "Copy the standalone Python/SymPy script" : "Copy the whole script, which runs the same check in Mathematica")
                 }
             } content: {
-                Text(standalone).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                if active == .sympy {
+                    Text("A shorter script to try the check yourself. It does not repeat all of Quod's tests. What Quod evaluated is under each step's Exact Expressions.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Text(active == .sympy ? report.script : Checker.shownCall(report.script)).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(8).background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
             }
         }

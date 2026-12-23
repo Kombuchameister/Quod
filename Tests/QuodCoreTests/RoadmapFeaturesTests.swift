@@ -118,6 +118,24 @@ final class RoadmapFeaturesTests: XCTestCase {
         XCTAssertEqual(provider.plotLabel, ModelProvider.label(provider.model, "high"))
     }
 
+    func testDetachForgetsAnAttachedPDFAndWindowNumbersAreNotWrittenDown() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "quod-detach-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let pdfURL = folder.appending(path: "paper.pdf")
+        try Data("stand-in".utf8).write(to: pdfURL)
+        let store = AttachedPDFStore(fileURL: folder.appending(path: "attached.json"))
+        let finder = PaperFinder(attachedStore: store)
+        let paper = Paper(title: "paper", pages: ["text"])
+        await finder.attach(paper, for: "Preview|Notes", fileURL: pdfURL)
+        await finder.attach(paper, for: "Preview|4211", fileURL: pdfURL)
+        XCTAssertEqual(store.allRecords().map(\.sourceKey), ["Preview|Notes"])
+        await finder.detach("Preview|Notes")
+        let gone = await finder.attachedPaper(for: "Preview|Notes")
+        XCTAssertNil(gone)
+        XCTAssertEqual(store.allRecords().count, 0)
+    }
+
     func testAttachedPDFStorePersistsReloadsAndPrunesStale() async throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: "quod-attached-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -263,19 +281,14 @@ final class RoadmapFeaturesTests: XCTestCase {
         XCTAssertNotNil(plotView.bitmapImageRepForCachingDisplay(in: plotView.bounds))
     }
 
-    func testStandaloneScriptOmitsQuodCheckAndDecodesLegacyStepResult() throws {
-        let context = [
-            ContextItem(id: "chi", kind: .definition, latex: "", symbol: #"\[Chi]"#, parameters: [#"\[Omega]"#],
-                        wolfram: #"1/(m (Subscript[\[Omega], 0]^2 - \[Omega]^2 - I \[Gamma] \[Omega]))"#, grounding: .paper(page: 1)),
-            ContextItem(id: "w0", kind: .definition, latex: "", symbol: #"Subscript[\[Omega], 0]"#, wolfram: "Sqrt[k/m]", grounding: .paper(page: 1)),
-            ContextItem(id: "m", kind: .domain, latex: "m>0", wolfram: "m > 0", grounding: .paper(page: 1)),
-        ]
-        let step = PlannedStep(id: 1, left: #"Abs[\[Chi][\[Omega]]]^2"#, right: #"1/(m^2 ((Subscript[\[Omega], 0]^2 - \[Omega]^2)^2 + \[Gamma]^2 \[Omega]^2))"#, uses: ["chi", "w0", "m"])
-        let script = Checker.standaloneScript(steps: [step], context: context)
-        XCTAssertFalse(script.contains("quodCheck"), script)
-        XCTAssertTrue(script.contains("defs = {"), script)
-        XCTAssertTrue(script.contains("assumptions ="), script)
-        XCTAssertTrue(script.contains("FullSimplify[lhs == rhs, assumptions]"), script)
+    func testShownCallLeavesOutTheCheckerAndLegacyStepResultDecodes() throws {
+        let context = [ContextItem(id: "m", kind: .domain, latex: "m>0", wolfram: "m > 0", grounding: .paper(page: 1))]
+        let step = PlannedStep(id: 1, left: "Sqrt[m^2]", right: "m")
+        let script = try Checker.script(steps: [step], context: context)
+        XCTAssertEqual(Checker.shownCall(script), Checker.call(steps: [step], context: context))
+        XCTAssertTrue(script.hasSuffix(Checker.shownCall(script)))
+        // A result saved before the script marked where the checker ends.
+        XCTAssertEqual(Checker.shownCall("checker\n\n" + Checker.call(steps: [step], context: context)), Checker.call(steps: [step], context: context))
 
         let legacyJSON = #"""
         {"step":{"id":1,"operation":"","left":"x","right":"x","uses":[],"isApproximation":false,"note":"","equations":[]},
@@ -365,15 +378,103 @@ final class RoadmapKernelTests: XCTestCase {
             ContextItem(id: "w", kind: .domain, latex: #"\omega\in\mathbb{R}"#, wolfram: #"Element[\[Omega], Reals]"#, grounding: .paper(page: 1)),
         ]
         let step = PlannedStep(id: 1, left: #"Abs[\[Chi][\[Omega]]]^2"#, right: #"1/(m^2 ((Subscript[\[Omega], 0]^2 - \[Omega]^2)^2 + \[Gamma]^2 \[Omega]^2))"#, uses: ["chi", "w0", "m", "k", "g", "w"])
-        let results = try await Checker.run(steps: [step], context: context, missing: [], with: WolframRunner()).results
-        XCTAssertEqual(results.first?.verdict, .verified)
-        let evaluated = try XCTUnwrap(results.first?.evaluated)
+        let run = try await Checker.run(steps: [step], context: context, missing: [], with: WolframRunner())
+        XCTAssertEqual(run.results.first?.verdict, .verified)
+        let evaluated = try XCTUnwrap(run.results.first?.evaluated)
         XCTAssertTrue(evaluated.contains("FullSimplify["), evaluated)
-        XCTAssertEqual(results.first?.evaluatedResult, "True")
+        XCTAssertEqual(run.results.first?.evaluatedResult, "True")
+    }
+}
 
-        let standalone = Checker.standaloneScript(steps: [step], context: context, results: results)
-        XCTAssertFalse(standalone.contains("quodCheck"), standalone)
-        let answer = try await WolframRunner().run("ToString[\(standalone)]")
-        XCTAssertEqual(answer.text, "True", standalone)
+final class ShownScriptKernelTests: XCTestCase {
+    /// A definition has to go into a derivative or an integral before it is taken. A script that puts it in afterwards answers
+    /// differently from the check, so the window shows the script that ran.
+    func testScriptThatWasRunGivesTheSameVerdictAgain() async throws {
+        _ = try XCTUnwrap(WolframRunner.kernels.first, "No Wolfram kernel")
+        let paper = Grounding.paper(page: 1)
+        let context = [
+            ContextItem(id: "w", kind: .definition, latex: "", symbol: #"\[Omega]"#, wolfram: "Sqrt[g k]", grounding: paper),
+            ContextItem(id: "u", kind: .definition, latex: "", symbol: "u", wolfram: "a x", grounding: paper),
+            ContextItem(id: "g", kind: .domain, latex: "g>0", wolfram: "g > 0", grounding: paper),
+            ContextItem(id: "k", kind: .domain, latex: "k>0", wolfram: "k > 0", grounding: .notFound),
+        ]
+        let steps = [
+            PlannedStep(id: 1, left: #"D[\[Omega], k]"#, right: #"g/(2 \[Omega])"#),
+            PlannedStep(id: 2, left: "Integrate[u, x]", right: "a x^2/2"),
+        ]
+        let run = try await Checker.run(steps: steps, context: context, missing: [], with: WolframRunner())
+        XCTAssertEqual(run.results.map(\.verdict), [.verified, .verified])
+        XCTAssertTrue(Checker.shownCall(run.script).contains("quodCheck["), run.script)
+        let again = try await WolframRunner().run(run.script)
+        XCTAssertEqual(again.text.components(separatedBy: "\"VERIFIED\"").count - 1, 4, again.text)
+    }
+}
+
+final class FarPointTests: XCTestCase {
+    private let steps = [
+        PlannedStep(id: 1, left: "Abs[x - 30]", right: "30 - x"),
+        PlannedStep(id: 2, left: "Abs[y - 1000]", right: "1000 - y"),
+        // True ones, among them one where nearly all digits cancel far out.
+        PlannedStep(id: 3, left: "Abs[x - 30]", right: "Abs[30 - x]"),
+        PlannedStep(id: 4, left: "Sqrt[x^2 + 1] - x", right: "1/(Sqrt[x^2 + 1] + x)"),
+        PlannedStep(id: 5, left: "Cosh[x]^2 - Sinh[x]^2", right: "1"),
+        PlannedStep(id: 6, left: "Gamma[x + 1]", right: "x Gamma[x]"),
+    ]
+    private let context = [
+        ContextItem(id: "x", kind: .domain, latex: "x>0", wolfram: "x > 0", grounding: .paper(page: 1)),
+        ContextItem(id: "y", kind: .domain, latex: "y>0", wolfram: "y > 0", grounding: .paper(page: 1)),
+    ]
+
+    private func assert(_ results: [StepResult]) {
+        XCTAssertEqual(results.count, steps.count)
+        for result in results.prefix(2) { XCTAssertEqual(result.verdict, .wrong, result.finding) }
+        for result in results.dropFirst(2) { XCTAssertNotEqual(result.verdict, .wrong, "\(result.step.left): \(result.finding)") }
+    }
+
+    func testWolframFindsAFailureFarFromZero() async throws {
+        _ = try XCTUnwrap(WolframRunner.kernels.first, "No Wolfram kernel")
+        assert(try await Checker.run(steps: steps, context: context, missing: [], with: WolframRunner()).results)
+    }
+
+    func testSymPyFindsAFailureFarFromZero() async throws {
+        guard await SymPyRunner.resolvePython(requirePlot: false) != nil else { throw XCTSkip("SymPy environment not installed") }
+        assert(try await Checker.run(steps: steps, context: context, missing: [], with: SymPyRunner()).results)
+    }
+}
+
+final class LevelAndRefusalTests: XCTestCase {
+    func testMenuLevelsFollowTheModel() throws {
+        let name = "quod-levels-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        XCTAssertEqual(ModelCatalog.levels(of: "any", from: .codex, in: defaults), ModelProvider.standardLevels(for: .codex))
+        ModelCatalog.remember([ModelChoice(id: "deep", name: "Deep", levels: ["minimal", "high"]),
+                               ModelChoice(id: "plain", name: "Plain", levels: [])], for: .codex, in: defaults)
+        XCTAssertEqual(ModelCatalog.levels(of: "deep", from: .codex, in: defaults), ["minimal", "high"])
+        XCTAssertEqual(ModelCatalog.levels(of: "plain", from: .codex, in: defaults), [])
+    }
+
+    func testRefusalBySymPyDoesNotAskForSyntaxCorrection() {
+        XCTAssertTrue(WolframRefusal(message: "x").correction.contains("Change only its syntax"))
+        let sympy = WolframRefusal(message: "x", fromSymPy: true).correction
+        XCTAssertTrue(sympy.contains("SymPy") && sympy.contains("never what it says"), sympy)
+    }
+}
+
+final class BusyKernelTests: XCTestCase {
+    func testAQuickJobDoesNotWaitForALongOne() async throws {
+        _ = try XCTUnwrap(WolframRunner.kernels.first, "No Wolfram kernel")
+        let runner = WolframRunner()
+        _ = try await runner.run("\"warm\"")
+        let slow = Task { () -> Date in
+            _ = try await runner.run("Module[{start = AbsoluteTime[]}, While[AbsoluteTime[] - start < 20, Null]; \"slow\"]")
+            return Date()
+        }
+        try await Task.sleep(for: .seconds(1))
+        let quick = try await runner.run("\"quick\"")
+        let quickDone = Date()
+        XCTAssertEqual(quick.text, "quick")
+        let slowDone = try await slow.value
+        XCTAssertLessThan(quickDone, slowDone)
     }
 }

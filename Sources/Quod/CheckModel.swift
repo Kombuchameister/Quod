@@ -16,6 +16,8 @@ final class CheckModel: ObservableObject {
     private var task: Task<Void, Never>?
     private var selection: Selection?
     private var sourceKey: String?
+    /// The window the selection was made in, to read it again once an attached PDF is removed.
+    private var window: WindowInfo?
     private let history: HistoryModel?
     private let glossary: GlossaryModel?
     private var activeHistoryID: UUID?
@@ -31,6 +33,7 @@ final class CheckModel: ObservableObject {
     var isWorking: Bool { if case .working = phase { return true }; return false }
     var canReadAgain: Bool { selection != nil }
     var canAttachPDF: Bool { selection != nil }
+    var canDetachPDF: Bool { selection != nil && sourceKey != nil && report?.contextStatus == .attachedPDF }
 
     /// Paper instance suitable for rendering `Page N` quote preview popovers (even for reopened history items).
     var previewPaper: Paper? {
@@ -51,7 +54,9 @@ final class CheckModel: ObservableObject {
         copy.refineProblem = refineProblem
         copy.selection = selection
         copy.sourceKey = sourceKey
-        copy.activeHistoryID = activeHistoryID
+        copy.window = window
+        // What is changed in the pinned window is kept beside the original, not over it.
+        copy.activeHistoryID = nil
         copy.cachedPreviewPaper = cachedPreviewPaper
         return copy
     }
@@ -63,6 +68,7 @@ final class CheckModel: ObservableObject {
         thumbnail = nil
         run { model in
             let window = WindowInfo.under(rect)
+            model.window = window
             async let found = model.finder.paper(in: window)
             let shots = try await Capture.images(of: rect, window: window)
             model.thumbnail = shots.selection
@@ -101,6 +107,7 @@ final class CheckModel: ObservableObject {
         cachedPreviewPaper = nil
         run { model in
             let frontWindow = WindowInfo.all.first { $0.pid != getpid() }
+            model.window = frontWindow
             let found = await model.finder.paper(in: frontWindow)
             model.sourceKey = found.sourceKey
             let status: ContextStatus = found.paper != nil
@@ -129,11 +136,7 @@ final class CheckModel: ObservableObject {
             try Task.checkCancellation()
             model.report = report
             model.recordGlossary(for: report)
-            if let id = model.activeHistoryID {
-                model.history?.update(id, report: report)
-            } else {
-                model.activeHistoryID = model.history?.record(report, thumbnail: model.thumbnail, selection: selection)
-            }
+            model.save(report)
         }
     }
 
@@ -150,7 +153,7 @@ final class CheckModel: ObservableObject {
                 try Task.checkCancellation()
                 self.report = fresh
                 recordGlossary(for: fresh)
-                if let id = activeHistoryID { history?.update(id, report: fresh) }
+                save(fresh)
                 isEdited = false
                 phase = .done
             } catch { if !Task.isCancelled { phase = .failed(error.localizedDescription) } }
@@ -172,7 +175,7 @@ final class CheckModel: ObservableObject {
                 try Task.checkCancellation()
                 self.report = fresh
                 recordGlossary(for: fresh)
-                if let id = activeHistoryID { history?.update(id, report: fresh) }
+                save(fresh)
                 isEdited = false
                 phase = .done
             } catch {
@@ -191,26 +194,49 @@ final class CheckModel: ObservableObject {
             refineProblem = "That file couldn't be opened as a PDF."
             return
         }
+        var updatedSelection = currentSelection
+        updatedSelection.paper = paper
+        updatedSelection.paperNote = nil
+        updatedSelection.contextStatus = .attachedPDF
+        let attached = updatedSelection
+        let (finder, key) = (finder, sourceKey)
+        readAgain("Reading the attached PDF…") {
+            await finder.attach(paper, for: key, fileURL: url)
+            return attached
+        }
+    }
+
+    /// Forgets the attached PDF, reads the window again and runs the check on what it shows.
+    func detachPDF() {
+        guard let currentSelection = selection, let key = sourceKey else { return }
+        let (finder, window) = (finder, window)
+        readAgain("Reading the paper…") {
+            await finder.detach(key)
+            var found = await finder.paper(in: window)
+            // The window may show something else by now.
+            if found.sourceKey != key {
+                found = .init(status: .selectionOnly(reason: "The window now shows something else, so only the selection was read."), sourceKey: key)
+            }
+            var fresh = currentSelection
+            (fresh.paper, fresh.paperNote, fresh.contextStatus) = (found.paper, found.paper == nil ? nil : found.note, found.status)
+            return fresh
+        }
+    }
+
+    private func readAgain(_ stage: String, _ reread: @escaping @Sendable () async -> Selection) {
         task?.cancel()
         refineProblem = ""
-        phase = .working("Reading the attached PDF…")
+        phase = .working(stage)
         task = Task {
-            await finder.attach(paper, for: sourceKey, fileURL: url)
-            var updatedSelection = currentSelection
-            updatedSelection.paper = paper
-            updatedSelection.paperNote = nil
-            updatedSelection.contextStatus = .attachedPDF
-            selection = updatedSelection
             do {
+                let updatedSelection = await reread()
+                try Task.checkCancellation()
+                selection = updatedSelection
                 let fresh = try await ask(updatedSelection)
                 try Task.checkCancellation()
                 report = fresh
                 recordGlossary(for: fresh)
-                if let id = activeHistoryID {
-                    history?.update(id, report: fresh)
-                } else {
-                    activeHistoryID = history?.record(fresh, thumbnail: thumbnail, selection: updatedSelection)
-                }
+                save(fresh)
                 isEdited = false
                 phase = .done
             } catch {
@@ -222,6 +248,15 @@ final class CheckModel: ObservableObject {
         }
     }
 
+    /// Writes a result over the one in history that it came from, or records it as a new one.
+    private func save(_ report: Report) {
+        if let id = activeHistoryID {
+            history?.update(id, report: report)
+        } else {
+            activeHistoryID = history?.record(report, thumbnail: thumbnail, selection: selection)
+        }
+    }
+
     func show(entryID: UUID, report: Report, thumbnail: CGImage?, selection: Selection?) {
         task?.cancel()
         activeHistoryID = entryID
@@ -229,6 +264,7 @@ final class CheckModel: ObservableObject {
         self.thumbnail = thumbnail
         self.selection = selection
         self.sourceKey = nil
+        self.window = nil
         refineProblem = ""
         isEdited = false
         phase = .done

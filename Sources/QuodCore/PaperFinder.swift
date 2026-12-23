@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import PDFKit
 import UniformTypeIdentifiers
 
 public struct AttachedPDFRecord: Sendable, Codable {
@@ -149,9 +150,37 @@ public actor PaperFinder {
             let evicted = attachedOrder.removeLast()
             attachedPapers.removeValue(forKey: evicted)
         }
-        if let fileURL {
+        // A window known only by its number is another window after a restart, so that isn't written down.
+        if let fileURL, !Self.isWindowNumberKey(sourceKey) {
             attachedStore.save(url: fileURL, for: sourceKey)
         }
+    }
+
+    /// Forgets the PDF attached to this window or document.
+    public func detach(_ sourceKey: String?) {
+        guard let sourceKey, !sourceKey.isEmpty else { return }
+        attachedPapers.removeValue(forKey: sourceKey)
+        attachedOrder.removeAll { $0 == sourceKey }
+        attachedStore.remove(for: sourceKey)
+    }
+
+    static func isWindowNumberKey(_ key: String) -> Bool {
+        let parts = key.split(separator: "|", omittingEmptySubsequences: false)
+        return parts.count == 2 && !key.contains("://") && !parts[1].isEmpty && parts[1].allSatisfy(\.isNumber)
+    }
+
+    /// What Paper Memory files a document under when only its text was read. Empty when nothing tells the document from
+    /// others, so that nothing is remembered.
+    static func memoryKey(address: URL?, app: String, windowTitle: String?) -> String {
+        if let address {
+            if address.isFileURL { return address.standardizedFileURL.path }
+            var parts = URLComponents(url: address, resolvingAgainstBaseURL: false)
+            parts?.fragment = nil
+            return parts?.string ?? address.absoluteString
+        }
+        guard let title = windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty, title != app,
+              !title.lowercased().hasPrefix("untitled") else { return "" }
+        return "\(app)|\(title)"
     }
 
     /// Resolves a previously attached PDF from memory or disk store.
@@ -208,11 +237,12 @@ public actor PaperFinder {
             }
         }
 
-        if onWeb == nil, let paper = await openPDF(pid: window.pid, windowTitle: windowTitle, allowSingleMatch: true) {
+        if onWeb == nil, let paper = await openPDF(pid: window.pid, windowTitle: windowTitle) {
             return Found(paper: paper, status: .fullPDF, sourceKey: sourceKey)
         }
 
-        if let element, let paper = await readText(of: element, title: onWeb?.host() ?? windowTitle ?? window.app) {
+        if let element, let paper = await readText(of: element, title: onWeb?.host() ?? windowTitle ?? window.app,
+                                                  key: Self.memoryKey(address: address, app: window.app, windowTitle: windowTitle)) {
             let reason = triedWebPDF
                 ? "The PDF from \(onWeb?.host() ?? window.app) couldn't be fetched (it may require a sign-in). Only scraped text was read, without page images."
                 : "Only text could be read from \(window.app), without page images — equations on other pages may be misread."
@@ -346,7 +376,7 @@ public actor PaperFinder {
     }
 
     /// Silent open-file fallback using `lsof` for PDF viewers that don't expose `kAXDocumentAttribute`.
-    private func openPDF(pid: pid_t, windowTitle: String?, allowSingleMatch: Bool) async -> Paper? {
+    private func openPDF(pid: pid_t, windowTitle: String?) async -> Paper? {
         let executable = "/usr/sbin/lsof"
         guard FileManager.default.isExecutableFile(atPath: executable) else { return nil }
         guard let output = try? await Subprocess.run(
@@ -362,20 +392,24 @@ public actor PaperFinder {
                 guard line.hasPrefix("n/") else { return nil }
                 return String(line.dropFirst())
             }
-        guard let url = Self.matchOpenPDF(paths: paths, windowTitle: windowTitle, allowSingleMatch: allowSingleMatch) else { return nil }
+        guard let url = Self.matchOpenPDF(paths: paths, windowTitle: windowTitle) else { return nil }
         let changed = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         let key = "\(url.standardizedFileURL.path)|\(changed?.timeIntervalSince1970 ?? 0)"
         return keep(key) { Paper(file: url) }
     }
 
-    static func matchOpenPDF(paths: [String], windowTitle: String?, allowSingleMatch: Bool,
-                             fileExists: (String) -> Bool = { FileManager.default.isReadableFile(atPath: $0) }) -> URL? {
+    /// The open PDF that the window names, by its file name or by the title written in it. A program keeps files open that it
+    /// does not show, so a PDF the window doesn't name is left alone, even when it is the only one.
+    static func matchOpenPDF(paths: [String], windowTitle: String?,
+                             fileExists: (String) -> Bool = { FileManager.default.isReadableFile(atPath: $0) },
+                             documentTitle: (URL) -> String? = { PDFDocument(url: $0)?.documentAttributes?[PDFDocumentAttribute.titleAttribute] as? String }) -> URL? {
         let excludedPrefixes = ["/System/", "/Applications/", "/usr/", "/private/var/"]
         let home = NSHomeDirectory()
         let userCachesPrefix = home + "/Library/Caches/"
         let userLibraryPrefix = home + "/Library/"
         let mobileDocsPrefix = home + "/Library/Mobile Documents/"
 
+        guard let title = windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !title.isEmpty else { return nil }
         var seen = Set<String>()
         var candidates: [URL] = []
         for path in paths {
@@ -387,31 +421,30 @@ public actor PaperFinder {
             guard fileExists(path) else { continue }
             candidates.append(URL(fileURLWithPath: path))
         }
-        guard !candidates.isEmpty else { return nil }
 
-        if let title = windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-            let loweredTitle = title.lowercased()
-            var best: (url: URL, score: Int)?
-            for url in candidates {
-                let filename = url.lastPathComponent.lowercased()
-                let stem = url.deletingPathExtension().lastPathComponent.lowercased()
-                var score = 0
-                if filename.count >= 4, loweredTitle.contains(filename) {
-                    score = filename.count
-                } else if stem.count >= 4, loweredTitle.contains(stem) {
-                    score = stem.count
-                }
-                if score > 0, score > (best?.score ?? 0) {
-                    best = (url, score)
-                }
+        /// Whether the name stands in the title by itself, so that "main" isn't found in "Domain walls".
+        func named(_ name: String) -> Bool {
+            var from = title.startIndex
+            while let found = title.range(of: name, range: from..<title.endIndex) {
+                let before = found.lowerBound > title.startIndex ? title[title.index(before: found.lowerBound)] : " "
+                let after = found.upperBound < title.endIndex ? title[found.upperBound] : " "
+                if !before.isLetter, !before.isNumber, !after.isLetter, !after.isNumber { return true }
+                from = title.index(after: found.lowerBound)
             }
-            if let best { return best.url }
+            return false
         }
-
-        if allowSingleMatch, candidates.count == 1 {
-            return candidates[0]
+        func longest(_ score: (URL) -> Int) -> URL? {
+            candidates.map { ($0, score($0)) }.filter { $0.1 > 0 }.max { $0.1 < $1.1 }?.0
         }
-        return nil
+        return longest { url in
+            let filename = url.lastPathComponent.lowercased()
+            let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+            if filename.count >= 4, named(filename) { return filename.count }
+            return stem.count >= 4 && named(stem) ? stem.count : 0
+        } ?? longest { url in
+            let written = documentTitle(url)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            return written.count >= 8 && named(written) ? written.count : 0
+        }
     }
 
     /// The PDF at an address the browser already shows, kept in memory only.
@@ -422,19 +455,19 @@ public actor PaperFinder {
         configuration.timeoutIntervalForResource = 40
         var request = URLRequest(url: url)
         request.setValue("application/pdf,*/*", forHTTPHeaderField: "Accept")
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        request.setValue("Quod/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
         guard let (data, response) = try? await URLSession(configuration: configuration).data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         let name = response.suggestedFilename ?? url.lastPathComponent
         return keep(url.absoluteString) { Paper(data: data, title: name, key: url.absoluteString) }
     }
 
-    private func readText(of element: Accessible, title: String) async -> Paper? {
+    private func readText(of element: Accessible, title: String, key: String) async -> Paper? {
         // A browser starts to describe a page only once it is asked, so the first answer may be empty.
         for attempt in 0..<4 {
             if attempt > 0 { try? await Task.sleep(for: .milliseconds(500)) }
             let pages = (element.webArea ?? element).pages()
-            if pages.reduce(0, { $0 + $1.count }) > 400 { return Paper(title: title, pages: pages) }
+            if pages.reduce(0, { $0 + $1.count }) > 400 { return Paper(title: title, pages: pages, key: key) }
         }
         return nil
     }

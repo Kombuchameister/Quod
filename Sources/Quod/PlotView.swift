@@ -27,13 +27,16 @@ struct PlotView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header
-                    if let status = model.report?.contextStatus, status.isDegradedOrMissing {
+                    if let status = model.report?.contextStatus, status.isDegradedOrMissing || status == .attachedPDF {
                         ContextBanner(
                             status: status,
                             canAttachPDF: model.canAttachPDF,
                             isWorking: model.isWorking,
                             onAttachPDF: { model.attachPDF($0) },
-                            onOpenSettings: onOpenSettings
+                            onOpenSettings: onOpenSettings,
+                            paperName: model.report?.paperTitle,
+                            onRemovePDF: model.canDetachPDF ? { model.detachPDF() } : nil,
+                            removeTitle: "Remove and Plot Again"
                         )
                     }
                     // Once the picture is there it takes the selection's place at the top.

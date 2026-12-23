@@ -164,78 +164,25 @@ public enum Checker {
         return out
     }
 
-    /// Clean, self-contained Wolfram Language script using only built-in functions (no `quodCheck` wrapper).
-    /// Suitable for display in the result panel and pasting directly into Mathematica for manual verification.
-    public static func standaloneScript(steps: [PlannedStep], context: [ContextItem], results: [StepResult] = []) -> String {
-        let used = context.filter(\.isEnabled)
-        let definitions = used.filter { $0.kind == .definition && !$0.isClaim }
-        let assumptions = assumed(steps, used)
-        let hasDefs = !definitions.isEmpty
-        let hasAssumptions = !assumptions.isEmpty
-        let applyDefs = hasDefs ? " //. defs" : ""
-        let multiStep = steps.count > 1
-
-        var sections: [String] = []
-        if hasDefs {
-            let body = definitions.map { "  \($0.code)" }.joined(separator: ",\n")
-            sections.append("(* Definitions *)\ndefs = {\n\(body)\n};")
-        }
-        if hasAssumptions {
-            let cond = assumptions.map { "(\($0.code))" }.joined(separator: " && ")
-            sections.append("(* Assumptions *)\nassumptions = (\(cond))\(applyDefs);")
-        }
-
-        let resultsByID = Dictionary(uniqueKeysWithValues: results.map { ($0.id, $0) })
-        for (index, step) in steps.enumerated() {
-            var lines: [String] = []
-            if multiStep {
-                lines.append("(* Step \(step.id) *)")
-            }
-            let suffix = multiStep ? "\(index + 1)" : ""
-            if !step.equations.isEmpty {
-                if let statement = resultsByID[step.id]?.statement, !statement.isEmpty {
-                    lines.append(laidOut(statement))
-                } else {
-                    let eqList = step.equations.compactMap { id in used.first(where: { $0.id == id })?.code }
-                    if eqList.isEmpty {
-                        lines.append("(* No enabled equations for this step. *)")
-                    } else {
-                        let eqsVar = "eqs\(suffix)"
-                        lines.append("\(eqsVar) = {\n\(eqList.map { "  \($0)" }.joined(separator: ",\n"))\n}\(applyDefs);")
-                        if !step.left.isEmpty {
-                            lines.append("Solve[\(eqsVar), \(step.left)]")
-                        } else if hasAssumptions {
-                            lines.append("FullSimplify[And @@ \(eqsVar), assumptions]")
-                        } else {
-                            lines.append("FullSimplify[And @@ \(eqsVar)]")
-                        }
-                    }
-                }
-            } else if let claim = step.claim, !claim.isEmpty {
-                let claimVar = "claim\(suffix)"
-                lines.append("\(claimVar) = (\(claim))\(applyDefs);")
-                lines.append(hasAssumptions ? "FullSimplify[\(claimVar), assumptions]" : "FullSimplify[\(claimVar)]")
-            } else {
-                let lhsVar = "lhs\(suffix)"
-                let rhsVar = "rhs\(suffix)"
-                lines.append("\(lhsVar) = (\(step.left))\(applyDefs);")
-                lines.append("\(rhsVar) = (\(step.right))\(applyDefs);")
-                if let tol = step.tolerance {
-                    let tolStr = String(format: "%.12f", tol)
-                    lines.append("N[Abs[\(lhsVar) - \(rhsVar)] <= \(tolStr) Max[Abs[\(lhsVar)], Abs[\(rhsVar)]]]")
-                } else {
-                    lines.append(hasAssumptions ? "FullSimplify[\(lhsVar) == \(rhsVar), assumptions]" : "FullSimplify[\(lhsVar) == \(rhsVar)]")
-                }
-            }
-            sections.append(lines.joined(separator: "\n"))
-        }
-        return sections.joined(separator: "\n\n")
-    }
+    /// What stands between the checker and what it was asked, in a script.
+    private static let callMarker = "\n\n(* What was checked *)\n"
 
     /// The script for these steps under this context. It is both what runs and what the window shows.
     public static func script(steps: [PlannedStep], context: [ContextItem]) throws -> String {
+        try script(asking: call(steps: steps, context: context))
+    }
+
+    private static func script(asking question: String) throws -> String {
         let core = try String(contentsOf: WolframRunner.resource("check.wl"), encoding: .utf8)
-        return core.trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n" + call(steps: steps, context: context)
+        return core.trimmingCharacters(in: .whitespacesAndNewlines) + callMarker + question
+    }
+
+    /// The part of a script that was run which differs from check to check, without the checker itself.
+    public static func shownCall(_ script: String) -> String {
+        if let marker = script.range(of: callMarker, options: .backwards) { return String(script[marker.upperBound...]) }
+        // Results saved before the marker was written.
+        if let call = script.range(of: "\n\nquodCheck[", options: .backwards) { return "quodCheck[" + script[call.upperBound...] }
+        return script
     }
 
     /// The part of the script that differs from check to check.
@@ -259,20 +206,21 @@ public enum Checker {
     }
 
     public static func run(steps: [PlannedStep], context: [ContextItem], missing: [MissingContext],
-                           with runner: WolframRunner) async throws -> (results: [StepResult], answer: WolframRunner.Answer?, shown: [String: String]) {
+                           with runner: WolframRunner) async throws -> (results: [StepResult], answer: WolframRunner.Answer?, shown: [String: String], script: String) {
         let checkable = steps.filter { $0.claim != nil || (!$0.left.isEmpty && !$0.right.isEmpty) || !$0.equations.isEmpty }
-        guard !checkable.isEmpty else { return (steps.map { StepResult(step: $0, verdict: .unchecked, finding: $0.note) }, nil, [:]) }
+        guard !checkable.isEmpty else { return (steps.map { StepResult(step: $0, verdict: .unchecked, finding: $0.note) }, nil, [:], "") }
         let enabled = context.filter(\.isEnabled)
         let grounded = enabled.filter(\.grounding.isGrounded)
+        let ran: String
         let answer: WolframRunner.Answer
         let all: [JSONValue]
         let without: [JSONValue]?
         // What rests on something that isn't in the paper is only conditional, unless it holds without that too.
         // Run both passes inside a single Wolfram kernel invocation to avoid cold-starting two kernels in parallel.
         if grounded.count < enabled.count {
-            let core = try String(contentsOf: WolframRunner.resource("check.wl"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-            let combined = core + "\n\n\"[\" <> " + call(steps: checkable, context: enabled) + " <> \",\" <> " + call(steps: checkable, context: grounded) + " <> \"]\""
-            answer = try await runner.run(combined)
+            ran = try script(asking: "(* With everything listed, and again with only what the paper states. *)\n\"[\" <> " + call(steps: checkable, context: enabled)
+                             + " <> \",\" <> " + call(steps: checkable, context: grounded) + " <> \"]\"")
+            answer = try await runner.run(ran)
             guard let pair = try? JSONValue.parse(Data(answer.text.utf8)).arrayValue, pair.count == 2,
                   let fullList = pair[0].arrayValue, fullList.count == checkable.count,
                   let groundedList = pair[1].arrayValue, groundedList.count == checkable.count else {
@@ -281,7 +229,8 @@ public enum Checker {
             all = fullList
             without = groundedList
         } else {
-            answer = try await runner.run(script(steps: checkable, context: enabled))
+            ran = try script(steps: checkable, context: enabled)
+            answer = try await runner.run(ran)
             all = try parse(answer.text, count: checkable.count)
             without = nil
         }
@@ -297,7 +246,7 @@ public enum Checker {
             }
             results[step.id] = judge(step, all[index], without: without?[index], context: enabled, missing: missing, shown: shown)
         }
-        return (steps.map { results[$0.id] ?? StepResult(step: $0, verdict: .unchecked, finding: $0.note.isEmpty ? "There is nothing here Wolfram can check." : $0.note) }, answer, shown)
+        return (steps.map { results[$0.id] ?? StepResult(step: $0, verdict: .unchecked, finding: $0.note.isEmpty ? "There is nothing here Wolfram can check." : $0.note) }, answer, shown, ran)
     }
 
     public static func run(steps: [PlannedStep], context: [ContextItem], missing: [MissingContext],

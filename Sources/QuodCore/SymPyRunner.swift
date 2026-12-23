@@ -273,7 +273,8 @@ print(json.dumps(out))
     }
 
     public func run(request: JSONValue, on pythonPath: String) async throws -> Answer {
-        if useWarmWorker {
+        // The warm worker takes one job at a time, so one that would wait gets a process of its own.
+        if useWarmWorker, await !WarmSymPyPool.shared.isWorking {
             return try await WarmSymPyPool.shared.run(request: request, on: pythonPath, timeLimit: timeLimit)
         }
         return try await runOneShot(request: request, on: pythonPath)
@@ -324,7 +325,7 @@ print(json.dumps(out))
         }
         let answer = try JSONValue.parse(data)
         guard answer["ok"]?.boolValue == true, let text = answer["text"]?.stringValue else {
-            throw WolframRefusal(message: answer["error"]?.stringValue ?? "SymPy gave no answer.")
+            throw WolframRefusal(message: answer["error"]?.stringValue ?? "SymPy gave no answer.", fromSymPy: true)
         }
         return Answer(
             text: text,
@@ -573,6 +574,8 @@ public actor WarmSymPyPool {
         session?.isAlive == true
     }
 
+    var isWorking: Bool { isBusy }
+
     public func shutdown() {
         idleTask?.cancel()
         idleTask = nil
@@ -678,7 +681,7 @@ public actor WarmSymPyPool {
         scheduleIdleShutdown()
 
         guard answer["ok"]?.boolValue == true, let text = answer["text"]?.stringValue else {
-            throw WolframRefusal(message: answer["error"]?.stringValue ?? "SymPy gave no answer.")
+            throw WolframRefusal(message: answer["error"]?.stringValue ?? "SymPy gave no answer.", fromSymPy: true)
         }
         return SymPyRunner.Answer(
             text: text,

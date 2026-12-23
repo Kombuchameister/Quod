@@ -74,6 +74,11 @@ public struct WolframRunner: Sendable {
 
     private func run(_ code: String, on kernel: String) async throws -> Answer {
         if useWarmWorker {
+            // The warm kernel takes one job at a time. One that would wait gets a kernel of its own, where the licence allows
+            // a second, so that a long check doesn't hold up a plot.
+            if await WarmWolframPool.shared.isWorking {
+                do { return try await runOneShot(code, on: kernel) } catch is KernelRefused {}
+            }
             return try await WarmWolframPool.shared.run(code: code, on: kernel, timeLimit: timeLimit)
         }
         return try await runOneShot(code, on: kernel)
@@ -120,7 +125,16 @@ public struct WolframRunner: Sendable {
 /// The code itself was refused: it doesn't parse or uses something that isn't allowed, so better code may work.
 public struct WolframRefusal: LocalizedError, Sendable {
     public let message: String
+    /// Refused by SymPy, which reads only part of the language: the code itself may be sound.
+    public var fromSymPy = false
     public var errorDescription: String? { message }
+
+    /// How the model is asked to write its answer again.
+    var correction: String {
+        fromSymPy
+            ? "Write it so that it can be read: the check runs in SymPy, which reads only part of the Wolfram Language. Change only how an expression is written, never what it says. Where a part can't be written another way with the same meaning, leave it as printed."
+            : "Give it again with the Wolfram Language corrected. Change only its syntax; keep what the selection says as printed."
+    }
 }
 
 /// Maintains a single warm sandboxed Wolfram kernel worker per app to avoid cold-start overhead.
@@ -275,6 +289,8 @@ public actor WarmWolframPool {
     public var isRunning: Bool {
         session?.isAlive == true
     }
+
+    var isWorking: Bool { isBusy }
 
     public func shutdown() {
         idleTask?.cancel()

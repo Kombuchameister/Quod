@@ -391,6 +391,28 @@ final class SymPyKernelTests: XCTestCase {
         XCTAssertEqual(String(decoding: pdf.prefix(5), as: UTF8.self), "%PDF-")
     }
 
+    func testSymPyStandaloneScriptDeclaresIntegrationVariables() async throws {
+        let py = try await requireSymPy(plot: false)
+        let steps = [
+            PlannedStep(id: 1, left: "Integrate[Exp[-a x^2], {x, -Infinity, Infinity}]", right: "Sqrt[Pi/a]"),
+            PlannedStep(id: 2, left: "Sum[j, {j, 1, n}]", right: "n (n + 1)/2"),
+        ]
+        let context = [domain("a > 0"), domain("Element[n, Integers]"), domain("n > 0")]
+        let run = try await Checker.run(steps: steps, context: context, missing: [], with: SymPyRunner())
+        let url = FileManager.default.temporaryDirectory.appending(path: "quod-iterators-\(UUID().uuidString).py")
+        try run.standaloneScript.write(to: url, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: py)
+        process.arguments = ["-B", url.path]
+        let out = Pipe()
+        process.standardOutput = out
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, run.standaloneScript)
+        XCTAssertEqual(String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self), "True\nTrue\n", run.standaloneScript)
+    }
+
     func testSymPyExactExpressionAndStandaloneScriptExecuteDirectly() async throws {
         let py = try await requireSymPy(plot: false)
         let w0 = #"Subscript[\[Omega], 0]"#

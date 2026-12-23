@@ -172,7 +172,8 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let checkHeader = NSMenuItem(title: "Check Thinking", action: nil, keyEquivalent: "")
         checkHeader.isEnabled = false
         submenu.addItem(checkHeader)
-        let levels = ModelProvider.standardLevels(for: current)
+        let listed = ModelCatalog.levels(of: current.model, from: current)
+        let levels = listed.isEmpty ? [""] : listed
         for level in levels {
             let item = NSMenuItem(title: ModelProvider.levelName(level), action: #selector(selectCheckEffort(_:)), keyEquivalent: "")
             item.target = self

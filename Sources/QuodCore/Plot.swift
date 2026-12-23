@@ -607,9 +607,8 @@ extension Engine {
             for idx in plan.parameters.indices {
                 let param = plan.parameters[idx]
                 if let old = report.plan.parameters.first(where: { $0.name == param.name }) {
-                    if old.grounding == .user && param.grounding == .notFound {
-                        plan.parameters[idx].grounding = .user
-                    } else if old.value != param.value && param.grounding == .notFound {
+                    // Only a value that is still the user's own stays theirs. One the model changed is its choice.
+                    if old.grounding == .user && param.grounding == .notFound && old.value == param.value {
                         plan.parameters[idx].grounding = .user
                     }
                 }

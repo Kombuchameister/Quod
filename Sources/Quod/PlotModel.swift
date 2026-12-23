@@ -18,6 +18,8 @@ final class PlotModel: ObservableObject {
     private var task: Task<Void, Never>?
     private var selection: Selection?
     private var sourceKey: String?
+    /// The window the selection was made in, to read it again once an attached PDF is removed.
+    private var window: WindowInfo?
     private let finder: PaperFinder
     private let history: HistoryModel?
     private let glossary: GlossaryModel?
@@ -33,6 +35,7 @@ final class PlotModel: ObservableObject {
     var isWorking: Bool { if case .working = phase { return true }; return false }
     var canReadAgain: Bool { selection != nil }
     var canAttachPDF: Bool { selection != nil }
+    var canDetachPDF: Bool { selection != nil && sourceKey != nil && report?.contextStatus == .attachedPDF }
 
     var canResetValues: Bool {
         guard let current = report?.plan, let original = originalPlan else { return false }
@@ -64,7 +67,9 @@ final class PlotModel: ObservableObject {
         copy.redrawProblem = redrawProblem
         copy.selection = selection
         copy.sourceKey = sourceKey
-        copy.activeHistoryID = activeHistoryID
+        copy.window = window
+        // What is changed in the pinned window is kept beside the original, not over it.
+        copy.activeHistoryID = nil
         copy.cachedPreviewPaper = cachedPreviewPaper
         return copy
     }
@@ -93,6 +98,7 @@ final class PlotModel: ObservableObject {
         thumbnail = nil
         run { model in
             let window = WindowInfo.under(rect)
+            model.window = window
             async let found = model.finder.paper(in: window)
             let shots = try await Capture.images(of: rect, window: window)
             model.thumbnail = shots.selection
@@ -133,6 +139,7 @@ final class PlotModel: ObservableObject {
         cachedPreviewPaper = nil
         run { model in
             let frontWindow = WindowInfo.all.first { $0.pid != getpid() }
+            model.window = frontWindow
             let found = await model.finder.paper(in: frontWindow)
             model.sourceKey = found.sourceKey
             let status: ContextStatus = found.paper != nil
@@ -163,11 +170,7 @@ final class PlotModel: ObservableObject {
             model.report = report
             model.originalPlan = report.plan
             model.recordGlossary(for: report)
-            if let id = model.activeHistoryID {
-                model.history?.update(id, plot: report)
-            } else {
-                model.activeHistoryID = model.history?.record(report, thumbnail: model.thumbnail, selection: selection)
-            }
+            model.save(report)
         }
     }
 
@@ -184,7 +187,7 @@ final class PlotModel: ObservableObject {
                 try Task.checkCancellation()
                 self.report = fresh
                 recordGlossary(for: fresh)
-                if let id = activeHistoryID { history?.update(id, plot: fresh) }
+                save(fresh)
                 isEdited = false
                 phase = .done
             } catch { if !Task.isCancelled { (redrawProblem, phase) = (error.localizedDescription, .done) } }
@@ -207,7 +210,7 @@ final class PlotModel: ObservableObject {
                 self.report = fresh
                 self.originalPlan = fresh.plan
                 recordGlossary(for: fresh)
-                if let id = activeHistoryID { history?.update(id, plot: fresh) }
+                save(fresh)
                 isEdited = false
                 phase = .done
             } catch {
@@ -226,27 +229,50 @@ final class PlotModel: ObservableObject {
             redrawProblem = "That file couldn't be opened as a PDF."
             return
         }
+        var updatedSelection = currentSelection
+        updatedSelection.paper = paper
+        updatedSelection.paperNote = nil
+        updatedSelection.contextStatus = .attachedPDF
+        let attached = updatedSelection
+        let (finder, key) = (finder, sourceKey)
+        readAgain("Reading the attached PDF…") {
+            await finder.attach(paper, for: key, fileURL: url)
+            return attached
+        }
+    }
+
+    /// Forgets the attached PDF, reads the window again and runs the plot on what it shows.
+    func detachPDF() {
+        guard let currentSelection = selection, let key = sourceKey else { return }
+        let (finder, window) = (finder, window)
+        readAgain("Reading the paper…") {
+            await finder.detach(key)
+            var found = await finder.paper(in: window)
+            // The window may show something else by now.
+            if found.sourceKey != key {
+                found = .init(status: .selectionOnly(reason: "The window now shows something else, so only the selection was read."), sourceKey: key)
+            }
+            var fresh = currentSelection
+            (fresh.paper, fresh.paperNote, fresh.contextStatus) = (found.paper, found.paper == nil ? nil : found.note, found.status)
+            return fresh
+        }
+    }
+
+    private func readAgain(_ stage: String, _ reread: @escaping @Sendable () async -> Selection) {
         task?.cancel()
         redrawProblem = ""
-        phase = .working("Reading the attached PDF…")
+        phase = .working(stage)
         task = Task {
-            await finder.attach(paper, for: sourceKey, fileURL: url)
-            var updatedSelection = currentSelection
-            updatedSelection.paper = paper
-            updatedSelection.paperNote = nil
-            updatedSelection.contextStatus = .attachedPDF
-            selection = updatedSelection
             do {
+                let updatedSelection = await reread()
+                try Task.checkCancellation()
+                selection = updatedSelection
                 let fresh = try await ask(updatedSelection)
                 try Task.checkCancellation()
                 report = fresh
                 originalPlan = fresh.plan
                 recordGlossary(for: fresh)
-                if let id = activeHistoryID {
-                    history?.update(id, plot: fresh)
-                } else {
-                    activeHistoryID = history?.record(fresh, thumbnail: thumbnail, selection: updatedSelection)
-                }
+                save(fresh)
                 isEdited = false
                 phase = .done
             } catch {
@@ -258,6 +284,15 @@ final class PlotModel: ObservableObject {
         }
     }
 
+    /// Writes a result over the one in history that it came from, or records it as a new one.
+    private func save(_ report: PlotReport) {
+        if let id = activeHistoryID {
+            history?.update(id, plot: report)
+        } else {
+            activeHistoryID = history?.record(report, thumbnail: thumbnail, selection: selection)
+        }
+    }
+
     func show(entryID: UUID, report: PlotReport, thumbnail: CGImage?, selection: Selection?) {
         task?.cancel()
         activeHistoryID = entryID
@@ -266,6 +301,7 @@ final class PlotModel: ObservableObject {
         self.thumbnail = thumbnail
         self.selection = selection
         self.sourceKey = nil
+        self.window = nil
         self.cachedPreviewPaper = nil
         redrawProblem = ""
         isEdited = false

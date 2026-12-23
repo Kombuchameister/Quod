@@ -120,8 +120,7 @@ public struct Engine: Sendable {
             progress(.checking)
             do {
                 let checked = try await Checker.run(steps: steps, context: context, missing: missing, with: runner)
-                let script = (try? Checker.script(steps: steps, context: context)) ?? ""
-                return (checked.results, Self.kernelName(checked.answer), checked.shown, script, .wolfram)
+                return (checked.results, Self.kernelName(checked.answer), checked.shown, checked.script, .wolfram)
             } catch let refusal as WolframRefusal {
                 throw refusal
             } catch {
@@ -268,7 +267,7 @@ public struct Engine: Sendable {
             question.ask = """
             Prepare the selection for checking. An earlier answer was refused: \(refusal.message)
             That answer was: \(String(decoding: try answer.data(), as: UTF8.self))
-            Give it again with the Wolfram Language corrected. Change only its syntax; keep what the selection says as printed.
+            \(refusal.correction)
             """
             (answer, model) = try await client.ask(question)
             plan = Planner.plan(from: answer, model: model, paper: paper, page: page, screen: screen)
@@ -364,7 +363,8 @@ public struct Engine: Sendable {
             question.ask = """
             The updated answer was refused: \(refusal.message)
             That answer was: \(String(decoding: try answer.data(), as: UTF8.self))
-            Give it again with the Wolfram Language corrected while keeping the user's instruction: "\(instruction)"
+            \(refusal.correction)
+            Keep the user's instruction: "\(instruction)"
             """
             (answer, model) = try await client.ask(question)
             plan = Planner.plan(from: answer, model: model, paper: paper, page: report.page, screen: screen)

@@ -11,7 +11,8 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
   {defs, given, steps, subs, loose, running, atoms, named, isIndexed, indexedHeads, exact, isName, rules, eqRules, substitute, circular, assumParts, scalarAssumParts, matAssumParts, assum, scalarAssum, varsOf, symHead, dummy, domainNames, hidden = {}, stopAt, within, unknownQ, holdTogether, assumState, trusted, oneOf,
    matPredMap, matPredRules, matPredBack, quodMatProp, ncProd, matHeads, opHeads, ncHeads, matrixHeadsAll,
    isMatOrOpAssumQ, checkMatAssumClash, extractMatSpecs, checkNonCommutative, checkMatrix,
-   inert, areaOf, sumOf, productOf, apart, atPoint, sizeOf, tex, text, checkOne, shownDef, results, solveFor, decide, asWritten, shownText},
+   inert, areaOf, sumOf, productOf, apart, atPoint, sizeOf, tex, text, checkOne, shownDef, results, solveFor, decide, asWritten, shownText,
+   dimsNamed, madeSizes = {}},
   symHead = Head[Unevaluated[dummy]];
   (* Intercept *MatrixQ predicates while still inside Hold so WL doesn't evaluate HermitianMatrixQ[A] to False. *)
   matPredMap = {
@@ -42,7 +43,13 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
   {defs, given, steps} = {defsIn, givenIn, stepsIn} /. atoms;
   given = given /. matPredRules;
   steps = steps /. matPredRules;
-  named[e_] := (e /. matPredBack) //. (atoms /. {(a_ -> b_) :> (b -> a), (Verbatim[RuleDelayed][Subscript[base_, __], fresh_[__]]) :> (fresh[l__] :> Subscript[base, l])});
+  (* A size that nothing states is a symbol of the checker's own: it is written as a letter the selection doesn't use. *)
+  dimsNamed[e_] := Module[{sizes, free},
+    sizes = Select[madeSizes, ! FreeQ[{e}, #] &];
+    If[sizes === {}, Return[e, Module]];
+    free = Select[{n, m, k, p, q, r}, FreeQ[{defsIn, givenIn, stepsIn}, #] &];
+    e /. Thread[Take[sizes, UpTo[Length[free]]] -> Take[free, UpTo[Length[sizes]]]]];
+  named[e_] := dimsNamed[e /. matPredBack] //. (atoms /. {(a_ -> b_) :> (b -> a), (Verbatim[RuleDelayed][Subscript[base_, __], fresh_[__]]) :> (fresh[l__] :> Subscript[base, l])});
   tex[h_] := Quiet@Check[StringTake[ToString[TeXForm[named[h]]], UpTo[6000]], ""];
   text[e_] := StringTake[StringReplace[ToString[named[e] /. {areaOf -> "Integrate", sumOf -> "Sum", productOf -> "Product"}, InputForm],
       {"\"Integrate\"[" -> "Integrate[", "\"Sum\"[" -> "Sum[", "\"Product\"[" -> "Product["}], UpTo[3000]];
@@ -647,7 +654,7 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
     allExprs = Join[List @@ full, matAssumParts];
     (* Extract explicit Matrix/Vector declarations and properties. *)
     inferSpecs[] := Module[{shapeOk = True, exprShape, freshDim, nFresh = 0, usedAsCol = {}},
-      freshDim[] := (nFresh++; Module[{dm}, dm]);
+      freshDim[] := (nFresh++; Module[{dm}, AppendTo[madeSizes, dm]; dm]);
       (* First pass: explicit declarations in assumptions *)
       Do[
         Replace[p, {
@@ -1204,7 +1211,7 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
             With[{rReal = runTrials["real", None, commPairs =!= {}, 4, False]},
               If[rReal[[1]] >= 3 && rReal[[2]] === None,
                 isCond = True;
-                With[{s = First[untyped], d = matDims[First[untyped]]},
+                With[{s = First[untyped], d = findRoot /@ matDims[First[untyped]]},
                   cond = <|"condition" -> text[Element[s, Matrices[d, Reals]]],
                            "conditionTeX" -> tex[Element[s, Matrices[d, Reals]]],
                            "conditionProved" -> False|>]]]];
@@ -1241,7 +1248,7 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
 
   checkOne[held_Hold, tolerance_, equationIn_Hold : Hold[]] := Module[
     {solved = None, worked = None, name, found, solving, goal, told = None, written, verdict, statement = "", decided = "", evalExpr = "", evalOut = "", asked = False, eliminated = {}, plainAnswer, failsAt, proved, refuted, safely, side, numL, numR, rough, counted, answer, isEquation, full, start = AbsoluteTime[], sides, lhs, rhs, diff, zero, simp, own, vars, implied, reals, ints, negOnly, posOnly,
-      signed, open, draw, compare, sample, allowedQ, point, diagnose, under, bad = None, okPos = 0, okSigned = 0, okReal = 0, okComplex = 0, claim, result},
+      signed, open, draw, compare, sample, allowedQ, farValues, exactly, farPoints, point, diagnose, under, bad = None, okPos = 0, okSigned = 0, okReal = 0, okComplex = 0, claim, result},
     isEquation = Length[held] == 2;
     full = substitute[exact[held]];
     plainAnswer[tag_, extra_] := Join[<|"tag" -> tag,
@@ -1400,6 +1407,29 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
       If[ListQ[sharp] && AllTrue[sharp, NumericQ],
         Return[{AllTrue[sharp, TrueQ[# == 0] || TrueQ[Abs[#] <= 10^-15 * size] &], lv, rv}, Module]];
       Which[TrueQ[err <= 10^-5 * size], {True, lv, rv}, size > 10^-8, {False, lv, rv}, True, None]];
+    (* The random points are small, and a claim can hold there and fail further out, as |x - 30| == 30 - x does. So large values,
+       and values past the numbers written in the step, are tried too. Only a difference that 30 digits confirm counts. *)
+    farValues = With[{written = DeleteDuplicates@Abs@Cases[{lhs, rhs, assum},
+          r_ /; (Head[r] === Integer || Head[r] === Rational) && 4 < Abs[r] < 10^5, {0, Infinity}]},
+      Join[{37, 413}, Flatten[{# + 7/10, 3 #/2 + 1/10} & /@ Take[written, UpTo[4]]]]];
+    exactly[at_] := Module[{x = at /. (s_ -> z_) :> (s -> Rationalize[z, 0]), l, r, err, size},
+      {l, r} = Quiet@TimeConstrained[Block[{$MaxExtraPrecision = 2000}, {N[lhs /. x, 30], N[rhs /. x, 30]}], 1, {None, None}];
+      If[! AllTrue[Flatten[{l, r}], NumericQ[#] && Precision[#] >= 20 &], Return[None, Module]];
+      err = Max[Abs[Flatten[{l - r}]]];
+      size = Max[Abs[Flatten[{l, r}]]];
+      {TrueQ[err <= If[tolerance === None, 10^-9, tolerance] * size] || TrueQ[err == 0], N[l], N[r]}];
+    farPoints[flips_] := Module[{count = 0, flipped, at, got, groups},
+      groups = If[Length[vars] > 1, Prepend[List /@ vars, vars], {vars}];
+      Do[
+        If[bad === None,
+          at = Table[v -> If[MemberQ[group, v] && ! MemberQ[counted, v],
+              If[MemberQ[ints, v], Ceiling[value], value] * If[MemberQ[flipped, v] || MemberQ[negOnly, v], -1, 1],
+              draw[v, flipped, {}]], {v, vars}];
+          If[allowedQ[at],
+            got = exactly[at];
+            Which[got === None, Null, First[got], count++, True, bad = {at, flipped, got[[2]], got[[3]]}]]],
+        {flipped, If[flips === {}, {{}}, {{}, flips}]}, {value, farValues}, {group, groups}];
+      count];
     (* Counts the points where both sides agree and stops at the first where they don't. The symbols in "flips" are made
        negative one at a time, then together, then in random groups; those in "turned" take complex values. *)
     sample[flips_, turned_] := Module[{groups, count = 0, tries = 0, flipped, at, got},
@@ -1413,6 +1443,7 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
             got = compare[at];
             Which[got === None, Null, First[got], count++, True, bad = {at, flipped, got[[2]], got[[3]]}]]],
         If[rough, 12, 4], Null];
+      If[bad === None && ! rough && turned === {} && own =!= {}, within[count += farPoints[flips], 4, Null]];
       count];
     point[] := <|"at" -> If[own === {}, "", StringRiffle[text /@ Select[bad[[1]], MemberQ[own, First[#]] &], ", "]],
       "leftValue" -> text[bad[[3]]], "rightValue" -> text[bad[[4]]]|>;

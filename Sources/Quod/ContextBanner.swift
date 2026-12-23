@@ -3,13 +3,17 @@ import QuodCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Prominent warning shown only when silent background context retrieval failed or degraded.
+/// A warning when silent background context retrieval failed or degraded, and a note while an attached PDF stands in for the paper.
 struct ContextBanner: View {
     let status: ContextStatus
     let canAttachPDF: Bool
     let isWorking: Bool
     let onAttachPDF: (URL) -> Void
     var onOpenSettings: () -> Void = {}
+    var paperName: String? = nil
+    /// nil where the window can't be read again, as for a result opened from history.
+    var onRemovePDF: (() -> Void)? = nil
+    var removeTitle = "Remove and Check Again"
 
     private var titleAndReason: (title: String, reason: String, icon: String)? {
         switch status {
@@ -23,7 +27,17 @@ struct ContextBanner: View {
     }
 
     var body: some View {
-        if let info = titleAndReason {
+        if status == .attachedPDF {
+            HStack(spacing: 8) {
+                Label("Paper: the PDF you attached\(paperName.map { ", " + $0 } ?? "")", systemImage: "paperclip")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(paperName ?? "")
+                Spacer(minLength: 0)
+                if let onRemovePDF {
+                    Button(removeTitle, action: onRemovePDF).controlSize(.small).disabled(isWorking)
+                        .help("Forget this PDF for this window and read the window again")
+                }
+            }
+        } else if let info = titleAndReason {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: info.icon)

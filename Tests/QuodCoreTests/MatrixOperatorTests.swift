@@ -61,13 +61,13 @@ final class MatrixOperatorUnitTests: XCTestCase {
         XCTAssertEqual(Checker.tidy(#"\text{MatrixExp}[i H]"#), #"\exp[i H]"#)
     }
 
-    func testStandaloneScriptExportForMatrixAndOperatorSteps() {
+    func testScriptCallForMatrixAndOperatorSteps() {
         let matStep = PlannedStep(id: 1, left: "Transpose[A . B]", right: "Transpose[B] . Transpose[A]")
         let matCtx = [
             ContextItem(id: "m1", kind: .domain, latex: "A \\in \\mathbb{C}^{m\\times k}", wolfram: "Element[A, Matrices[{m, k}, Complexes]]", grounding: .paper(page: 1)),
             ContextItem(id: "m2", kind: .domain, latex: "B \\in \\mathbb{C}^{k\\times m}", wolfram: "Element[B, Matrices[{k, m}, Complexes]]", grounding: .paper(page: 1)),
         ]
-        let wlMat = Checker.standaloneScript(steps: [matStep], context: matCtx)
+        let wlMat = Checker.call(steps: [matStep], context: matCtx)
         XCTAssertTrue(wlMat.contains("Transpose[A . B]"), wlMat)
         XCTAssertTrue(wlMat.contains("Matrices[{m, k}, Complexes]"), wlMat)
 
@@ -75,7 +75,7 @@ final class MatrixOperatorUnitTests: XCTestCase {
         let opCtx = [
             ContextItem(id: "r1", kind: .relation, latex: "[a, a^\\dagger] = 1", wolfram: "a ** ConjugateTranspose[a] - ConjugateTranspose[a] ** a == 1", grounding: .paper(page: 1)),
         ]
-        let wlOp = Checker.standaloneScript(steps: [opStep], context: opCtx)
+        let wlOp = Checker.call(steps: [opStep], context: opCtx)
         XCTAssertTrue(wlOp.contains("ConjugateTranspose[a]"), wlOp)
         XCTAssertTrue(wlOp.contains("**"), wlOp)
     }
@@ -96,6 +96,14 @@ final class MatrixOperatorWolframTests: XCTestCase {
 
     private func relation(_ code: String) -> ContextItem {
         ContextItem(id: code, kind: .relation, latex: code, wolfram: code, grounding: .paper(page: 1))
+    }
+
+    func testUnstatedMatrixSizesAreWrittenAsLetters() async throws {
+        let results = try await runSteps([(left: "ConjugateTranspose[H]", right: "Transpose[H]", claim: nil)])
+        let result = try XCTUnwrap(results.first)
+        XCTAssertEqual(result.verdict, .conditional, result.finding)
+        XCTAssertFalse(result.finding.contains("dm"), result.finding)
+        XCTAssertTrue(result.finding.contains("H"), result.finding)
     }
 
     func testMatrixSymbolicAndRandomizedIdentities() async throws {
@@ -648,6 +656,10 @@ final class MatrixOperatorSymPyTests: XCTestCase {
             with: SymPyRunner()
         )
         XCTAssertEqual(opRun.standaloneScript.contains(".H"), true)
+        // Plain symbols do not stand for matrices or operators, so nothing of these is run.
+        for script in [matRun.standaloneScript, opRun.standaloneScript] {
+            XCTAssertTrue(script.split(separator: "\n").allSatisfy { $0.hasPrefix("#") }, script)
+        }
     }
 
     func testCommutatorInStepEquationsSymPy() async throws {
