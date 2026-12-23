@@ -1743,8 +1743,8 @@ def _check_matrix_step(
     return make_answer("CONDITIONAL" if is_cond else "COUNTEREXAMPLE", extra)
 
 
-class _StepTimeout(TimeoutError):
-    pass
+class _StepTimeout(BaseException):
+    """Not an Exception, or one of the many fallbacks for a failed method would take it for a failure and go on without a limit."""
 
 
 def _alarm_handler(signum: int, frame: Any) -> None:
@@ -1755,14 +1755,20 @@ def _with_timeout(seconds: float, fn: Any, default: Any = None) -> Any:
     if seconds <= 0:
         return default
     old = signal.signal(signal.SIGALRM, _alarm_handler)
-    signal.setitimer(signal.ITIMER_REAL, max(0.05, seconds))
+    begun = time.monotonic()
+    outer = signal.setitimer(signal.ITIMER_REAL, max(0.05, seconds))[0]
     try:
-        return fn()
+        try:
+            return fn()
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
     except _StepTimeout:
         return default
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0.0)
         signal.signal(signal.SIGALRM, old)
+        # There is one timer, so a limit that was already running is set going again with what it has left.
+        if outer > 0:
+            signal.setitimer(signal.ITIMER_REAL, max(0.01, outer - (time.monotonic() - begun)))
 
 
 def _is_plain_symbol(expr: Any) -> bool:
@@ -1932,11 +1938,15 @@ def _eval_numeric(expr: Any, subs: Dict[sp.Symbol, Any], dps: int = 35) -> Any:
     if isinstance(expr, sp.MatrixBase):
         return [[_eval_numeric(expr[r, c], subs, dps=dps) for c in range(expr.cols)] for r in range(expr.rows)]
 
-    subbed = expr.subs(subs) if hasattr(expr, "subs") else expr
+    # The point goes in as fractions: as decimals of 20 digits, Cosh[20] - Sinh[20] would already come out wrong.
+    subbed = expr.subs({k: _as_fractions(v) for k, v in subs.items()}) if hasattr(expr, "subs") else expr
     with mpmath.workdps(dps):
         try:
             return _mp_eval(subbed)
         except Exception:
+            # An integral or a sum counts only where its value could be confirmed.
+            if hasattr(subbed, "atoms") and subbed.atoms(sp.Integral, sp.Sum, sp.Product):
+                return None
             try:
                 val = complex(subbed.evalf(dps))
                 if abs(val.imag) <= 1e-18 * (abs(val.real) + 1.0):
@@ -1944,6 +1954,30 @@ def _eval_numeric(expr: Any, subs: Dict[sp.Symbol, Any], dps: int = 35) -> Any:
                 return mpmath.mpc(val.real, val.imag)
             except Exception:
                 return None
+
+
+def _as_fractions(value: Any) -> Any:
+    if not hasattr(value, "atoms"):
+        return value
+    return value.xreplace({f: sp.Rational(f) for f in value.atoms(sp.Float)})
+
+
+def _known_part(value: Any) -> str:
+    """A part of a value to 35 digits. What is left without a digit to rely on, after 400 were carried, is zero."""
+    if isinstance(value, sp.Float) and value._prec < 30:
+        return "0"
+    return str(value.evalf(35))
+
+
+def _term_size(expr: Any, point: Dict[sp.Symbol, Any]) -> Any:
+    """What a side is made of before its terms cancel, which is what numerical integrals and sums are off by a little of."""
+    total = mpmath.mpf(0)
+    for term in sp.Add.make_args(sp.expand_mul(expr)):
+        value = _eval_numeric(term, point)
+        if value is None:
+            return mpmath.mpf(0)
+        total += abs(value)
+    return total
 
 
 def _mp_eval(expr: Any) -> Any:
@@ -1962,23 +1996,15 @@ def _mp_eval(expr: Any) -> Any:
             b_val = _mp_limit(b)
             if a_val is None or b_val is None:
                 return None
-            def f(t: Any) -> Any:
-                v = _mp_eval(fn_expr.subs(var, sp.Float(str(mpmath.re(t)), 35) if isinstance(t, mpmath.mpf) else t))
-                if v is None:
-                    raise ValueError("non-finite integrand")
-                return v
-            # Faster lambdify when possible
-            try:
-                fast = sp.lambdify(var, fn_expr, modules=["mpmath"])
-                res = mpmath.quad(fast, [a_val, b_val])
-            except Exception:
-                res = mpmath.quad(f, [a_val, b_val])
-            return _clean_mp(res)
+            return _integral_value(fn_expr, var, a_val, b_val)
         if len(limits) == 2 and all(len(l) == 3 for l in limits):
             (v1, a1, b1), (v2, a2, b2) = limits
             fast = sp.lambdify((v1, v2), fn_expr, modules=["mpmath"])
-            res = mpmath.quad(fast, [_mp_limit(a1), _mp_limit(b1)], [_mp_limit(a2), _mp_limit(b2)])
-            return _clean_mp(res)
+            first, second = [_mp_limit(a1), _mp_limit(b1)], [_mp_limit(a2), _mp_limit(b2)]
+            with mpmath.workdps(18):
+                one = mpmath.quad(fast, first, second)
+                two = mpmath.quad(fast, _cut(*first), _cut(*second))
+                return _clean_mp(two) if _confirmed(one, two) else None
         return None
     if isinstance(expr, sp.Sum):
         fn_expr = expr.function
@@ -1996,8 +2022,15 @@ def _mp_eval(expr: Any) -> Any:
                         total += val
                     return _clean_mp(total)
             fast = sp.lambdify(var, fn_expr, modules=["mpmath"])
-            res = mpmath.nsum(fast, [_mp_limit(a), _mp_limit(b)])
-            return _clean_mp(res)
+            lo, hi = _mp_limit(a), _mp_limit(b)
+            one = mpmath.nsum(fast, [lo, hi])
+            # Summed again in two parts: an extrapolation that went wrong gives something else.
+            if mpmath.isinf(lo):
+                cut = 0 if mpmath.isinf(hi) else hi - 7
+                two = mpmath.nsum(fast, [lo, cut]) + mpmath.nsum(fast, [cut + 1, hi])
+            else:
+                two = mpmath.fsum(fast(lo + k) for k in range(7)) + mpmath.nsum(fast, [lo + 7, hi])
+            return _clean_mp(two) if _confirmed(one, two) else None
         return None
     if isinstance(expr, sp.Product):
         fn_expr = expr.function
@@ -2028,18 +2061,87 @@ def _mp_eval(expr: Any) -> Any:
                 replacements[sub] = sp.Float(mpmath.nstr(mpmath.re(val), 35), 35) + sp.I * sp.Float(mpmath.nstr(mpmath.im(val), 35), 35)
         if replacements:
             expr = expr.subs(replacements)
-        val = expr.evalf(35)
+        val = expr.evalf(35, maxn=400)
         if val.has(sp.oo, sp.zoo, sp.nan, -sp.oo):
             return None
         re_v, im_v = val.as_real_imag()
-        re_s = str(re_v.evalf(35))
-        im_s = str(im_v.evalf(35))
+        re_s, im_s = _known_part(re_v), _known_part(im_v)
         re_m = mpmath.mpf(re_s)
         im_m = mpmath.mpf(im_s)
         if abs(im_m) <= mpmath.mpf("1e-22") * (abs(re_m) + 1):
             return re_m
         return mpmath.mpc(re_m, im_m)
     return None
+
+
+def _confirmed(one: Any, two: Any) -> bool:
+    """Whether two ways of working out the same number agree well beyond what two sides are compared to."""
+    return bool(mpmath.isfinite(one) and mpmath.isfinite(two) and abs(one - two) <= mpmath.mpf("1e-11") * abs(two))
+
+
+def _cut(a: Any, b: Any) -> List[Any]:
+    """The same range in parts, so that an integral over it is worked out from other points."""
+    if mpmath.isinf(a) and mpmath.isinf(b):
+        return [a, mpmath.mpf("-1.37"), mpmath.mpf("1.91"), b]
+    if mpmath.isinf(b):
+        return [a, a + mpmath.mpf("1.73"), b]
+    if mpmath.isinf(a):
+        return [a, b - mpmath.mpf("1.73"), b]
+    return [a, a + mpmath.mpf("0.37") * (b - a), b]
+
+
+def _integral_value(fn_expr: Any, var: Any, a: Any, b: Any) -> Any:
+    """An integral's value, or None unless a second way confirms it. One over endless oscillations comes out of the usual method off
+    by more than its own size, with nothing to show for it, so a value from one way alone could fail a step that holds."""
+    def slowly(t: Any) -> Any:
+        v = _mp_eval(fn_expr.subs(var, sp.Float(str(mpmath.re(t)), 35) if isinstance(t, mpmath.mpf) else t))
+        if v is None:
+            raise ValueError("non-finite integrand")
+        return v
+
+    with mpmath.workdps(22):
+        fast = slowly
+        try:
+            fast = sp.lambdify(var, fn_expr, modules=["mpmath"])
+            one, two = mpmath.quad(fast, [a, b]), mpmath.quad(fast, _cut(a, b))
+        except Exception:
+            fast = slowly
+            one, two = mpmath.quad(fast, [a, b]), mpmath.quad(fast, _cut(a, b))
+        if _confirmed(one, two):
+            return _clean_mp(two)
+        if mpmath.isfinite(one) and mpmath.isfinite(two):
+            # Parts that cancel to nothing never agree in proportion to what is left.
+            whole = mpmath.quad(lambda t: abs(fast(t)), _cut(a, b))
+            if mpmath.isfinite(whole) and max(abs(one), abs(two)) <= mpmath.mpf("1e-17") * whole:
+                return mpmath.mpf(0)
+        if not (mpmath.isinf(a) or mpmath.isinf(b)):
+            return None
+        return _oscillating_value(fn_expr, var, a, b)
+
+
+def _oscillating_value(fn_expr: Any, var: Any, a: Any, b: Any) -> Any:
+    """An integral to infinity over one steady oscillation, added up from zero to zero."""
+    t = sp.Dummy("t", real=True)
+    body = fn_expr.subs(var, t)
+    total = mpmath.mpc(0)
+    for part, unit in zip(body.as_real_imag() if body.has(sp.I) else (body, sp.Integer(0)), (1, 1j)):
+        if part == 0:
+            continue
+        pace = set()
+        for wave in part.atoms(sp.sin, sp.cos):
+            if wave.has(t):
+                slope = sp.diff(wave.args[0], t)
+                if slope.has(t):
+                    return None
+                pace.add(abs(_mp_eval(slope)))
+        if not pace or max(pace) - min(pace) > mpmath.mpf("1e-15") * max(pace):
+            return None
+        omega, f = max(pace), sp.lambdify(t, part, modules=["mpmath"])
+        one, two = mpmath.quadosc(f, [a, b], omega=omega), mpmath.quadosc(f, [a, b], omega=omega / 2)
+        if not _confirmed(one, two):
+            return None
+        total += unit * one
+    return _clean_mp(total)
 
 
 def _mp_limit(x: Any) -> Any:
@@ -2059,18 +2161,27 @@ def _clean_mp(val: Any) -> Any:
     return val
 
 
-def _format_mp(val: Any) -> str:
+def _format_mp(val: Any, digits: int = 6) -> str:
     if isinstance(val, list):
-        return "[" + ", ".join(_format_mp(v) for v in val) + "]"
+        return "[" + ", ".join(_format_mp(v, digits) for v in val) + "]"
     if isinstance(val, mpmath.mpf):
-        return mpmath.nstr(val, 6)
+        return mpmath.nstr(val, digits)
     if isinstance(val, mpmath.mpc):
         r, im = mpmath.re(val), mpmath.im(val)
         if abs(im) < mpmath.mpf("1e-12") * (abs(r) + 1):
-            return mpmath.nstr(r, 6)
+            return mpmath.nstr(r, digits)
         sign = "+" if im >= 0 else "-"
-        return f"{mpmath.nstr(r, 6)} {sign} {mpmath.nstr(abs(im), 6)}*I"
+        return f"{mpmath.nstr(r, digits)} {sign} {mpmath.nstr(abs(im), digits)}*I"
     return str(val)
+
+
+def _format_pair(left: Any, right: Any) -> Dict[str, str]:
+    """Two values that differ, with as many digits as it takes to see it."""
+    for digits in (6, 12, 20, 30):
+        shown = {"leftValue": _format_mp(left, digits), "rightValue": _format_mp(right, digits)}
+        if shown["leftValue"] != shown["rightValue"]:
+            break
+    return shown
 
 
 def _eval_pred(pred: Any, point: Dict[sp.Symbol, Any]) -> Optional[bool]:
@@ -2264,7 +2375,7 @@ def _draw_point(
         props = assump_map.get(v.name, {})
         if props.get("integer"):
             val = rng.randint(1, 7)
-            if v in flipped or props.get("negative"):
+            if v in flipped or props.get("negative") or props.get("nonpositive"):
                 val = -val
             point[v] = sp.Integer(val)
             continue
@@ -2273,7 +2384,7 @@ def _draw_point(
         if v in turned:
             ang = rng.uniform(-math.pi, math.pi)
             point[v] = sp.Float(mag * math.cos(ang), 20) + sp.I * sp.Float(mag * math.sin(ang), 20)
-        elif v in flipped or props.get("negative"):
+        elif v in flipped or props.get("negative") or props.get("nonpositive"):
             point[v] = sp.Float(-mag, 20)
         else:
             point[v] = sp.Float(mag, 20)
@@ -2305,7 +2416,7 @@ def _far_points(
             for v in group:
                 props = assump_map.get(v.name, {})
                 large = sp.ceiling(value) if props.get("integer") else value
-                point[v] = -large if v in flipped or props.get("negative") else large
+                point[v] = -large if v in flipped or props.get("negative") or props.get("nonpositive") else large
             yield point
 
 
@@ -2368,6 +2479,139 @@ def _simplify_zero(diff: Any, timeout_s: float = 5.0) -> Any:
         return None
 
     return _with_timeout(timeout_s, work, default=None)
+
+
+def _surely_nonzero(expr: Any, point: Dict[sp.Symbol, Any]) -> bool:
+    """Whether a difference is not zero at a point, however small it is beside what it is the difference of. Two sides that agree
+    to nine digits may still differ, and only a value known to 30 digits, twice over, says so."""
+    try:
+        if expr.atoms(sp.Float, sp.Integral, sp.Sum, sp.Product):
+            return False
+        at = expr.subs({k: _as_fractions(v) for k, v in point.items()})
+        one, two = (at.evalf(n, maxn=400, strict=True) for n in (30, 45))
+        return bool(two.is_number and two.is_finite and two != 0 and abs(one - two) <= abs(two) * sp.Float("1e-20"))
+    except Exception:
+        return False
+
+
+_INEQUALITIES = (sp.StrictGreaterThan, sp.GreaterThan, sp.StrictLessThan, sp.LessThan)
+
+
+def _claim_truth(pred: Any, point: Dict[sp.Symbol, Any], exactly: bool = False) -> Optional[bool]:
+    """Whether a claim holds at a point, or None where that is too close to call. At a point of whole numbers and fractions it can be
+    asked "exactly": SymPy then settles it without rounding, a tie included."""
+    if pred is sp.true or pred is True:
+        return True
+    if pred is sp.false or pred is False:
+        return False
+    if isinstance(pred, (sp.And, sp.Or)):
+        parts = [_claim_truth(a, point, exactly) for a in pred.args]
+        settles = isinstance(pred, sp.Or)
+        if any(v is settles for v in parts):
+            return settles
+        return None if any(v is None for v in parts) else not settles
+    if isinstance(pred, sp.Not):
+        inner = _claim_truth(pred.args[0], point, exactly)
+        return None if inner is None else not inner
+    if not isinstance(pred, _INEQUALITIES + (sp.Equality, sp.Unequality)):
+        return _eval_pred(pred, point)
+    rough = bool(pred.atoms(sp.Integral, sp.Sum, sp.Product))
+    if exactly:
+        if rough:
+            return None
+        try:
+            left, right = pred.lhs.subs(point), pred.rhs.subs(point)
+            if any(not e.is_number or e.has(sp.nan, sp.zoo, sp.oo, -sp.oo) for e in (left, right)):
+                return None
+            told = pred.func(left, right)
+        except Exception:
+            return None
+        return True if told is sp.true else False if told is sp.false else None
+    value = _eval_numeric if rough else _exact_value
+    left, right = value(pred.lhs, point), value(pred.rhs, point)
+    if left is None or right is None:
+        return None
+    with mpmath.workdps(40):
+        near = abs(left - right) <= mpmath.mpf("1e-9" if rough else "1e-20") * max(abs(left), abs(right))
+        if isinstance(pred, sp.Equality):
+            return True if near else False
+        if near:
+            return None
+        if isinstance(pred, sp.Unequality):
+            return True
+        if isinstance(left, mpmath.mpc) or isinstance(right, mpmath.mpc):
+            return None
+        return bool(left > right) == isinstance(pred, (sp.StrictGreaterThan, sp.GreaterThan))
+
+
+def _within_domain(props: Dict[str, Any], value: Any) -> bool:
+    return not (
+        (props.get("positive") and value <= 0) or (props.get("nonnegative") and value < 0)
+        or (props.get("negative") and value >= 0) or (props.get("nonpositive") and value > 0)
+        or (props.get("nonzero") and value == 0) or (props.get("integer") and value != int(value)))
+
+
+def _plain_points(claim: Any, vars_list: Sequence[sp.Symbol], assump_map: Dict[str, Dict[str, Any]], rng: random.Random, held: Set[sp.Symbol]):
+    """0, 1 and -1 and the numbers written in the claim, where one that holds nearly everywhere tends to fail."""
+    written = sorted((r for r in claim.atoms(sp.Rational) if abs(r) not in (0, 1)), key=lambda r: (abs(r), r))[:4]
+    values = [sp.Integer(0), sp.Integer(1), sp.Integer(-1)] + [v for r in written for v in (r, -r)]
+    together = [dict.fromkeys(vars_list, v) for v in values]
+    apart = [{**{k: sp.Rational(round(float(x), 2)).limit_denominator(100) for k, x in _draw_point(vars_list, assump_map, rng).items()}, one: v}
+             for one in vars_list for v in values] if len(vars_list) > 1 else []
+    for point in together + apart:
+        if all(_within_domain(assump_map.get(k.name, {}), v) and not (k in held and v < 0) for k, v in point.items()):
+            yield point
+
+
+def _search_for_failure(claim: Any, starts: Sequence[Dict[sp.Symbol, Any]], vars_list: Sequence[sp.Symbol], assump_map: Dict[str, Dict[str, Any]],
+                        assum_parts: Sequence[Any], held: Set[sp.Symbol], until: float) -> Optional[Dict[sp.Symbol, Any]]:
+    """Goes downhill from points where an inequality holds to where it is closest to failing. Random points miss a narrow gap."""
+    wanted = [r for r in (claim.args if isinstance(claim, sp.And) else (claim,)) if isinstance(r, _INEQUALITIES)]
+    if not wanted or claim.atoms(sp.Integral, sp.Sum, sp.Product):
+        return None
+    try:
+        margins = sp.lambdify(list(vars_list), [r.gts - r.lts for r in wanted], modules=["mpmath"])
+        limits = sp.lambdify(list(vars_list), [r.gts - r.lts for r in assum_parts if isinstance(r, _INEQUALITIES)], modules=["mpmath"])
+    except Exception:
+        return None
+    domains = [assump_map.get(v.name, {}) for v in vars_list]
+
+    def margin(at: List[float]) -> float:
+        if any(abs(x) > 1e6 or not _within_domain(d, x) or (v in held and x < 0) for v, d, x in zip(vars_list, domains, at)):
+            return math.inf
+        try:
+            if any(mpmath.im(x) != 0 or x < 0 for x in limits(*at)):
+                return math.inf
+            values = margins(*at)
+            return math.inf if any(mpmath.im(x) != 0 or mpmath.isnan(x) for x in values) else float(min(mpmath.re(x) for x in values))
+        except Exception:
+            return math.inf
+
+    for start in starts:
+        at = [float(start[v]) for v in vars_list]
+        best = margin(at)
+        steps = [max(1.0, abs(x) / 2) for x in at]
+        for _ in range(60):
+            if time.monotonic() > until:
+                return None
+            moved = False
+            for i, whole in enumerate(d.get("integer") for d in domains):
+                for way in (1, -1):
+                    step = max(1, round(steps[i])) if whole else steps[i]
+                    there = at[:i] + [at[i] + way * step] + at[i + 1:]
+                    value = margin(there)
+                    if value < best:
+                        at, best, moved = there, value, True
+                        break
+            if best < 0:
+                point = {v: sp.Integer(int(x)) if d.get("integer") else sp.Rational(x) for v, d, x in zip(vars_list, domains, at)}
+                if all(_eval_pred(p, point) is not False for p in assum_parts) and _claim_truth(claim, point) is False:
+                    return point
+            if not moved:
+                steps = [x / 2 for x in steps]
+                if max(steps) < 1e-7:
+                    break
+    return None
 
 
 def _symbol_assumptions_clash(assump_map: Dict[str, Dict[str, Any]]) -> bool:
@@ -2584,6 +2828,11 @@ def _run_single_pass(
         if st.get("right"):
             entry["right"] = wl.parse_wl(st["right"])
             all_raw_asts.append(entry["right"])
+        # A claim that is an equation is checked as its two sides, as in check.wl.
+        claim = entry.get("claim")
+        if isinstance(claim, wl.Call) and isinstance(claim.head, wl.Sym) and claim.head.name == "Equal" and len(claim.args) == 2 and "left" not in entry:
+            del entry["claim"]
+            entry["left"], entry["right"] = claim.args
         step_asts.append(entry)
 
     ctx.register_running_subscripts(all_raw_asts)
@@ -3268,42 +3517,89 @@ def _run_single_pass(
             if claim_expr is sp.false or claim_expr is False:
                 eval_out = "False"
                 return make_answer("FALSE" if assum_state == "fine" else "INCONCLUSIVE")
-            # Try numeric evaluation of claim
+            # Tested with numbers: positive values, then either sign for what is stated to be real, then for what has no domain stated.
             vars_list = _free_vars([claim_expr] + assum_parts)
-            ok_count = 0
-            for _ in range(12 if vars_list else 1):
-                pt = _draw_point(vars_list, assump_map, rng)
-                if all(_eval_pred(p, pt) is not False for p in assum_parts):
-                    v = _eval_pred(claim_expr, pt)
-                    if v is True:
-                        ok_count += 1
-                    elif v is False:
-                        eval_out = "False"
-                        return make_answer("COUNTEREXAMPLE", {
-                            "at": ", ".join(f"{ctx.format_display(k)} = {mpmath.nstr(mpmath.re(val), 6)}" for k, val in pt.items() if k in vars_list),
-                            "leftValue": "False",
-                            "rightValue": "True",
-                        })
-            if vars_list and hasattr(claim_expr, "atoms") and not claim_expr.atoms(sp.Integral, sp.Sum, sp.Product):
-                sides = list(claim_expr.args) if isinstance(claim_expr, sp.core.relational.Relational) else []
-                for pt in _far_points([claim_expr] + assum_parts, vars_list, assump_map, rng):
-                    if time.monotonic() > deadline:
+            own = _free_vars([claim_expr])
+            def sign_open(v: sp.Symbol) -> bool:
+                props = assump_map.get(v.name, {})
+                return not any(props.get(k) for k in ("positive", "negative", "nonnegative", "nonpositive"))
+            def real(v: sp.Symbol) -> bool:
+                props = assump_map.get(v.name, {})
+                return bool(props.get("real") or props.get("integer"))
+            signed = [v for v in own if sign_open(v) and real(v)]
+            undeclared = [v for v in own if sign_open(v) and not real(v)]
+
+            def attempt(flips: List[sp.Symbol], held: Set[sp.Symbol]) -> Tuple[int, Optional[Tuple[Dict[sp.Symbol, Any], List[sp.Symbol]]]]:
+                """Points at which the claim holds, up to the first at which it fails."""
+                groups: List[List[sp.Symbol]] = [[f] for f in flips] + ([list(flips)] if len(flips) != 1 else [])
+                held_points: List[Dict[sp.Symbol, Any]] = []
+                until = min(deadline, time.monotonic() + 6.0)
+                def fails(pt: Dict[sp.Symbol, Any], exactly: bool = False) -> bool:
+                    if exactly:
+                        if any(_claim_truth(p, pt, True) is not True and _eval_pred(p, pt) is not True for p in assum_parts):
+                            return False
+                    elif any(_eval_pred(p, pt) is False for p in assum_parts):
+                        return False
+                    told = _claim_truth(claim_expr, pt, exactly)
+                    if told:
+                        held_points.append(pt)
+                    return told is False
+                wanted = max(12, len(groups)) if vars_list else 1
+                for k in range(4 * wanted if vars_list else 1):
+                    if len(held_points) >= wanted or time.monotonic() > until:
                         break
-                    if not sides or any(_eval_pred(p, pt) is False for p in assum_parts):
-                        continue
-                    values = [_exact_value(s, pt) for s in sides]
-                    if any(v is None for v in values):
-                        continue
-                    if _eval_pred(claim_expr, pt) is False:
-                        eval_out = "False"
-                        return make_answer("COUNTEREXAMPLE", {
-                            "at": ", ".join(f"{ctx.format_display(k)} = {mpmath.nstr(mpmath.re(_mp_eval(v)), 6)}" for k, v in pt.items() if k in vars_list),
-                            "leftValue": "False",
-                            "rightValue": "True",
-                        })
-            if ok_count > 0:
-                eval_out = f"True (sampled at {ok_count} point{'s' if ok_count != 1 else ''})"
-                return make_answer("NUMERIC_OK", {"points": ok_count, "only": ""})
+                    pt = _draw_point(vars_list, assump_map, rng, flipped=frozenset(groups[k % len(groups)]))
+                    if fails(pt):
+                        return len(held_points), (pt, groups[k % len(groups)])
+                starts = held_points[:6]
+                if vars_list and not claim_expr.atoms(sp.Integral, sp.Sum, sp.Product):
+                    for flipped in [frozenset(flips)] if flips else [frozenset()]:
+                        for pt in _far_points([claim_expr] + assum_parts, vars_list, assump_map, rng, flipped=flipped):
+                            if time.monotonic() > until:
+                                break
+                            if fails(pt):
+                                return len(held_points), (pt, list(flipped))
+                    for pt in _plain_points(claim_expr, vars_list, assump_map, rng, held):
+                        if time.monotonic() > until:
+                            break
+                        if fails(pt, exactly=True):
+                            return len(held_points), (pt, [v for v in own if pt[v] < 0])
+                    pt = _search_for_failure(claim_expr, starts, vars_list, assump_map, assum_parts, held, min(until, time.monotonic() + 1.5))
+                    if pt is not None:
+                        return len(held_points), (pt, [v for v in own if pt[v] < 0])
+                return len(held_points), None
+
+            def failing(pt: Dict[sp.Symbol, Any]) -> Dict[str, Any]:
+                info: Dict[str, Any] = {"relation": "claim", "leftValue": "", "rightValue": "",
+                                        "at": ", ".join(f"{ctx.format_display(k)} = {_format_mp(_mp_eval(v))}" for k, v in pt.items() if k in own)}
+                if isinstance(claim_expr, sp.core.relational.Relational):
+                    values = [_exact_value(e, pt) for e in (claim_expr.lhs, claim_expr.rhs)]
+                    if None in values:
+                        values = [_eval_numeric(e, pt) for e in (claim_expr.lhs, claim_expr.rhs)]
+                    if None not in values:
+                        info.update(_format_pair(*values))
+                return info
+
+            counts = []
+            stages = [([], False)] + ([(signed, False)] if signed else []) + ([(undeclared + signed, True)] if undeclared else [])
+            for flips, beyond in stages:
+                # Until their own turn, symbols with no domain stated are kept positive.
+                count, bad = attempt(flips, set() if beyond else set(undeclared))
+                counts.append(count)
+                if bad is None:
+                    continue
+                eval_out = "False"
+                info = failing(bad[0])
+                blamed = [v for v in bad[1] if v in undeclared]
+                if beyond and blamed and any(counts[:-1]):
+                    cond = sp.And(*[sp.Ge(v, 0, evaluate=False) for v in blamed])
+                    info.update({"condition": ctx.format_display(cond), "conditionTeX": ctx.format_latex(cond), "conditionProved": False})
+                    return make_answer("CONDITIONAL", info)
+                return make_answer("COUNTEREXAMPLE" if assum_state == "fine" else "INCONCLUSIVE", info)
+            if sum(counts) > 0:
+                total = sum(counts)
+                eval_out = f"True (sampled at {total} point{'s' if total != 1 else ''})"
+                return make_answer("NUMERIC_OK", {"points": total, "only": "positive" if len(counts) > 1 and not any(counts[1:]) else ""})
             eval_out = "Undecided"
             return make_answer("INCONCLUSIVE")
 
@@ -3332,7 +3628,8 @@ def _run_single_pass(
             if not hasattr(e, "atoms") or not e.atoms(sp.Integral, sp.Sum, sp.Product):
                 return e
             res = _with_timeout(min(5.0, max(0.5, deadline - time.monotonic())), lambda: e.doit(), default=e)
-            return res
+            # SymPy often can't put a number to a Meijer G-function. The integral itself can be tested.
+            return e if hasattr(res, "has") and res.has(sp.meijerg) else res
 
         lhs_eval = try_doit(lhs_expr)
         rhs_eval = try_doit(rhs_expr)
@@ -3455,7 +3752,7 @@ def _run_single_pass(
             v for v in vars_list
             if (p := assump_map.get(v.name, {})).get("real") or p.get("positive") or p.get("negative") or p.get("nonnegative") or p.get("nonpositive") or p.get("integer")
         }
-        neg_only: Set[sp.Symbol] = {v for v in vars_list if assump_map.get(v.name, {}).get("negative")}
+        neg_only: Set[sp.Symbol] = {v for v in vars_list if assump_map.get(v.name, {}).get("negative") or assump_map.get(v.name, {}).get("nonpositive")}
         pos_only: Set[sp.Symbol] = {v for v in vars_list if assump_map.get(v.name, {}).get("positive") or assump_map.get(v.name, {}).get("nonnegative")}
         open_vars = [v for v in own if v not in reals and v not in counted]
         signed_vars = [v for v in own if v in reals and v not in counted and v not in neg_only and v not in pos_only]
@@ -3479,10 +3776,16 @@ def _run_single_pass(
                 lv = _eval_numeric(lhs_eval, pt)
                 rv = _eval_numeric(rhs_eval, pt)
                 ok = _compare_numeric(lv, rv, tolerance=tol)
+                if ok is False and rough and tol is None and isinstance(diff, sp.Expr):
+                    ok = bool(abs(lv - rv) <= mpmath.mpf("1e-9") * (_term_size(lhs_eval, pt) + _term_size(rhs_eval, pt)))
                 if ok is None:
                     continue
                 if ok:
                     count += 1
+                    if count == 1 and not rough and tol is None and isinstance(diff, sp.Expr) and _with_timeout(1.0, lambda: _surely_nonzero(diff, pt), default=False):
+                        exact = _exact_value(lhs_eval, pt), _exact_value(rhs_eval, pt)
+                        if None not in exact:
+                            return 0, (pt, grp, *exact)
                 else:
                     return count, (pt, grp, lv, rv)
             if turned or rough or not own:
@@ -3509,8 +3812,7 @@ def _run_single_pass(
                     f"{ctx.format_display(k)} = {_format_mp(_mp_eval(v) or v)}"
                     for k, v in pt.items() if k in own
                 ),
-                "leftValue": _format_mp(lv),
-                "rightValue": _format_mp(rv),
+                **_format_pair(lv, rv),
             }
 
         def cond_info(syms: Sequence[sp.Symbol], kind: str) -> Dict[str, Any]:

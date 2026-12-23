@@ -137,8 +137,6 @@ final class QuodCoreTests: XCTestCase {
     func testModelLists() {
         let codex = ModelCatalog.codex(Data(#"{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","input_modalities":["text","image"],"supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"}]},{"slug":"h","visibility":"hide"},{"slug":"t","visibility":"list","input_modalities":["text"]}]}"#.utf8))
         XCTAssertEqual(codex, [ModelChoice(id: "gpt-6.2-sol", name: "GPT-6.2-Sol", levels: ["low", "medium"])])
-        let code = ModelCatalog.claudeCode(Data((#"{"type":"system"}"# + "\n" + #"{"type":"control_response","response":{"response":{"models":[{"value":"default","resolvedModel":"o","displayName":"Default"},{"value":"opus","resolvedModel":"o","displayName":"Opus","supportedEffortLevels":["low"]}]}}}"#).utf8))
-        XCTAssertEqual(code, [ModelChoice(id: "o", name: "Opus", levels: ["low"])])
         let claude = ModelCatalog.claude(Data(#"{"data":[{"id":"c","display_name":"C","capabilities":{"image_input":{"supported":true},"effort":{"supported":true,"low":{"supported":true},"max":{"supported":false}}}}]}"#.utf8))
         XCTAssertEqual(claude, [ModelChoice(id: "c", name: "C", levels: ["low"])])
         let gemini = ModelCatalog.gemini(Data(#"{"models":[{"name":"models/gemini-4-carbon","displayName":"Gemini Carbon","thinking":true,"supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-4-neon","thinking":true,"supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-embedding-2","supportedGenerationMethods":["embedContent"]}]}"#.utf8))
@@ -150,6 +148,39 @@ final class QuodCoreTests: XCTestCase {
 
     func testCodexCanOnlyAnswer() {
         for feature in ["code_mode_host", "shell_tool", "unified_exec", "apps", "plugins", "multi_agent"] { XCTAssertTrue(ModelClient.codexLocks.contains("features.\(feature)=false"), feature) }
+    }
+
+    func testClaudeIsReachedOnlyByItsAPI() {
+        XCTAssertEqual(ModelProvider.allCases, [.codex, .claude, .gemini])
+        // Claude Code was once a choice and is still in some people's settings.
+        let saved = UserDefaults.standard.string(forKey: ModelProvider.providerKey)
+        defer { UserDefaults.standard.set(saved, forKey: ModelProvider.providerKey) }
+        UserDefaults.standard.set("claudeCode", forKey: ModelProvider.providerKey)
+        XCTAssertTrue(ModelProvider.allCases.contains(.current))
+    }
+
+    func testNothingIsSentToAModelWithoutAMathEngine() async throws {
+        // Port 9 answers nothing, so an engine that asked the model first would fail with another reason.
+        var engine = Engine(provider: .gemini, backend: .automatic)
+        engine.client = ModelClient(.gemini, base: URL(string: "http://127.0.0.1:9"), key: "none")
+        engine.requireMathEngine = { _, _ in throw QuodError("no engine") }
+        let selection = Selection(clipboardText: "1 + 1 = 2")
+        let report = Report(plan: Plan(latex: [], context: [], steps: [], missing: [], model: ""), results: [], script: "", limits: [], kernel: "", seconds: 0)
+        for ask in [{ _ = try await engine.check(selection) }, { _ = try await engine.plot(selection) }, { _ = try await engine.refine(report, instruction: "x > 0") }] as [() async throws -> Void] {
+            do { try await ask(); XCTFail("It went on") } catch { XCTAssertEqual(error.localizedDescription, "no engine") }
+        }
+    }
+
+    func testWhichMathEngineIsRequired() async throws {
+        func works(_ preference: MathBackendPreference, wolfram: Bool, sympy: Bool) async -> Bool {
+            (try? await MathBackendPreference.requireEngine(preference, forPlot: false, wolfram: { wolfram ? nil : "None." }, sympy: { sympy })) != nil
+        }
+        for wolfram in [true, false] {
+            for sympy in [true, false] {
+                let found = [await works(.automatic, wolfram: wolfram, sympy: sympy), await works(.wolfram, wolfram: wolfram, sympy: sympy), await works(.sympy, wolfram: wolfram, sympy: sympy)]
+                XCTAssertEqual(found, [wolfram || sympy, wolfram, sympy])
+            }
+        }
     }
 
     func testPDFAddresses() {

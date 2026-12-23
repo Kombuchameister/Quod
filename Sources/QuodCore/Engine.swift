@@ -82,7 +82,9 @@ public enum Stage: Sendable {
 }
 
 public struct Engine: Sendable {
-    let client: ModelClient
+    var client: ModelClient
+    /// Throws when nothing here could do the maths; asked before a model is, so that no call is paid for in vain.
+    var requireMathEngine: @Sendable (_ preference: MathBackendPreference, _ forPlot: Bool) async throws -> Void = { try await MathBackendPreference.requireEngine($0, forPlot: $1) }
     let runner = WolframRunner()
     let sympyRunner = SymPyRunner()
     let backendPreference: MathBackendPreference
@@ -132,9 +134,7 @@ public struct Engine: Sendable {
                         : checked.standaloneScript
                     return (checked.results, Self.sympyKernelName(checked.answer, fallback: true), checked.shown, script, .sympy)
                 }
-                if backendPreference == .automatic && WolframRunner.kernels.isEmpty {
-                    throw QuodError("No math engine available. Install Wolfram Engine / Mathematica, or set up SymPy in Settings → Math Engine.")
-                }
+                if backendPreference == .automatic && WolframRunner.kernels.isEmpty { throw QuodError(MathBackendPreference.noEngine) }
                 throw error
             }
         case .sympy:
@@ -246,6 +246,7 @@ public struct Engine: Sendable {
 
     public func check(_ selection: Selection, progress: @escaping @Sendable (Stage) -> Void = { _ in }) async throws -> Report {
         let start = Date()
+        try await requireMathEngine(backendPreference, false)
         let paper = selection.paper
         let reading = try await read(selection, system: Planner.system, schema: Planner.schema, task: "Prepare the selection for checking.", forCheck: true, progress: progress)
         var (question, answer, model) = (reading.question, reading.answer, reading.model)
@@ -286,6 +287,7 @@ public struct Engine: Sendable {
     public func refine(_ report: Report, instruction: String, selection: Selection? = nil,
                        progress: @escaping @Sendable (Stage) -> Void = { _ in }) async throws -> Report {
         let start = Date()
+        try await requireMathEngine(backendPreference, false)
         let paper = selection?.paper
         let savedGlossary = (report.paperKey ?? paper?.key).flatMap { glossary?.entries(for: $0) } ?? []
         var document = ""

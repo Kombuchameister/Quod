@@ -24,8 +24,8 @@ import sympy_check
 import sympy_plot
 
 
-class _RequestTimeout(TimeoutError):
-    pass
+class _RequestTimeout(BaseException):
+    """Not an Exception, so that no fallback inside a check takes it for a failed method."""
 
 
 def _timeout_handler(signum: int, frame: object) -> None:

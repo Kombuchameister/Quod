@@ -33,7 +33,7 @@ if arguments.count == 3, arguments[1] == "--models", let provider = ModelProvide
 guard arguments.count >= 4, let paper = Paper(file: URL(fileURLWithPath: arguments[1])), let page = Int(arguments[2]),
       let data = paper.picture(ofPage: page, dpi: 190), let source = CGImageSourceCreateWithData(data as CFData, nil),
       let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-    print("usage: quodcheck <paper.pdf> <page> <x,y,w,h> [claudeCode|codex|claude|gemini] [model]")
+    print("usage: quodcheck <paper.pdf> <page> <x,y,w,h> [codex|claude|gemini] [model]")
     exit(2)
 }
 let part = arguments[3].split(separator: ",").compactMap { Double($0) }

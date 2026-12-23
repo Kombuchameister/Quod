@@ -12,44 +12,42 @@ struct Question: Sendable {
     var schema: JSONValue
 }
 
-/// Who plans the check. The command line tools use the sign-in they already have; the others need a key.
+/// Who plans the check. Codex uses the sign-in it already has; the others need a key.
 public enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
-    case codex, claudeCode, claude, gemini
+    case codex, claude, gemini
 
     public var id: String { rawValue }
     public var title: String {
         switch self {
-        case .claudeCode: "Claude Code (its sign-in)"
         case .codex: "Codex (its sign-in)"
         case .claude: "Claude API"
         case .gemini: "Gemini API"
         }
     }
-    public var needsKey: Bool { self == .claude || self == .gemini }
+    public var needsKey: Bool { self != .codex }
     public var defaultModel: String {
         switch self {
-        case .claudeCode, .claude: "claude-sonnet-5-6"
         case .codex: "gpt-6.1-terra"
+        case .claude: "claude-sonnet-5-6"
         case .gemini: "gemini-4-carbon"
         }
     }
     public var defaultEffort: String {
         switch self {
         case .codex: "high"
-        case .claudeCode, .claude: "low"
+        case .claude: "low"
         case .gemini: "medium"
         }
     }
     public var defaultPlotEffort: String {
         switch self {
         case .codex: "medium"
-        case .claudeCode, .claude: "low"
+        case .claude: "low"
         case .gemini: "low"
         }
     }
-    var tool: String? { self == .claudeCode ? "claude" : self == .codex ? "codex" : nil }
-
-    public var isReady: Bool { needsKey ? Keys.read(self) != nil : tool.flatMap(Subprocess.find) != nil }
+    /// Whether its key is saved, or Codex is installed.
+    public var isReady: Bool { needsKey ? Keys.read(self) != nil : Subprocess.find("codex") != nil }
 
     static let providerKey = "model.provider"
     public var modelKey: String { "model.\(rawValue)" }
@@ -58,7 +56,7 @@ public enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
 
     /// The provider set in Settings, else the first that is ready.
     public static var current: ModelProvider {
-        get { UserDefaults.standard.string(forKey: providerKey).flatMap(ModelProvider.init) ?? allCases.first(where: \.isReady) ?? .claudeCode }
+        get { UserDefaults.standard.string(forKey: providerKey).flatMap(ModelProvider.init) ?? allCases.first(where: \.isReady) ?? .claude }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: providerKey) }
     }
 
@@ -82,7 +80,7 @@ public enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
     public static func standardLevels(for provider: ModelProvider) -> [String] {
         switch provider {
         case .codex: ["low", "medium", "high", "xhigh"]
-        case .claudeCode, .claude: ["low", "medium", "high", "max"]
+        case .claude: ["low", "medium", "high", "max"]
         case .gemini: ["low", "medium", "high", "xhigh"]
         }
     }
@@ -137,7 +135,6 @@ struct ModelClient: Sendable {
 
     func ask(_ question: Question) async throws -> (answer: JSONValue, model: String) {
         switch provider {
-        case .claudeCode: try await claudeCode(question)
         case .codex: try await codex(question)
         case .claude: try await claude(question)
         case .gemini: try await gemini(question)
@@ -149,14 +146,12 @@ struct ModelClient: Sendable {
         return value
     }
 
-    // MARK: Claude, by its API or through Claude Code
+    // MARK: Claude
 
-    static func claudeContent(_ question: Question, caching: Bool) -> JSONValue {
+    static func claudeContent(_ question: Question) -> JSONValue {
         var blocks: [JSONValue] = []
         if !question.document.isEmpty {
-            var block: [String: JSONValue] = ["type": .string("text"), "text": .string(question.document)]
-            if caching { block["cache_control"] = .object(["type": .string("ephemeral")]) }
-            blocks.append(.object(block))
+            blocks.append(.object(["type": .string("text"), "text": .string(question.document), "cache_control": .object(["type": .string("ephemeral")])]))
         }
         for picture in question.pictures {
             blocks.append(.object(["type": .string("text"), "text": .string(picture.label)]))
@@ -172,33 +167,12 @@ struct ModelClient: Sendable {
 
     static func mediaType(_ data: Data) -> String { data.first == 0x89 ? "image/png" : "image/jpeg" }
 
-    private func claudeCode(_ question: Question) async throws -> (JSONValue, String) {
-        guard let tool = Subprocess.find("claude") else { throw QuodError("Claude Code isn't installed. Choose another model in Settings.") }
-        let line = JSONValue.object(["type": .string("user"), "message": .object(["role": .string("user"), "content": Self.claudeContent(question, caching: false)])])
-        // No tools, settings, servers or saved session: it only answers this question.
-        let output = try await Subprocess.run(tool, [
-            "-p", "--model", model] + (effort.isEmpty ? [] : ["--effort", effort]) + ["--tools", "", "--strict-mcp-config", "--setting-sources", "",
-            "--no-session-persistence", "--disable-slash-commands", "--system-prompt", question.system,
-            "--json-schema", String(decoding: try question.schema.data(), as: UTF8.self),
-            "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-        ], environment: Subprocess.environment(), directory: FileManager.default.temporaryDirectory, input: try line.data() + Data("\n".utf8), timeout: 300)
-        if output.timedOut { throw QuodError("Claude Code didn't answer within five minutes.") }
-        let events = output.out.split(separator: UInt8(ascii: "\n")).compactMap { try? JSONValue.parse(Data($0)) }
-        guard let result = events.last(where: { $0["type"]?.stringValue == "result" }) else {
-            throw QuodError("Claude Code stopped without an answer. " + String(decoding: output.err, as: UTF8.self).prefix(300))
-        }
-        if result["is_error"]?.boolValue == true { throw QuodError("Claude Code: " + (result["result"]?.stringValue ?? "it reported an error.")) }
-        let named = events.first { $0["subtype"]?.stringValue == "init" }?["model"]?.stringValue ?? model
-        if let answer = result["structured_output"], answer.objectValue != nil { return (answer, named) }
-        return (try object(result["result"]?.stringValue), named)
-    }
-
     static func claudeRequest(_ question: Question, model: String, effort: String) -> JSONValue {
         var output: [String: JSONValue] = ["format": .object(["type": .string("json_schema"), "schema": question.schema])]
         if !effort.isEmpty { output["effort"] = .string(effort) }
         return .object([
             "model": .string(model), "max_tokens": .number(16_000), "system": .string(question.system),
-            "messages": .array([.object(["role": .string("user"), "content": claudeContent(question, caching: true)])]),
+            "messages": .array([.object(["role": .string("user"), "content": claudeContent(question)])]),
             "output_config": .object(output),
             "fallbacks": .string("default"),
         ])

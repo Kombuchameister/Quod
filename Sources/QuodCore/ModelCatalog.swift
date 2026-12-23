@@ -14,9 +14,6 @@ public enum ModelCatalog {
     public static func choices(for provider: ModelProvider) async throws -> [ModelChoice] {
         let found = switch provider {
         case .codex: codex(try await output("codex", ["debug", "models"]))
-        case .claudeCode: claudeCode(try await output("claude", ["-p", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
-                                                                "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"],
-                                                      input: #"{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}"# + "\n"))
         case .claude: claude(try await list("https://api.anthropic.com/v1/models?limit=1000", ["x-api-key": try key(provider), "anthropic-version": "2026-10-21"]))
         case .gemini: gemini(try await list("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000", ["x-goog-api-key": try key(provider)]))
         }
@@ -42,10 +39,9 @@ public enum ModelCatalog {
         return key
     }
 
-    private static func output(_ name: String, _ arguments: [String], input: String? = nil) async throws -> Data {
+    private static func output(_ name: String, _ arguments: [String]) async throws -> Data {
         guard let tool = Subprocess.find(name) else { throw QuodError("This tool isn't installed on your Mac.") }
-        let result = try await Subprocess.run(tool, arguments, environment: Subprocess.environment(keeping: ["CODEX_HOME"]), directory: FileManager.default.temporaryDirectory,
-                                              input: input.map { Data($0.utf8) }, timeout: 30)
+        let result = try await Subprocess.run(tool, arguments, environment: Subprocess.environment(keeping: ["CODEX_HOME"]), directory: FileManager.default.temporaryDirectory, timeout: 30)
         return result.out
     }
 
@@ -67,17 +63,6 @@ public enum ModelCatalog {
             guard let id = model["slug"]?.text, model["visibility"]?.stringValue == "list",
                   model["input_modalities"]?.arrayValue?.contains(where: { $0.stringValue == "image" }) ?? true else { return nil }
             return ModelChoice(id: id, name: model["display_name"]?.text ?? id, levels: (model["supported_reasoning_levels"]?.arrayValue ?? []).compactMap { $0["effort"]?.text })
-        }
-    }
-
-    static func claudeCode(_ data: Data) -> [ModelChoice] {
-        let events = data.split(separator: UInt8(ascii: "\n")).compactMap { try? JSONValue.parse(Data($0)) }
-        let models = events.first { $0["type"]?.stringValue == "control_response" }?["response"]?["response"]?["models"]?.arrayValue ?? []
-        var seen = Set<String>()
-        // "Default" stands for one of the others, so it isn't listed: the model's own name is.
-        return models.filter { $0["value"]?.stringValue != "default" }.compactMap { model in
-            guard let id = model["resolvedModel"]?.text ?? model["value"]?.text, seen.insert(id).inserted else { return nil }
-            return ModelChoice(id: id, name: model["displayName"]?.text ?? id, levels: (model["supportedEffortLevels"]?.arrayValue ?? []).compactMap(\.text))
         }
     }
 

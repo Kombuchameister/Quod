@@ -522,6 +522,7 @@ extension Engine {
 
     public func plot(_ selection: Selection, progress: @escaping @Sendable (Stage) -> Void = { _ in }) async throws -> PlotReport {
         let start = Date()
+        try await requireMathEngine(backendPreference, true)
         let paper = selection.paper
         let reading = try await read(selection, system: PlotPlanner.system, schema: PlotPlanner.schema, task: "Prepare a picture of the selection.", forCheck: false, progress: progress)
         func plan(_ answer: JSONValue, _ model: String) throws -> PlotPlan {
@@ -557,6 +558,7 @@ extension Engine {
     public func refine(_ report: PlotReport, instruction: String, selection: Selection? = nil,
                        progress: @escaping @Sendable (Stage) -> Void = { _ in }) async throws -> PlotReport {
         let start = Date()
+        try await requireMathEngine(backendPreference, true)
         let paper = selection?.paper
         let savedGlossary = (report.paperKey ?? paper?.key).flatMap { glossary?.entries(for: $0) } ?? []
         var document = ""

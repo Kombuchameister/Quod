@@ -110,7 +110,7 @@ final class RoadmapFeaturesTests: XCTestCase {
         }
         UserDefaults.standard.removeObject(forKey: key)
         XCTAssertEqual(provider.plotEffort, "medium")
-        XCTAssertEqual(ModelProvider.claudeCode.defaultPlotEffort, "low")
+        XCTAssertEqual(ModelProvider.claude.defaultPlotEffort, "low")
         XCTAssertEqual(ModelProvider.gemini.defaultPlotEffort, "low")
         var mutable = provider
         mutable.plotEffort = "high"

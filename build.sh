@@ -7,7 +7,7 @@ APP="dist/Quod.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/Quod "$APP/Contents/MacOS/Quod"
-cp Sources/QuodCore/Resources/* THIRD-PARTY.md "$APP/Contents/Resources/"
+cp Sources/QuodCore/Resources/* LICENSE THIRD-PARTY.md "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -38,7 +38,7 @@ public struct WolframRunner: Sendable {
     public func run(_ code: String) async throws -> Answer {
         let kernels = Self.kernels
         guard !kernels.isEmpty else {
-            throw QuodError("No Wolfram kernel found. Install the free Wolfram Engine or Mathematica, or choose a kernel in Settings.")
+            throw QuodError("No Wolfram kernel found. Install Wolfram, or choose another engine in Settings → Math Engine.")
         }
         // A licence allows only so many kernels at once, and a refusal then reads like an expired one. So wait and try again.
         // One that never worked here most likely isn't activated, and gets no second try.
@@ -64,6 +64,24 @@ public struct WolframRunner: Sendable {
     public static func test(_ kernel: String) async -> (version: String?, problem: String) {
         do { return (try await WolframRunner(timeLimit: 30, useWarmWorker: false).run("\"ok\"", on: kernel).version.split(separator: " ").first.map(String.init) ?? "", "") }
         catch { return (nil, (error as? KernelRefused)?.reason ?? error.localizedDescription) }
+    }
+
+    /// Why no kernel can be used, or nil when one can. A kernel that has worked here before is trusted, since starting one takes
+    /// seconds. One that never has is tried: the free engine is often installed but not activated.
+    static func unusable() async -> String? {
+        let kernels = Self.kernels
+        if kernels.isEmpty { return "No Wolfram kernel was found. Install Wolfram, or choose another engine in Settings → Math Engine." }
+        if let worked = UserDefaults.standard.string(forKey: workingKey), kernels.contains(worked) { return nil }
+        var refusals: [String] = []
+        for kernel in kernels {
+            let (version, problem) = await test(kernel)
+            if version != nil {
+                UserDefaults.standard.set(kernel, forKey: workingKey)
+                return nil
+            }
+            refusals.append("\(name(kernel)): \(problem)")
+        }
+        return "Wolfram did not start. " + refusals.joined(separator: "\n")
     }
 
     struct KernelRefused: Error { var reason: String }

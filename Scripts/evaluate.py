@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runs quodcheck on the test paper's steps, a few at a time, and compares the verdicts with what is known.
-Usage: evaluate.py <folder with paper.pdf and cases.json> <provider> [part of a case's name]. It asks a model once or twice for each case, on your plan."""
+Usage: evaluate.py <folder with paper.pdf and cases.json> <provider> [part of a case's name]. It asks a model once or twice for each case, which counts against your plan or API key."""
 import json, os, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 folder = sys.argv[1]; provider = sys.argv[2]; only = sys.argv[3] if len(sys.argv) > 3 else ""

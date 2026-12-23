@@ -40,6 +40,31 @@ public enum MathBackendPreference: String, Sendable, CaseIterable, Identifiable,
     }
 }
 
+extension MathBackendPreference {
+    static let noEngine = "No math engine is set up, so nothing was sent to the model. Set up SymPy in Settings → Math Engine, or install Wolfram."
+
+    /// Throws unless the chosen engine can run here.
+    static func requireEngine(_ preference: MathBackendPreference, forPlot: Bool) async throws {
+        try await requireEngine(preference, forPlot: forPlot, wolfram: { await WolframRunner.unusable() },
+                                sympy: { await SymPyRunner.resolvePython(requirePlot: forPlot) != nil })
+    }
+
+    /// `wolfram` says why no kernel can be used, or nil when one can.
+    static func requireEngine(_ preference: MathBackendPreference, forPlot: Bool, wolfram: () async -> String?, sympy: () async -> Bool) async throws {
+        switch preference {
+        case .wolfram:
+            if let problem = await wolfram() { throw QuodError(problem + " Nothing was sent to the model.") }
+        case .sympy:
+            if await !sympy() {
+                throw QuodError("\(forPlot ? "SymPy, NumPy and Matplotlib are" : "SymPy is") not set up yet, so nothing was sent to the model. Open Settings → Math Engine to set it up.")
+            }
+        case .automatic:
+            guard let problem = await wolfram() else { return }
+            if await !sympy() { throw QuodError(WolframRunner.kernels.isEmpty ? noEngine : problem + " SymPy is not set up either, so nothing was sent to the model.") }
+        }
+    }
+}
+
 /// The concrete math backend that actually executed a check or plot.
 public enum ActiveMathBackend: String, Sendable, Codable {
     case wolfram

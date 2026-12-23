@@ -382,7 +382,10 @@ public enum Checker {
             }
         }
         let point = text("at").isEmpty ? "" : "At \(shortened(text("at"))): "
-        let values = "\(point)left side = \(shortened(text("leftValue"))), right side = \(shortened(text("rightValue")))."
+        // Two values that differ only far down keep all their digits, or they would look the same.
+        var (left, right) = (shortened(text("leftValue")), shortened(text("rightValue")))
+        if left == right { (left, right) = (text("leftValue"), text("rightValue")) }
+        let values = left.isEmpty && right.isEmpty ? point.replacingOccurrences(of: ": ", with: ".") : "\(point)left side = \(left), right side = \(right)."
         switch tag {
         case "VERIFIED":
             (result.verdict, result.finding) = (.verified, result.decided == "True" ? "\(backendName) returned True." : "Proved symbolically.")
@@ -438,7 +441,7 @@ public enum Checker {
                     ? "The two sides differ by a constant offset of $\(offsetTeX)$. "
                     : "The two sides differ. "
             } else {
-                lead = "The two sides differ. "
+                lead = relation == "claim" ? "The statement is false. " : "The two sides differ. "
             }
             result.finding = "\(lead)\(values)"
             if !text("conditionTeX").isEmpty { result.finding += " It does hold for $\(text("conditionTeX"))$, but the stated assumptions allow other values." }

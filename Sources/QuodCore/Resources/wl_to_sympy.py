@@ -427,6 +427,28 @@ def tokenize(source: str) -> List[Token]:
 _STARTS_PRIMARY: Set[str] = {"IDENT", "NUMBER", "STRING", "LPAREN", "LBRACE"}
 
 
+def _limit_target(node: Any) -> Tuple[Any, Any]:
+    """The variable of a limit and what it goes to, from "x -> 0" or "{x -> 0}"."""
+    if isinstance(node, Lst) and len(node.items) == 1:
+        node = node.items[0]
+    if isinstance(node, Call) and isinstance(node.head, Sym) and node.head.name in ("Rule", "RuleDelayed") and len(node.args) == 2:
+        return node.args[0], node.args[1]
+    raise WLParseError("Limit expects var -> point.")
+
+
+def _limit_direction(node: Any) -> str:
+    """SymPy's name for a limit's direction. Without one Wolfram takes both sides, where SymPy would take the one from above."""
+    said = next((str(getattr(node, k)) for k in ("raw", "value", "name") if hasattr(node, k)), "")
+    if isinstance(node, Call):
+        # Minus one: the only direction that isn't a single word or number.
+        said = "-1"
+    if said in ("-1", "FromAbove"):
+        return "+"
+    if said in ("1", "FromBelow"):
+        return "-"
+    return "+-"
+
+
 class _Parser:
     def __init__(self, tokens: List[Token], source: str):
         self.tokens = tokens
@@ -1500,23 +1522,21 @@ class WLContext:
             return sp.Product(body, *ranges)
 
         if h == "Limit" and len(args) >= 2:
-            pos, dir_opt = self._extract_option(args, "Direction")
-            expr = self.to_sympy(pos[0], evaluate=evaluate)
-            rule = pos[1]
-            if isinstance(rule, Call) and isinstance(rule.head, Sym) and rule.head.name in ("Rule", "RuleDelayed"):
-                var = self.to_sympy(rule.args[0])
-                pt = self.to_sympy(rule.args[1])
-            else:
-                raise WLParseError("Limit expects var -> point.")
-            direction = "+"
-            if dir_opt is not None:
-                dv = self.to_sympy(dir_opt)
-                # WL Direction -> 1 approaches from below (-), Direction -> -1 from above (+)
-                if dv == 1:
-                    direction = "-"
-                elif dv == -1:
-                    direction = "+"
-            return sp.limit(expr, var, pt, dir=direction)
+            # "x -> 0" is written like an option, so what may be one starts after it.
+            var_ast, pt_ast = _limit_target(args[1])
+            _, dir_opt = self._extract_option(args[2:], "Direction")
+            expr = self.to_sympy(args[0], evaluate=evaluate)
+            var, pt = self.to_sympy(var_ast), self.to_sympy(pt_ast)
+            direction = _limit_direction(dir_opt)
+            if not evaluate:
+                return sp.Limit(expr, var, pt, dir=direction)
+            try:
+                return sp.limit(expr, var, pt, dir=direction)
+            except ValueError:
+                # The two sides approach different values, so there is no limit.
+                return sp.nan
+            except NotImplementedError:
+                return sp.Limit(expr, var, pt, dir=direction)
 
         if h == "Series" and len(args) == 2 and isinstance(args[1], Lst) and len(args[1].items) == 3:
             expr = self.to_sympy(args[0])
@@ -2181,20 +2201,11 @@ class PyCodeBuilder:
             ranges = ", ".join(self._emit_range(r, tvm) for r in pos[1:])
             return f"{self.use_sympy('product')}({body}, {ranges})", _OP_PREC["Primary"]
         if h == "Limit" and len(args) >= 2:
-            pos, dir_opt = self._extract_opt(args, "Direction")
-            expr_s = self.emit_expr(pos[0], 0, tvm)
-            rule = pos[1]
-            if isinstance(rule, Call) and isinstance(rule.head, Sym) and rule.head.name in ("Rule", "RuleDelayed"):
-                var_s = self.emit_expr(rule.args[0], 0, tvm)
-                pt_s = self.emit_expr(rule.args[1], 0, tvm)
-                d_arg = ""
-                if dir_opt is not None:
-                    d_raw = self.emit_expr(dir_opt, 0, tvm)
-                    if d_raw == "1":
-                        d_arg = ", dir='-'"
-                    elif d_raw == "-1":
-                        d_arg = ", dir='+'"
-                return f"{self.use_sympy('limit')}({expr_s}, {var_s}, {pt_s}{d_arg})", _OP_PREC["Primary"]
+            var_ast, pt_ast = _limit_target(args[1])
+            _, dir_opt = self._extract_opt(args[2:], "Direction")
+            expr_s = self.emit_expr(args[0], 0, tvm)
+            var_s, pt_s = self.emit_expr(var_ast, 0, tvm), self.emit_expr(pt_ast, 0, tvm)
+            return f"{self.use_sympy('limit')}({expr_s}, {var_s}, {pt_s}, dir='{_limit_direction(dir_opt)}')", _OP_PREC["Primary"]
         if h == "Series" and len(args) == 2 and isinstance(args[1], Lst) and len(args[1].items) == 3:
             expr_s = self.emit_expr(args[0], 0, tvm)
             x_s = self.emit_expr(args[1].items[0], 0, tvm)

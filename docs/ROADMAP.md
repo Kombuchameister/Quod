@@ -8,7 +8,7 @@ Active implementation plan for the selected **Tier 1** improvements and all **Ti
   - `Engine.swift` — `Selection`, `Report`, `Stage`, `Engine.check`, `Engine.refine`, `Engine.recheck`
   - `Check.swift` — `Grounding`, `ContextItem`, `PlannedStep`, `Verdict`, `StepResult`, `Checker`
   - `Plot.swift` — `PlotKind`, `PlotPlan`, `PlotReport`, `PlotPlanner`, `Plotter`, `Engine.plot`, `Engine.refine`, `Engine.replot`
-  - `Models.swift` — `Question`, `ModelProvider`, `Keys`, `ModelClient` (Codex, Claude Code, Claude API, Gemini API)
+  - `Models.swift` — `Question`, `ModelProvider`, `Keys`, `ModelClient` (Codex, Claude API, Gemini API)
   - `ModelCatalog.swift` — Fetches available models and thinking levels per provider
   - `Paper.swift` — `ContextStatus`, `Paper` (PDF text, page rendering, quote/page lookup), `Pictures` (JPEG/PNG/OCR)
   - `PaperFinder.swift` — Silent background document lookup (`kAXDocumentAttribute`, web PDF URL conversion, `lsof` open PDF fallback, AX scraped text, attached PDFs)
