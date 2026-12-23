@@ -206,8 +206,12 @@ public final class Paper: @unchecked Sendable {
         return nil
     }
 
+    /// Letters and digits only. Accents are left out: a PDF often stores the hats of a line of maths apart from their letters, in an
+    /// order of its own.
     static func plain(_ text: String) -> String {
-        String(String.UnicodeScalarView(text.precomposedStringWithCompatibilityMapping.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }))
+        String(String.UnicodeScalarView(text.decomposedStringWithCompatibilityMapping.lowercased().unicodeScalars.filter {
+            CharacterSet.alphanumerics.contains($0) && !(0x02B0...0x036F).contains($0.value) && !(0x20D0...0x20FF).contains($0.value)
+        }))
     }
 
     static func words(_ text: String) -> [String] {

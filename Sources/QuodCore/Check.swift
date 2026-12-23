@@ -260,9 +260,14 @@ public enum Checker {
 
     public static func run(steps: [PlannedStep], context: [ContextItem], missing: [MissingContext],
                            with runner: SymPyRunner) async throws -> (results: [StepResult], answer: SymPyRunner.Answer?, shown: [String: String], standaloneScript: String) {
-        let checkable = steps.filter { $0.claim != nil || (!$0.left.isEmpty && !$0.right.isEmpty) || !$0.equations.isEmpty }
-        guard !checkable.isEmpty else { return (steps.map { StepResult(step: $0, verdict: .unchecked, finding: $0.note) }, nil, [:], "") }
-        let enabled = context.filter(\.isEnabled)
+        func hasAverage(_ step: PlannedStep) -> Bool { speaksOfAverages(step.code(context)) }
+        func unchecked(_ step: PlannedStep) -> StepResult {
+            StepResult(step: step, verdict: .unchecked, finding: hasAverage(step) ? "Averages can only be checked with Wolfram, not with SymPy."
+                       : step.note.isEmpty ? "There is nothing here SymPy can check." : step.note)
+        }
+        let checkable = steps.filter { ($0.claim != nil || (!$0.left.isEmpty && !$0.right.isEmpty) || !$0.equations.isEmpty) && !hasAverage($0) }
+        guard !checkable.isEmpty else { return (steps.map(unchecked), nil, [:], "") }
+        let enabled = context.filter { $0.isEnabled && !speaksOfAverages($0.code) }
         let grounded = enabled.filter(\.grounding.isGrounded)
 
         func passJSON(_ ctx: [ContextItem]) -> JSONValue {
@@ -341,7 +346,12 @@ public enum Checker {
             results[step.id] = judge(step, all[index], without: without?[index], context: enabled, missing: missing, shown: shown, backendName: "SymPy")
         }
         let standalone = all[0]["standaloneScript"]?.stringValue ?? ""
-        return (steps.map { results[$0.id] ?? StepResult(step: $0, verdict: .unchecked, finding: $0.note.isEmpty ? "There is nothing here SymPy can check." : $0.note) }, answer, shown, standalone)
+        return (steps.map { results[$0.id] ?? unchecked($0) }, answer, shown, standalone)
+    }
+
+    /// Averages, and what is random or independent, which only the Wolfram checker knows.
+    static func speaksOfAverages(_ code: String) -> Bool {
+        code.range(of: #"\b(Expectation|Independent|RandomQuantity)\s*\["#, options: .regularExpression) != nil
     }
 
     static func parse(_ text: String, count: Int) throws -> [JSONValue] {
@@ -407,6 +417,8 @@ public enum Checker {
                 let domainKind = text("domainKind")
                 let sizes = text("sizes")
                 switch domainKind {
+                case "averages":
+                    (result.verdict, result.finding) = (.numeric, "Agrees in \(points) random example\(points == 1 ? "" : "s") with a few outcomes each, but wasn't proved.\(only)")
                 case "matrices":
                     let sizeNote = sizes.isEmpty ? "" : " (\(sizes))"
                     (result.verdict, result.finding) = (.numeric, "Agrees across \(points) random matrix test\(points == 1 ? "" : "s")\(sizeNote), but wasn't proved.\(only)")
@@ -453,6 +465,8 @@ public enum Checker {
             result.finding = "\(backendName) couldn't solve the equations to show why."
         case "UNSURE_ASSUMPTIONS":
             (result.verdict, result.finding) = (.conditional, "Follows from the assumptions, but \(backendName) couldn't confirm that they can all hold at once. If they can't, anything would pass.")
+        case "NOTHING_RANDOM":
+            result.finding = "The context does not say what is random in the average, so nothing was tested."
         case "CIRCULAR":
             result.finding = "The definitions refer to each other in a circle. Nothing was checked."
         case "SAME_TEXT":
@@ -470,6 +484,9 @@ public enum Checker {
         default:
             result.finding = "\(backendName) could neither prove this nor test it with numbers."
         }
+        // What the average was taken over decides what it means, so it is said.
+        let random = (answer["randomTeX"]?.arrayValue ?? []).compactMap(\.text).map(tidy)
+        if !random.isEmpty { result.finding += " Taken as random: " + random.map { "$\($0)$" }.joined(separator: ", ") + ". All else is fixed." }
         if step.isApproximation, [.verified, .numeric, .byDefinition].contains(result.verdict) {
             result.verdict = .approximate
             result.finding = "Follows to the order kept. " + result.finding
@@ -550,6 +567,11 @@ public enum Checker {
             .replacingOccurrences(of: #"(?<![A-Za-z\\])i(?=\s*_)"#, with: "I", options: .regularExpression)
             // The model writes capE, capC, capN, ... to avoid Wolfram's built-in names; show the paper's letter.
             .replacingOccurrences(of: #"\\text\{cap([A-Z])\}"#, with: "$1", options: .regularExpression)
+            // An accent written into a name, such as \[Rho]hat, comes out as \text{$\rho $hat}, and xhat as \text{xhat}.
+            .replacingOccurrences(of: #"\\text\{(?:\$(\\[A-Za-z]+) *\$|([A-Za-z]))(hat|bar|tilde|dot|vec)\}"#, with: #"\\$3{$1$2}"#, options: .regularExpression)
+            .replacingOccurrences(of: #"\\text\{\$(\\[A-Za-z]+) *\$([A-Za-z0-9]+)\}"#, with: #"$1\\text{$2}"#, options: .regularExpression)
+            .replacingOccurrences(of: #"\\text\{Expectation\}"#, with: #"\\mathbb{E}"#, options: .regularExpression)
+            .replacingOccurrences(of: #"\\text\{RandomQuantity\}"#, with: #"\\text{Random}"#, options: .regularExpression)
             // Clean up Wolfram's TeXForm for non-commuting products and matrix exponentials.
             .replacingOccurrences(of: #"\\text\{\*\*\}"#, with: #" \\cdot "#, options: .regularExpression)
             .replacingOccurrences(of: #"\\text\{MatrixExp\}"#, with: #"\\exp"#, options: .regularExpression)

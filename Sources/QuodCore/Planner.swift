@@ -26,7 +26,15 @@ enum Planner {
     For abstract non-commuting operators (e.g. ladder, position/momentum, spin, or fermionic operators), use ** (NonCommutativeMultiply) \
     and ConjugateTranspose[a], with scalar multiplication using * or a space; put commutator, anticommutator, and quadratic relations in \
     context with kind "relation" and leave step equations empty ([]), e.g. a ** ConjugateTranspose[a] - ConjugateTranspose[a] ** a == 1, \
-    x ** p - p ** x == I hbar, c ** ConjugateTranspose[c] + ConjugateTranspose[c] ** c == 1, or c ** c == 0.
+    x ** p - p ** x == I hbar, c ** ConjugateTranspose[c] + ConjugateTranspose[c] ** c == 1, or c ** c == 0. \
+    An average over randomness, printed \mathbb{E}, E[X], \langle X \rangle or an overline, is always Expectation[X] with that one \
+    argument, whatever letter the paper uses. It is built in: never define it, never give it a name such as capE, and never work it out \
+    or use its rules yourself, since the program does that. Say what is random with domain entries: Independent[X, Y, Z] for quantities that are \
+    independent all together (Independent[{X, Y}, Z] when only the pair is independent of Z), and RandomQuantity[X] for any other random \
+    quantity. Leave out independence only if nothing suggests it, and mark it "inferred" when the paper does not say it. A stated mean \
+    is a relation of its own, such as Expectation[X] == \[Mu], one for each quantity. An average over a named distribution may be \
+    Expectation[f, x \[Distributed] NormalDistribution[\[Mu], \[Sigma]]]. A quantum mean of an operator in a state is no such average: \
+    write Tr[\[Rho] . A] or the product with the state vectors.
     """#
 
     static let system = #"""
@@ -54,6 +62,7 @@ enum Planner {
       only near the selection. Add a domain entry for every condition the paper states about a symbol you use. If a needed one isn't \
       stated, add it as "inferred" only when the step clearly relies on it. If it follows from what the paper defines, such as \
       v > 0 from v = \sqrt{T/\mu} with T, \mu > 0, give that definition and those conditions instead.
+    - wolfram is always code that can be evaluated, never a description in words. What can't be written as code goes in missing.
     - The claim being checked is never context. If the selection only defines something, say so in defines.
 
     steps: split the selection into its separate claims.
@@ -131,13 +140,32 @@ enum Planner {
         return Paper(title: "", pages: [screen]).page(quoting: quote, hint: nil) != nil ? .screen : .notFound
     }
 
-    /// The context in a model's answer, and the ids of what it took from the selection itself.
-    static func context(from answer: JSONValue, paper: Paper?, page: Int?, screen: String) -> (items: [ContextItem], selected: Set<String>) {
+    /// Whether code holds a description in words, which Wolfram would read as a product of names: three or more words in a row, one
+    /// of them a word that only prose has, or five that are written out.
+    static func isProse(_ code: String) -> Bool {
+        let bare = code.replacingOccurrences(of: #""[^"]*""#, with: "\"\"", options: .regularExpression)
+        let glue: Set<String> = ["a", "an", "the", "of", "over", "and", "or", "is", "are", "in", "on", "for", "with", "from", "to", "by", "that", "which", "as", "its", "all", "each", "under"]
+        let expression = try! NSRegularExpression(pattern: #"(?<![\w\\\[])[A-Za-z]+(?:\s+[A-Za-z]+){2,}(?![\w\[])"#)
+        let runs = expression.matches(in: bare, range: NSRange(bare.startIndex..., in: bare)).compactMap { Range($0.range, in: bare) }
+            .map { bare[$0].split(whereSeparator: \.isWhitespace).map(String.init) }
+        return runs.contains { words in
+            let long = words.filter { $0.count >= 3 }
+            return (long.count >= 2 && words.contains { glue.contains($0.lowercased()) && $0 != "a" }) || words.filter { $0.count >= 4 }.count >= 5
+        }
+    }
+
+    /// The context in a model's answer, the ids of what it took from the selection itself, and what it gave only in words.
+    static func context(from answer: JSONValue, paper: Paper?, page: Int?, screen: String) -> (items: [ContextItem], selected: Set<String>, worded: [MissingContext]) {
         var selected = Set<String>()
+        var worded: [MissingContext] = []
         let items = (answer["context"]?.arrayValue ?? []).enumerated().compactMap { offset, item -> ContextItem? in
             guard let wolfram = item["wolfram"]?.text, let kind = item["kind"]?.stringValue.flatMap(ContextItem.Kind.init) else { return nil }
             let symbol = item["symbol_wl"]?.text ?? ""
             if kind == .definition, symbol.isEmpty { return nil }
+            if isProse(wolfram) {
+                worded.append(MissingContext(latex: bare(item["latex"]?.text ?? symbol), wolfram: symbol, why: "It was given only in words, which cannot be checked, so it was left out."))
+                return nil
+            }
             let quote = item["quote"]?.text ?? ""
             let found = item["source"]?.stringValue == "inferred" ? .notFound
                 : grounding(of: quote, hint: item["page"]?.intValue ?? page, paper: paper, screen: screen)
@@ -145,12 +173,12 @@ enum Planner {
             return ContextItem(id: item["id"]?.text ?? "c\(offset + 1)", kind: kind, latex: bare(item["latex"]?.text ?? wolfram), symbol: symbol,
                                parameters: item["parameters"]?.arrayValue?.compactMap(\.text) ?? [], wolfram: wolfram, quote: quote, grounding: found)
         }
-        return (items, selected)
+        return (items, selected, worded)
     }
 
     /// The plan in a model's answer, with each piece of context looked up in the paper.
     static func plan(from answer: JSONValue, model: String, paper: Paper?, page: Int?, screen: String) -> Plan {
-        var (context, selected) = context(from: answer, paper: paper, page: page, screen: screen)
+        var (context, selected, worded) = context(from: answer, paper: paper, page: page, screen: screen)
         // Numbered here, by position, so that no two steps can share a number.
         var steps = (answer["steps"]?.arrayValue ?? []).enumerated().map { offset, item in
             var step = PlannedStep(id: offset + 1, operation: item["operation"]?.text ?? "",
@@ -158,9 +186,13 @@ enum Planner {
                         uses: item["uses"]?.arrayValue?.compactMap(\.text) ?? [], isApproximation: item["is_approximation"]?.boolValue ?? false,
                         tolerance: item["tolerance"]?.doubleValue.flatMap { $0 > 0 && $0 <= 0.2 ? $0 : nil }, note: item["note"]?.text ?? "")
             step.equations = item["equations"]?.arrayValue?.compactMap(\.text) ?? []
+            if [step.left, step.right, step.claim ?? ""].contains(where: isProse) {
+                (step.left, step.right, step.claim, step.equations) = ("", "", nil, [])
+                step.note = "The model described this step in words instead of writing it as maths, so nothing was tested."
+            }
             return step
         }
-        let missing = (answer["missing"]?.arrayValue ?? []).compactMap { item in
+        let missing = worded + (answer["missing"]?.arrayValue ?? []).compactMap { item in
             item["latex"]?.text.map { MissingContext(latex: bare($0), wolfram: item["wolfram"]?.text ?? "", why: item["why"]?.text ?? "") }
         }
         setClaimsApart(&steps, &context, selected: selected)
