@@ -29,12 +29,31 @@ extension Verdict {
 
 struct ResultView: View {
     @ObservedObject var model: CheckModel
+    var onOpenSettings: () -> Void = {}
+    var onPin: (() -> Void)? = nil
+    @State private var isDropTargeted = false
 
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header
+                    if let status = model.report?.contextStatus, status.isDegradedOrMissing {
+                        ContextBanner(
+                            status: status,
+                            canAttachPDF: model.canAttachPDF,
+                            isWorking: model.isWorking,
+                            onAttachPDF: { model.attachPDF($0) },
+                            onOpenSettings: onOpenSettings
+                        )
+                    }
+                    if !model.refineProblem.isEmpty {
+                        Label(model.refineProblem, systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if let image = model.thumbnail {
                         Image(decorative: image, scale: 2).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 84)
                             .clipShape(.rect(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
@@ -44,9 +63,32 @@ struct ResultView: View {
                 }
                 .padding(16)
             }
-            if model.report != nil { footer }
+            if model.report != nil {
+                Divider()
+                RefineBar(
+                    placeholder: "Refine check (e.g. assume T > 0, check to O(x⁴))…",
+                    isDisabled: model.isWorking,
+                    suggestions: checkSuggestions(for: model.report),
+                    onSubmit: { model.refine($0) }
+                )
+                footer
+            }
         }
         .frame(minWidth: 380, idealWidth: 460, maxWidth: .infinity, minHeight: 180, maxHeight: .infinity)
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.accentColor, lineWidth: 2)
+                    .padding(4)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            guard model.canAttachPDF else { return false }
+            return pdfURL(from: providers) { url in
+                if let url { model.attachPDF(url) }
+            }
+        }
     }
 
     @ViewBuilder private var header: some View {
@@ -88,15 +130,36 @@ struct ResultView: View {
 
     private var footer: some View {
         HStack {
+            if let onPin {
+                Button {
+                    onPin()
+                } label: {
+                    Label("Pin", systemImage: "pin")
+                }
+                .help("Keep this result open in its own window")
+            }
             Spacer()
             Button("Read Again") { model.again() }.disabled(!model.canReadAgain || model.isWorking)
                 .help(model.canReadAgain ? "Ask the model to read the selection again" : "The original selection isn't kept from earlier sessions")
             Button("Check Again") { model.recheck() }.disabled(!model.isEdited || model.isWorking).keyboardShortcut(.defaultAction)
-                .help("Check your changes with Wolfram; nothing is sent to a model")
+                .help("Check your changes with the math engine; nothing is sent to a model")
         }
         .controlSize(.small)
         .padding(.horizontal, 16).padding(.vertical, 9)
         .background(.bar)
+    }
+
+    private func checkSuggestions(for report: Report?) -> [RefineSuggestion] {
+        guard let report else { return [] }
+        var chips: [RefineSuggestion] = [
+            RefineSuggestion(label: "Natural units (ħ=c=1)", prompt: "Assume natural units ħ = c = 1"),
+            RefineSuggestion(label: "Assume real & positive", prompt: "Assume all free parameters are real and positive"),
+            RefineSuggestion(label: "Check as Taylor expansion", prompt: "Check this as a leading-order Taylor expansion"),
+        ]
+        if report.results.isEmpty && !report.plan.defines.isEmpty {
+            chips.insert(RefineSuggestion(label: "Check against governing law", prompt: "Check this formula against the governing equation or law in the paper"), at: 0)
+        }
+        return chips
     }
 }
 
@@ -109,7 +172,11 @@ private struct ReportView: View {
             Label(limit, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
         }
         section("Read As") {
-            Button("Copy LaTeX") { copy(report.plan.latex.joined(separator: "\n")) }
+            HStack(spacing: 6) {
+                Button("Copy Markdown") { ExportHelpers.copyText(report.markdownSummary()) }
+                    .help("Copy a Markdown summary of the verdict, formulas, findings, and quotes")
+                Button("Copy LaTeX") { ExportHelpers.copyText(report.plan.latex.joined(separator: "\n")) }
+            }
         } content: {
             ForEach(report.plan.latex, id: \.self) { FormulaView(tex: $0) }
         }
@@ -131,12 +198,23 @@ private struct ReportView: View {
                 }
             }
         }
-        if !report.results.isEmpty { section("Wolfram Script") {
-            Button("Copy Script") { copy(report.script) }.help("Copy the whole script, which gives the same answer in Mathematica")
-        } content: {
-            Text(Checker.call(steps: report.plan.steps, context: report.plan.context)).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading).padding(8).background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
-        } }
+        if !report.results.isEmpty {
+            let active = report.backend ?? .wolfram
+            let standalone = active == .sympy
+                ? (report.script.isEmpty ? SymPyRunner.standaloneCheckScript(steps: report.plan.steps, context: report.plan.context, results: report.results) : report.script)
+                : Checker.standaloneScript(steps: report.plan.steps, context: report.plan.context, results: report.results)
+            section(active.scriptTitle) {
+                HStack(spacing: 6) {
+                    Button(active.openActionTitle) { ExportHelpers.openScript(script: standalone, prefix: "quod-check", fileExtension: active.fileExtension) }
+                        .help(active == .sympy ? "Write a standalone .py file and open it" : "Write a standalone .wl file and open it in Mathematica / Wolfram")
+                    Button("Copy Script") { ExportHelpers.copyText(standalone) }
+                        .help("Copy the standalone \(active.displayName) script for manual verification")
+                }
+            } content: {
+                Text(standalone).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(8).background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+            }
+        }
         Text("Read by \(ModelProvider.label(report.plan.model, report.effort))\(report.kernel.isEmpty ? "" : "; checked by \(report.kernel)"); \(Int(report.seconds.rounded())) seconds").font(.caption).foregroundStyle(.secondary)
     }
 
@@ -145,11 +223,6 @@ private struct ReportView: View {
             HStack { Text(title).font(.headline).accessibilityAddTraits(.isHeader); Spacer(); accessory().controlSize(.small) }
             content()
         }
-    }
-
-    private func copy(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
     }
 }
 
@@ -183,7 +256,8 @@ private struct StepView: View {
             MathText(result.finding).textSelection(.enabled)
             // What Wolfram made of what is listed below, for whoever wants to follow it.
             if !result.worked.isEmpty {
-                DisclosureGroup("Wolfram's Working", isExpanded: $showsWorking) {
+                let backend = model.report?.backend ?? .wolfram
+                DisclosureGroup(backend.workingTitle, isExpanded: $showsWorking) {
                     VStack(alignment: .leading, spacing: 6) {
                         working(step.left.isEmpty ? "The equations with the formula put in" : "The equations with the definitions put in", result.worked)
                         if !result.solved.isEmpty { working("Solved for it", "\(result.readLeft) = \(result.solved)") }
@@ -194,6 +268,7 @@ private struct StepView: View {
             }
             if !step.note.isEmpty, step.note != result.finding { MathText(step.note, size: 11).foregroundStyle(.secondary) }
             DisclosureGroup("Exact Expressions", isExpanded: $isOpen) {
+                let backend = model.report?.backend ?? .wolfram
                 VStack(alignment: .leading, spacing: 6) {
                     if !step.equations.isEmpty, step.left.isEmpty {
                         Text("Edit the equations under Taken as Given.").font(.caption).foregroundStyle(.secondary)
@@ -204,9 +279,15 @@ private struct StepView: View {
                         code("Right side", text: step.right) { value, step in step.right = value }
                     }
                     if !result.statement.isEmpty {
-                        used(result.asWritten ? "Statement given to Wolfram: what is listed, and what it should imply"
-                             : "Statement given to Wolfram, with the definitions already put in", Checker.laidOut(result.statement))
+                        used(result.asWritten ? "Statement given to \(backend.displayName): what is listed, and what it should imply"
+                             : "Statement given to \(backend.displayName), with the definitions already put in",
+                             backend == .sympy ? result.statement : Checker.laidOut(result.statement))
                         used("Its answer", result.decided == "Undecided" ? "Returned neither True nor False" : result.decided)
+                    } else if let evaluated = result.evaluated, !evaluated.isEmpty {
+                        used("Evaluated in \(backend.displayName)", backend == .sympy ? evaluated : Checker.laidOut(evaluated))
+                        if let out = result.evaluatedResult, !out.isEmpty {
+                            used("\(backend.displayName) returned", out)
+                        }
                     }
                     if !result.usedLeft.isEmpty { used(step.equations.isEmpty || step.left.isEmpty ? "Left side with the definitions put in" : "Solved from the equation", result.usedLeft) }
                     if !result.usedRight.isEmpty { used("Right side with the definitions put in", result.usedRight) }
@@ -253,8 +334,13 @@ private struct ContextRow: View {
     var body: some View {
         // As Wolfram set the code that ran; the model's own writing of it only where nothing ran.
         let formula = FormulaView(tex: model.report?.shown[item.code] ?? item.latex, size: 14).fixedSize(horizontal: false, vertical: true)
-        let marks = HStack(spacing: 8) {
-            GroundingBadge(grounding: item.grounding)
+        let marks = HStack(spacing: 6) {
+            GroundingBadge(grounding: item.grounding, quote: item.quote, paper: model.previewPaper)
+            if !item.grounding.isGrounded {
+                Button("Confirm") { model.confirmContext(item.id) }
+                    .controlSize(.mini)
+                    .help("Mark this assumption as confirmed by you and remember it for this paper")
+            }
             Button { isOpen.toggle() } label: { Image(systemName: "pencil") }.buttonStyle(.borderless).accessibilityLabel("Edit").help("Edit what Wolfram is given")
         }
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -272,7 +358,6 @@ private struct ContextRow: View {
                     TextField("Wolfram", text: Binding(get: { item.wolfram }, set: { value in
                         if value != item.wolfram { change { $0.wolfram = value; $0.latex = Self.typed(value, for: $0); $0.grounding = .user } }
                     }), axis: .vertical).font(.system(size: 11, design: .monospaced)).textFieldStyle(.roundedBorder)
-                    if !item.grounding.isGrounded { Button("I Confirm This") { change { $0.grounding = .user } }.controlSize(.small) }
                 }
             }
         }
@@ -295,15 +380,39 @@ struct GroundingBadge: View {
     let grounding: Grounding
     /// What stands where the paper doesn't say it.
     var unfound = (text: "Not in Paper", help: "The model added this. A result that needs it counts only as conditional")
+    var quote: String = ""
+    var paper: Paper? = nil
+
+    @State private var showingPreview = false
+
+    private var previewPage: Int? {
+        if case .paper(let page) = grounding, paper?.hasPictures == true {
+            return page
+        }
+        return nil
+    }
 
     var body: some View {
         let (text, color, help): (String, Color, String) = switch grounding {
-        case .paper(let page): ("Page \(page)", .green, "Quod found these words on page \(page)")
+        case .paper(let page): ("Page \(page)", .green, previewPage != nil ? "Quod found these words on page \(page) — click to preview" : "Quod found these words on page \(page)")
         case .screen: ("On Screen", .teal, "Read on screen; there was no paper to look it up in")
         case .user: ("You", .blue, "You wrote or confirmed this")
         case .notFound: (unfound.text, .orange, unfound.help)
         }
-        return Text(text).font(.caption.weight(.medium)).foregroundStyle(color).padding(.horizontal, 7).padding(.vertical, 2)
+        let pill = Text(text).font(.caption.weight(.medium)).foregroundStyle(color).padding(.horizontal, 7).padding(.vertical, 2)
             .background(color.opacity(0.14), in: .capsule).fixedSize().help(help)
+        if let page = previewPage, let paper {
+            Button {
+                showingPreview.toggle()
+            } label: {
+                pill
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showingPreview, arrowEdge: .bottom) {
+                PagePreviewPopover(paper: paper, page: page, quote: quote)
+            }
+        } else {
+            pill
+        }
     }
 }

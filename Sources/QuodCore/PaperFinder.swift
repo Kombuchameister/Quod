@@ -2,39 +2,227 @@ import AppKit
 import ApplicationServices
 import UniformTypeIdentifiers
 
+public struct AttachedPDFRecord: Sendable, Codable {
+    public var sourceKey: String
+    public var filePath: String
+    public var bookmarkData: Data?
+    public var updatedAt: Date
+
+    public init(sourceKey: String, filePath: String, bookmarkData: Data? = nil, updatedAt: Date = Date()) {
+        self.sourceKey = sourceKey
+        self.filePath = filePath
+        self.bookmarkData = bookmarkData
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Persists user-attached PDF mappings across app launches.
+public struct AttachedPDFStore: Sendable {
+    public static var defaultFileURL: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support")
+        return support.appending(path: "Quod/attached-pdfs.json")
+    }
+
+    public let fileURL: URL
+    public let maxEntries: Int
+
+    public init(fileURL: URL = Self.defaultFileURL, maxEntries: Int = 50) {
+        self.fileURL = fileURL
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    public func allRecords() -> [AttachedPDFRecord] {
+        guard let data = try? Data(contentsOf: fileURL),
+              let records = try? Self.decoder.decode([AttachedPDFRecord].self, from: data) else {
+            return []
+        }
+        return records
+    }
+
+    public func save(url: URL, for sourceKey: String) {
+        guard !sourceKey.isEmpty else { return }
+        let standardized = url.standardizedFileURL
+        let bookmark = try? standardized.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        var records = allRecords()
+        records.removeAll { $0.sourceKey == sourceKey }
+        let record = AttachedPDFRecord(
+            sourceKey: sourceKey,
+            filePath: standardized.path,
+            bookmarkData: bookmark,
+            updatedAt: Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.towardZero))
+        )
+        records.insert(record, at: 0)
+        if records.count > maxEntries {
+            records = Array(records.prefix(maxEntries))
+        }
+        write(records)
+    }
+
+    public func url(for sourceKey: String) -> URL? {
+        guard !sourceKey.isEmpty else { return nil }
+        var records = allRecords()
+        guard let index = records.firstIndex(where: { $0.sourceKey == sourceKey }) else { return nil }
+        let record = records[index]
+        var resolved: URL?
+        if let bookmark = record.bookmarkData {
+            var isStale = false
+            if let fromBookmark = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) {
+                resolved = fromBookmark.standardizedFileURL
+            }
+        }
+        let candidate = resolved ?? URL(fileURLWithPath: record.filePath).standardizedFileURL
+        if FileManager.default.isReadableFile(atPath: candidate.path) {
+            return candidate
+        }
+        records.remove(at: index)
+        write(records)
+        return nil
+    }
+
+    public func remove(for sourceKey: String) {
+        let records = allRecords()
+        let filtered = records.filter { $0.sourceKey != sourceKey }
+        if filtered.count != records.count {
+            write(filtered)
+        }
+    }
+
+    private static let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }()
+
+    private static let decoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }()
+
+    private func write(_ records: [AttachedPDFRecord]) {
+        do {
+            let dir = fileURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let data = try Self.encoder.encode(records)
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            NSLog("Quod: failed to write attached PDF store: %@", error.localizedDescription)
+        }
+    }
+}
+
 /// Finds the document shown in a window and reads all of it in the background: from its file, from its address when that is a PDF,
-/// or from the text the app offers to accessibility tools. Nothing is scrolled, clicked or brought to the front.
+/// from an open PDF file descriptor via `lsof`, or from the text the app offers to accessibility tools.
+/// Nothing is scrolled, clicked or brought to the front.
 public actor PaperFinder {
-    public struct Found: Sendable { public var paper: Paper?; public var note: String? }
+    public struct Found: Sendable {
+        public var paper: Paper?
+        public var note: String?
+        public var status: ContextStatus
+        public var sourceKey: String?
+
+        public init(paper: Paper? = nil, note: String? = nil, status: ContextStatus, sourceKey: String? = nil) {
+            self.paper = paper
+            self.note = note
+            self.status = status
+            self.sourceKey = sourceKey
+        }
+    }
 
     private var kept: [(key: String, paper: Paper)] = []
-    public init() {}
+    private var attachedPapers: [String: Paper] = [:]
+    private var attachedOrder: [String] = []
+    private let attachedStore: AttachedPDFStore
+
+    public init(attachedStore: AttachedPDFStore = AttachedPDFStore()) {
+        self.attachedStore = attachedStore
+    }
+
+    /// Caches a user-attached PDF for the given window/document source key so subsequent scans in it reuse the PDF silently.
+    public func attach(_ paper: Paper, for sourceKey: String?, fileURL: URL? = nil) {
+        guard let sourceKey, !sourceKey.isEmpty else { return }
+        attachedPapers[sourceKey] = paper
+        attachedOrder.removeAll { $0 == sourceKey }
+        attachedOrder.insert(sourceKey, at: 0)
+        while attachedOrder.count > 10 {
+            let evicted = attachedOrder.removeLast()
+            attachedPapers.removeValue(forKey: evicted)
+        }
+        if let fileURL {
+            attachedStore.save(url: fileURL, for: sourceKey)
+        }
+    }
+
+    /// Resolves a previously attached PDF from memory or disk store.
+    public func attachedPaper(for sourceKey: String) -> Paper? {
+        if let cached = attachedPapers[sourceKey] { return cached }
+        guard let url = attachedStore.url(for: sourceKey), let paper = Paper(file: url) else { return nil }
+        attach(paper, for: sourceKey, fileURL: nil)
+        return paper
+    }
 
     public func paper(in window: WindowInfo?) async -> Found {
-        guard let window else { return Found(note: "No window was found under the selection, so only the selection was read.") }
+        guard let window else {
+            return Found(status: .selectionOnly(reason: "No window was found under the selection, so only the selection was read."))
+        }
         let element = Accessible.window(window)
+        let windowTitle = element?.title
+        let address = element?.address ?? element?.webArea?.url ?? element?.anyWebURL
+        let sourceKey = address?.absoluteString
+            ?? (windowTitle.flatMap { $0.isEmpty ? nil : "\(window.app)|\($0)" } ?? "\(window.app)|\(window.id)")
+
+        if let attached = attachedPaper(for: sourceKey) {
+            return Found(paper: attached, status: .attachedPDF, sourceKey: sourceKey)
+        }
+
         // Newer versions of macOS can allow this for some apps only, so being untrusted in general doesn't settle it.
         guard element != nil || AXIsProcessTrusted() else {
-            return Found(note: "Quod may not read \(window.app)'s document until Accessibility is allowed, so only what is on screen was read.")
+            return Found(
+                status: .selectionOnly(reason: "Quod needs Accessibility permission to read \(window.app)'s document, so only the selection was read."),
+                sourceKey: sourceKey
+            )
         }
-        var address = element?.address
-        if address == nil, let element { address = element.webArea?.url }
 
         if let address, address.isFileURL {
             let changed = (try? address.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            let key = "\(address.path)|\(changed?.timeIntervalSince1970 ?? 0)"
-            if let paper = keep(key, { Paper(file: address) ?? Self.textFile(address) }) { return Found(paper: paper) }
+            let key = "\(address.standardizedFileURL.path)|\(changed?.timeIntervalSince1970 ?? 0)"
+            if let paper = keep(key, { Paper(file: address) }) {
+                return Found(paper: paper, status: .fullPDF, sourceKey: sourceKey)
+            }
+            if let paper = keep(key, { Self.textFile(address) }) {
+                return Found(paper: paper, status: .textFile, sourceKey: sourceKey)
+            }
         }
-        let onWeb = address.flatMap { ["http", "https"].contains($0.scheme ?? "") ? $0 : nil }
-        var tried = false
-        if let onWeb, let element, Self.looksLikePDF(onWeb) || element.showsChromePDF {
-            tried = true
-            if let paper = await fetched(onWeb) { return Found(paper: paper) }
+
+        let onWeb = address.flatMap { ["http", "https"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil }
+        var triedWebPDF = false
+        if let onWeb {
+            let derived = Self.academicPDFURL(from: onWeb)
+            let pdfURL: URL? = (Self.looksLikePDF(onWeb) || (element?.showsChromePDF == true)) ? onWeb : derived
+            if let pdfURL {
+                triedWebPDF = true
+                if let paper = await fetched(pdfURL) {
+                    return Found(paper: paper, status: .fullPDF, sourceKey: sourceKey)
+                }
+            }
         }
-        if let element, let paper = await readText(of: element, title: onWeb?.host() ?? window.app) {
-            return Found(paper: paper, note: tried ? "The PDF itself couldn't be fetched, perhaps because it needs a sign-in; its text was read from \(window.app)." : nil)
+
+        if onWeb == nil, let paper = await openPDF(pid: window.pid, windowTitle: windowTitle, allowSingleMatch: true) {
+            return Found(paper: paper, status: .fullPDF, sourceKey: sourceKey)
         }
-        return Found(note: "\(window.app) doesn't say which document it shows, so only what is on screen was read.")
+
+        if let element, let paper = await readText(of: element, title: onWeb?.host() ?? windowTitle ?? window.app) {
+            let reason = triedWebPDF
+                ? "The PDF from \(onWeb?.host() ?? window.app) couldn't be fetched (it may require a sign-in). Only scraped text was read, without page images."
+                : "Only text could be read from \(window.app), without page images — equations on other pages may be misread."
+            return Found(paper: paper, status: .textOnly(reason: reason), sourceKey: sourceKey)
+        }
+
+        let reason = triedWebPDF
+            ? "The PDF from \(onWeb?.host() ?? window.app) couldn't be fetched (it may require a sign-in) and no text was available, so only the selection was read."
+            : "\(window.app) doesn't expose which document it shows, so only the selection was read."
+        return Found(status: .selectionOnly(reason: reason), sourceKey: sourceKey)
     }
 
     private func keep(_ key: String, _ make: () -> Paper?) -> Paper? {
@@ -47,12 +235,183 @@ public actor PaperFinder {
     private static func textFile(_ url: URL) -> Paper? {
         guard let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .text) || url.pathExtension == "tex",
               let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty, text.utf8.count < 3_000_000 else { return nil }
-        return Paper(title: url.lastPathComponent, pages: [text])
+        return Paper(title: url.lastPathComponent, pages: [text], key: url.standardizedFileURL.path)
     }
 
     static func looksLikePDF(_ url: URL) -> Bool {
         let path = url.path.lowercased()
         return path.hasSuffix(".pdf") || path.contains("/pdf/") || path.hasSuffix("/pdf")
+    }
+
+    /// Converts arXiv `/html/<id>` or `/abs/<id>` URLs into their direct PDF URL.
+    static func arxivPDFURL(from url: URL) -> URL? {
+        guard let host = url.host()?.lowercased(),
+              host == "arxiv.org" || host == "www.arxiv.org" || host == "export.arxiv.org" else { return nil }
+        let path = url.path
+        for prefix in ["/html/", "/abs/"] where path.hasPrefix(prefix) {
+            var id = String(path.dropFirst(prefix.count))
+            while id.hasSuffix("/") { id.removeLast() }
+            if id.hasSuffix(".html") { id.removeLast(5) }
+            guard !id.isEmpty else { return nil }
+            return URL(string: "https://arxiv.org/pdf/\(id)")
+        }
+        return nil
+    }
+
+    /// Converts common academic paper landing / HTML-reader URLs into their direct PDF URL.
+    public static func academicPDFURL(from url: URL) -> URL? {
+        guard let host = url.host()?.lowercased() else { return nil }
+        if let arxiv = arxivPDFURL(from: url) { return arxiv }
+
+        let path = url.path
+        func trimmedID(after prefix: String, stripping suffix: String? = ".html") -> String? {
+            guard path.hasPrefix(prefix) else { return nil }
+            var id = String(path.dropFirst(prefix.count))
+            while id.hasSuffix("/") { id.removeLast() }
+            if let suffix, id.hasSuffix(suffix) { id.removeLast(suffix.count) }
+            return id.isEmpty ? nil : id
+        }
+
+        switch host {
+        case "ar5iv.labs.arxiv.org", "ar5iv.org":
+            if let id = trimmedID(after: "/html/") ?? trimmedID(after: "/abs/") {
+                return URL(string: "https://arxiv.org/pdf/\(id)")
+            }
+        case "alphaxiv.org", "www.alphaxiv.org":
+            if let id = trimmedID(after: "/abs/") ?? trimmedID(after: "/overview/") {
+                return URL(string: "https://arxiv.org/pdf/\(id)")
+            }
+        case "huggingface.co", "www.huggingface.co":
+            if let id = trimmedID(after: "/papers/", stripping: nil),
+               id.range(of: #"^\d{4}\.\d{4,5}(v\d+)?$"#, options: .regularExpression) != nil {
+                return URL(string: "https://arxiv.org/pdf/\(id)")
+            }
+        case "openreview.net", "www.openreview.net":
+            if path == "/forum" || path == "/forum/",
+               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let id = components.queryItems?.first(where: { $0.name == "id" })?.value,
+               !id.isEmpty {
+                var out = URLComponents(string: "https://openreview.net/pdf")!
+                out.queryItems = [URLQueryItem(name: "id", value: id)]
+                return out.url
+            }
+        case "biorxiv.org", "www.biorxiv.org", "medrxiv.org", "www.medrxiv.org":
+            if path.hasPrefix("/content/") {
+                var rest = String(path.dropFirst("/content/".count))
+                while rest.hasSuffix("/") { rest.removeLast() }
+                for suffix in [".full.pdf", ".abstract", ".full", ".pdf"] where rest.hasSuffix(suffix) {
+                    rest.removeLast(suffix.count)
+                    break
+                }
+                guard !rest.isEmpty else { return nil }
+                return URL(string: "https://\(host)/content/\(rest).full.pdf")
+            }
+        case "aclanthology.org", "www.aclanthology.org":
+            let reserved: Set<String> = ["venues", "events", "people", "volumes", "sigs", "faq", "info", "search"]
+            let segments = path.split(separator: "/").map(String.init)
+            if segments.count == 1 {
+                let raw = segments[0]
+                let id = raw.hasSuffix(".pdf") ? String(raw.dropLast(4)) : raw
+                if !id.isEmpty, !reserved.contains(id.lowercased()) {
+                    return URL(string: "https://aclanthology.org/\(id).pdf")
+                }
+            }
+        case "proceedings.mlr.press":
+            let segments = path.split(separator: "/").map(String.init)
+            if segments.count == 2, segments[1].hasSuffix(".html") {
+                let vol = segments[0]
+                let id = String(segments[1].dropLast(5))
+                if !vol.isEmpty, !id.isEmpty {
+                    return URL(string: "https://proceedings.mlr.press/\(vol)/\(id)/\(id).pdf")
+                }
+            }
+        case "proceedings.neurips.cc", "papers.nips.cc":
+            if path.contains("/hash/"), path.hasSuffix(".html"),
+               let updatedRange = path.range(of: #"-Abstract(.*)\.html$"#, options: .regularExpression) {
+                let matched = String(path[updatedRange])
+                let suffix = matched.dropFirst("-Abstract".count).dropLast(".html".count)
+                let newPath = path
+                    .replacingOccurrences(of: "/hash/", with: "/file/")
+                    .replacingCharacters(in: updatedRange, with: "-Paper\(suffix).pdf")
+                var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+                components?.path = newPath
+                components?.query = nil
+                components?.fragment = nil
+                return components?.url
+            }
+        default:
+            break
+        }
+        return nil
+    }
+
+    /// Silent open-file fallback using `lsof` for PDF viewers that don't expose `kAXDocumentAttribute`.
+    private func openPDF(pid: pid_t, windowTitle: String?, allowSingleMatch: Bool) async -> Paper? {
+        let executable = "/usr/sbin/lsof"
+        guard FileManager.default.isExecutableFile(atPath: executable) else { return nil }
+        guard let output = try? await Subprocess.run(
+            executable,
+            ["-Fn", "-p", String(pid)],
+            environment: Subprocess.environment(),
+            directory: FileManager.default.temporaryDirectory,
+            timeout: 2
+        ), !output.timedOut, output.status == 0 else { return nil }
+        let paths = String(decoding: output.out, as: UTF8.self)
+            .split(separator: "\n")
+            .compactMap { line -> String? in
+                guard line.hasPrefix("n/") else { return nil }
+                return String(line.dropFirst())
+            }
+        guard let url = Self.matchOpenPDF(paths: paths, windowTitle: windowTitle, allowSingleMatch: allowSingleMatch) else { return nil }
+        let changed = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        let key = "\(url.standardizedFileURL.path)|\(changed?.timeIntervalSince1970 ?? 0)"
+        return keep(key) { Paper(file: url) }
+    }
+
+    static func matchOpenPDF(paths: [String], windowTitle: String?, allowSingleMatch: Bool,
+                             fileExists: (String) -> Bool = { FileManager.default.isReadableFile(atPath: $0) }) -> URL? {
+        let excludedPrefixes = ["/System/", "/Applications/", "/usr/", "/private/var/"]
+        let home = NSHomeDirectory()
+        let userCachesPrefix = home + "/Library/Caches/"
+        let userLibraryPrefix = home + "/Library/"
+        let mobileDocsPrefix = home + "/Library/Mobile Documents/"
+
+        var seen = Set<String>()
+        var candidates: [URL] = []
+        for path in paths {
+            guard path.lowercased().hasSuffix(".pdf"), seen.insert(path).inserted else { continue }
+            if excludedPrefixes.contains(where: { path.hasPrefix($0) }) { continue }
+            if path.hasPrefix("/Library/") { continue }
+            if path.hasPrefix(userCachesPrefix) { continue }
+            if path.hasPrefix(userLibraryPrefix) && !path.hasPrefix(mobileDocsPrefix) { continue }
+            guard fileExists(path) else { continue }
+            candidates.append(URL(fileURLWithPath: path))
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        if let title = windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            let loweredTitle = title.lowercased()
+            var best: (url: URL, score: Int)?
+            for url in candidates {
+                let filename = url.lastPathComponent.lowercased()
+                let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+                var score = 0
+                if filename.count >= 4, loweredTitle.contains(filename) {
+                    score = filename.count
+                } else if stem.count >= 4, loweredTitle.contains(stem) {
+                    score = stem.count
+                }
+                if score > 0, score > (best?.score ?? 0) {
+                    best = (url, score)
+                }
+            }
+            if let best { return best.url }
+        }
+
+        if allowSingleMatch, candidates.count == 1 {
+            return candidates[0]
+        }
+        return nil
     }
 
     /// The PDF at an address the browser already shows, kept in memory only.
@@ -61,10 +420,13 @@ public actor PaperFinder {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 40
-        guard let (data, response) = try? await URLSession(configuration: configuration).data(from: url),
+        var request = URLRequest(url: url)
+        request.setValue("application/pdf,*/*", forHTTPHeaderField: "Accept")
+        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession(configuration: configuration).data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         let name = response.suggestedFilename ?? url.lastPathComponent
-        return keep(url.absoluteString) { Paper(data: data, title: name) }
+        return keep(url.absoluteString) { Paper(data: data, title: name, key: url.absoluteString) }
     }
 
     private func readText(of element: Accessible, title: String) async -> Paper? {
@@ -106,6 +468,7 @@ struct Accessible {
     }
     func elements(_ name: String) -> [Accessible] { (value(name) as? [AXUIElement] ?? []).map(Accessible.init) }
     var role: String { string(kAXRoleAttribute) ?? "" }
+    var title: String? { string(kAXTitleAttribute) }
 
     var frame: CGRect? {
         guard let position = value(kAXPositionAttribute), let size = value(kAXSizeAttribute),
@@ -120,6 +483,14 @@ struct Accessible {
 
     /// The largest web page in this window, looked for near the top of its tree.
     var webArea: Accessible? { search(limit: 1500) { $0.role == "AXWebArea" && $0.string(kAXSubroleAttribute) == nil } }
+
+    /// Any web area with an HTTP(S) or file URL (skips chrome-extension wrappers such as built-in PDF viewers).
+    var anyWebURL: URL? {
+        search(limit: 1500) { item in
+            guard item.role == "AXWebArea", let scheme = item.url?.scheme?.lowercased() else { return false }
+            return scheme == "http" || scheme == "https" || scheme == "file"
+        }?.url
+    }
 
     /// Whether Chrome's own PDF viewer is in this window.
     var showsChromePDF: Bool { search(limit: 1500) { $0.role == "AXWebArea" && $0.url?.host() == "mhjfbmdgcfjbbpaeojofohoefgiehjai" } != nil }

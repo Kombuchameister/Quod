@@ -9,27 +9,74 @@ final class PlotModel: ObservableObject {
     @Published var phase = Phase.idle
     @Published var thumbnail: CGImage?
     @Published var report: PlotReport?
+    /// Snapshot of the initial plan returned by the model (or loaded from history) so Reset restores values and ranges.
+    @Published private(set) var originalPlan: PlotPlan?
     /// Set once something was edited, until it has been drawn again.
     @Published var isEdited = false
-    /// Why the last redraw failed; the old picture stays.
+    /// Why the last redraw, refine, or PDF attach failed; the old picture stays.
     @Published var redrawProblem = ""
     private var task: Task<Void, Never>?
     private var selection: Selection?
+    private var sourceKey: String?
     private let finder: PaperFinder
     private let history: HistoryModel?
+    private let glossary: GlossaryModel?
     private var activeHistoryID: UUID?
+    private var cachedPreviewPaper: (key: String, paper: Paper)?
 
-    init(finder: PaperFinder, history: HistoryModel? = nil) {
+    init(finder: PaperFinder, history: HistoryModel? = nil, glossary: GlossaryModel? = nil) {
         self.finder = finder
         self.history = history
+        self.glossary = glossary
     }
 
     var isWorking: Bool { if case .working = phase { return true }; return false }
     var canReadAgain: Bool { selection != nil }
+    var canAttachPDF: Bool { selection != nil }
+
+    var canResetValues: Bool {
+        guard let current = report?.plan, let original = originalPlan else { return false }
+        return current.parameters != original.parameters || current.variables != original.variables
+    }
+
+    /// Paper instance suitable for rendering `Page N` quote preview popovers (even for reopened history items).
+    var previewPaper: Paper? {
+        if let paper = selection?.paper, paper.hasPictures { return paper }
+        guard let key = report?.paperKey, key.hasPrefix("/") else { return nil }
+        if let cached = cachedPreviewPaper, cached.key == key { return cached.paper }
+        guard FileManager.default.isReadableFile(atPath: key), let loaded = Paper(file: URL(fileURLWithPath: key)) else { return nil }
+        cachedPreviewPaper = (key, loaded)
+        return loaded
+    }
+
+    func makePinnedCopy() -> PlotModel {
+        let copy = PlotModel(finder: finder, history: history, glossary: glossary)
+        copy.phase = phase
+        copy.thumbnail = thumbnail
+        copy.report = report
+        copy.originalPlan = originalPlan
+        copy.isEdited = isEdited
+        copy.redrawProblem = redrawProblem
+        copy.selection = selection
+        copy.sourceKey = sourceKey
+        copy.activeHistoryID = activeHistoryID
+        copy.cachedPreviewPaper = cachedPreviewPaper
+        return copy
+    }
+
+    func resetValues() {
+        guard var current = report, let original = originalPlan else { return }
+        current.plan.parameters = original.parameters
+        current.plan.variables = original.variables
+        report = current
+        isEdited = true
+        redraw()
+    }
 
     func plot(_ rect: CGRect) {
         activeHistoryID = nil
         selection = nil
+        sourceKey = nil
         thumbnail = nil
         run { model in
             let window = WindowInfo.under(rect)
@@ -38,12 +85,59 @@ final class PlotModel: ObservableObject {
             model.thumbnail = shots.selection
             model.phase = .working("Reading the paper…")
             let paper = await found
-            let selection = Selection(image: shots.selection, window: shots.window, paper: paper.paper, paperNote: paper.note)
+            model.sourceKey = paper.sourceKey
+            let selection = Selection(image: shots.selection, window: shots.window, paper: paper.paper,
+                                      paperNote: paper.note, contextStatus: paper.status)
             model.selection = selection
             let report = try await model.ask(selection)
             try Task.checkCancellation()
             model.report = report
+            model.originalPlan = report.plan
+            model.recordGlossary(for: report)
             model.activeHistoryID = model.history?.record(report, thumbnail: model.thumbnail, selection: selection)
+        }
+    }
+
+    /// Plots a formula image or LaTeX/text currently on the clipboard, still attempting silent paper lookup on the frontmost window.
+    func plotClipboard() {
+        let pasteboard = NSPasteboard.general
+        let clipImage = NSImage(pasteboard: pasteboard)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        let clipText = pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clipImage != nil || (clipText?.isEmpty == false) else {
+            activeHistoryID = nil
+            selection = nil
+            thumbnail = nil
+            report = nil
+            originalPlan = nil
+            phase = .failed("The clipboard doesn't contain an image or text to plot.")
+            return
+        }
+
+        activeHistoryID = nil
+        selection = nil
+        sourceKey = nil
+        thumbnail = clipImage
+        cachedPreviewPaper = nil
+        run { model in
+            let frontWindow = WindowInfo.all.first { $0.pid != getpid() }
+            let found = await model.finder.paper(in: frontWindow)
+            model.sourceKey = found.sourceKey
+            let status: ContextStatus = found.paper != nil
+                ? found.status
+                : .selectionOnly(reason: "Read from clipboard without a paper — attach or drop a PDF for paper context.")
+            let sel: Selection
+            if let clipImage {
+                sel = Selection(image: clipImage, window: nil, paper: found.paper, paperNote: found.paper != nil ? found.note : nil, contextStatus: status)
+            } else {
+                sel = Selection(clipboardText: clipText ?? "", paper: found.paper, paperNote: found.paper != nil ? found.note : nil, contextStatus: status)
+            }
+            model.selection = sel
+            let report = try await model.ask(sel)
+            try Task.checkCancellation()
+            model.report = report
+            model.originalPlan = report.plan
+            model.recordGlossary(for: report)
+            model.activeHistoryID = model.history?.record(report, thumbnail: model.thumbnail, selection: sel)
         }
     }
 
@@ -54,6 +148,8 @@ final class PlotModel: ObservableObject {
             let report = try await model.ask(selection)
             try Task.checkCancellation()
             model.report = report
+            model.originalPlan = report.plan
+            model.recordGlossary(for: report)
             if let id = model.activeHistoryID {
                 model.history?.update(id, plot: report)
             } else {
@@ -62,17 +158,19 @@ final class PlotModel: ObservableObject {
         }
     }
 
-    /// Draws what was edited with Wolfram alone.
+    /// Draws what was edited with the active math engine alone.
     func redraw() {
         guard let report else { return }
         task?.cancel()
         redrawProblem = ""
-        phase = .working(Stage.plotting.title)
+        let stageBackend: ActiveMathBackend = MathBackendPreference.current == .sympy ? .sympy : .wolfram
+        phase = .working(Stage.plottingBackend(stageBackend).title)
         task = Task {
             do {
-                let fresh = try await Engine().replot(report)
+                let fresh = try await Engine(provider: .current, effort: ModelProvider.current.plotEffort, glossary: glossary?.store).replot(report)
                 try Task.checkCancellation()
                 self.report = fresh
+                recordGlossary(for: fresh)
                 if let id = activeHistoryID { history?.update(id, plot: fresh) }
                 isEdited = false
                 phase = .done
@@ -80,12 +178,82 @@ final class PlotModel: ObservableObject {
         }
     }
 
+    /// Updates the current plot with a natural-language or LaTeX instruction.
+    func refine(_ instruction: String) {
+        let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let current = report else { return }
+        task?.cancel()
+        redrawProblem = ""
+        phase = .working("Updating with \(ModelProvider.current.plotLabel)…")
+        task = Task {
+            do {
+                let fresh = try await Engine(provider: .current, effort: ModelProvider.current.plotEffort, glossary: glossary?.store).refine(current, instruction: trimmed, selection: selection) { stage in
+                    Task { @MainActor in if self.isWorking { self.phase = .working(stage.title) } }
+                }
+                try Task.checkCancellation()
+                self.report = fresh
+                self.originalPlan = fresh.plan
+                recordGlossary(for: fresh)
+                if let id = activeHistoryID { history?.update(id, plot: fresh) }
+                isEdited = false
+                phase = .done
+            } catch {
+                if !Task.isCancelled {
+                    redrawProblem = error.localizedDescription
+                    phase = .done
+                }
+            }
+        }
+    }
+
+    /// Attaches a user-supplied PDF when silent background scraping couldn't fetch it, caches it for this window, and re-runs the plot.
+    func attachPDF(_ url: URL) {
+        guard let currentSelection = selection else { return }
+        guard let paper = Paper(file: url) else {
+            redrawProblem = "That file couldn't be opened as a PDF."
+            return
+        }
+        task?.cancel()
+        redrawProblem = ""
+        phase = .working("Reading the attached PDF…")
+        task = Task {
+            await finder.attach(paper, for: sourceKey, fileURL: url)
+            var updatedSelection = currentSelection
+            updatedSelection.paper = paper
+            updatedSelection.paperNote = nil
+            updatedSelection.contextStatus = .attachedPDF
+            selection = updatedSelection
+            do {
+                let fresh = try await ask(updatedSelection)
+                try Task.checkCancellation()
+                report = fresh
+                originalPlan = fresh.plan
+                recordGlossary(for: fresh)
+                if let id = activeHistoryID {
+                    history?.update(id, plot: fresh)
+                } else {
+                    activeHistoryID = history?.record(fresh, thumbnail: thumbnail, selection: updatedSelection)
+                }
+                isEdited = false
+                phase = .done
+            } catch {
+                if !Task.isCancelled {
+                    redrawProblem = error.localizedDescription
+                    phase = .done
+                }
+            }
+        }
+    }
+
     func show(entryID: UUID, report: PlotReport, thumbnail: CGImage?, selection: Selection?) {
         task?.cancel()
         activeHistoryID = entryID
         self.report = report
+        self.originalPlan = report.plan
         self.thumbnail = thumbnail
         self.selection = selection
+        self.sourceKey = nil
+        self.cachedPreviewPaper = nil
         redrawProblem = ""
         isEdited = false
         phase = .done
@@ -96,6 +264,15 @@ final class PlotModel: ObservableObject {
         if isWorking { phase = report == nil ? .idle : .done }
     }
 
+    func confirmContext(_ id: String) {
+        guard var changed = report,
+              let index = changed.plan.context.firstIndex(where: { $0.id == id }) else { return }
+        changed.plan.context[index].grounding = .user
+        report = changed
+        isEdited = true
+        recordGlossary(for: changed)
+    }
+
     func edit(_ change: (inout PlotPlan) -> Void) {
         guard var changed = report else { return }
         change(&changed.plan)
@@ -103,15 +280,20 @@ final class PlotModel: ObservableObject {
         isEdited = true
     }
 
+    private func recordGlossary(for report: PlotReport) {
+        guard let key = report.paperKey, let title = report.paperTitle else { return }
+        glossary?.record(items: report.plan.context, for: key, paperTitle: title)
+    }
+
     private func ask(_ selection: Selection) async throws -> PlotReport {
-        try await Engine().plot(selection) { stage in
+        try await Engine(provider: .current, effort: ModelProvider.current.plotEffort, glossary: glossary?.store).plot(selection) { stage in
             Task { @MainActor in if self.isWorking { self.phase = .working(stage.title) } }
         }
     }
 
     private func run(_ work: @escaping @MainActor (PlotModel) async throws -> Void) {
         task?.cancel()
-        (report, isEdited, redrawProblem) = (nil, false, "")
+        (report, originalPlan, isEdited, redrawProblem) = (nil, nil, false, "")
         phase = .working("Capturing…")
         task = Task {
             do {

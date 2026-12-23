@@ -141,3 +141,11 @@ quodRender[result_] := Module[{out = result},
     out = KeyDrop[out, "graphic"]];
   FromCharacterCode[ToCharacterCode[ExportString[out, "RawJSON", "Compact" -> True]], "UTF-8"]
 ];
+
+(* Vector PDF export of the same plot graphic. *)
+quodRenderPDF[result_] := Module[{out = result},
+  If[KeyExistsQ[out, "graphic"],
+    out["pdf"] = ExportString[out["graphic"], {"Base64", "PDF"}, Background -> White];
+    out = KeyDrop[out, "graphic"]];
+  FromCharacterCode[ToCharacterCode[ExportString[out, "RawJSON", "Compact" -> True]], "UTF-8"]
+];

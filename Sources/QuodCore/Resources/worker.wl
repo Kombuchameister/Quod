@@ -5,15 +5,16 @@
 
 Begin["QuodHost`"];
 
+$daemonMode = Environment["QUOD_WOLFRAM_DAEMON"] === "1";
 $reqPath = Environment["QUOD_WOLFRAM_REQ"];
 $resPath = Environment["QUOD_WOLFRAM_RES"];
 $timeLimit = Replace[Quiet@ToExpression[Environment["QUOD_WOLFRAM_TIME_LIMIT"]], Except[_Integer?Positive] -> 30];
 $memoryLimit = Replace[Quiet@ToExpression[Environment["QUOD_WOLFRAM_MEMORY_LIMIT"]], Except[_Integer?Positive] -> 2*^9];
 
-Quiet[SetEnvironment[{"QUOD_WOLFRAM_REQ" -> None, "QUOD_WOLFRAM_RES" -> None,
+Quiet[SetEnvironment[{"QUOD_WOLFRAM_DAEMON" -> None, "QUOD_WOLFRAM_REQ" -> None, "QUOD_WOLFRAM_RES" -> None,
   "QUOD_WOLFRAM_TIME_LIMIT" -> None, "QUOD_WOLFRAM_MEMORY_LIMIT" -> None}]];
 
-If[!StringQ[$reqPath] || $reqPath === "" || !StringQ[$resPath] || $resPath === "",
+If[!$daemonMode && (!StringQ[$reqPath] || $reqPath === "" || !StringQ[$resPath] || $resPath === ""),
   Print["QUOD_WOLFRAM_REQ and QUOD_WOLFRAM_RES must be set."]; Exit[1]];
 
 (* Functions that reach outside the kernel, inspect/mutate contexts or symbol tables, or build code from strings past this check. *)
@@ -58,7 +59,8 @@ $unevaluated = (Integrate | Sum | Product | Limit | Solve | DSolve | NSolve | RS
 
 clip[s_String, n_Integer] := If[StringLength[s] > n, StringTake[s, n] <> " …", s];
 
-run[code_String, assumptions_List: {}] := Module[{context = "QuodRun" <> ToString[$ModuleNumber] <> "`", held, rawAssumps, badAssump, heldAssumps, bad, badCtx, data, result, answer, start},
+run[code_String, assumptions_List: {}, limitOverride_: Automatic] := Module[{context = "QuodRun" <> ToString[$ModuleNumber] <> "`", effLimit, held, rawAssumps, badAssump, heldAssumps, bad, badCtx, data, result, answer, start},
+  effLimit = Replace[limitOverride, Except[_Integer?Positive] -> $timeLimit];
   answer = Block[{$Context = context, $ContextPath = {"System`", context}, $MessagePrePrint = InputForm},
     held = If[SyntaxQ[code], Quiet[ToExpression[code, InputForm, Hold]], $Failed];
     (* Several expressions, one after the other, run in turn; the last gives the result. *)
@@ -84,11 +86,11 @@ run[code_String, assumptions_List: {}] := Module[{context = "QuodRun" <> ToStrin
             ReleaseHold[held],
             With[{assumpExpr = With[{list = ReleaseHold /@ heldAssumps}, If[Length[list] == 1, First[list], And @@ list]]},
               Block[{$Assumptions = assumpExpr}, Assuming[assumpExpr, ReleaseHold[held]]]]],
-          $memoryLimit, $memoryOut], $timeLimit, $timeOut]];
+          $memoryLimit, $memoryOut], effLimit, $timeOut]];
         result = data["Result"];
         Which[
           result === $timeOut,
-            <|"ok" -> False, "error" -> "It ran past " <> ToString[$timeLimit] <> " seconds and was stopped.",
+            <|"ok" -> False, "error" -> "It ran past " <> ToString[effLimit] <> " seconds and was stopped.",
               "messages" -> (clip[StringTrim@StringReplace[#, Whitespace -> " "], 500] & /@ data["MessagesText"])|>,
           result === $memoryOut,
             <|"ok" -> False, "error" -> "It needed more than 2 GB of memory and was stopped.", "messages" -> {}|>,
@@ -121,23 +123,48 @@ run[code_String, assumptions_List: {}] := Module[{context = "QuodRun" <> ToStrin
   answer
 ];
 
-executeRequest[] := Module[{raw, body, code, rawAssumps, answer, outBytes, stream},
-  raw = Quiet @ Check[Import[$reqPath, "RawJSON"], $Failed];
+executeRequestFile[reqFile_String, resFile_String, limitOverride_: Automatic] := Module[{raw, body, code, rawAssumps, answer, outBytes, stream},
+  raw = Quiet @ Check[Import[reqFile, "RawJSON"], $Failed];
   body = If[AssociationQ[raw], raw, <||>];
   code = Lookup[body, "code", Missing[]];
   rawAssumps = Replace[Lookup[body, "assumptions", {}], Except[_List] -> {}];
   answer = If[!StringQ[code] || StringTrim[code] === "",
     <|"ok" -> False, "error" -> "Send JSON with the code in \"code\".", "messages" -> {}|>,
-    run[code, rawAssumps]];
+    run[code, rawAssumps, limitOverride]];
   outBytes = ExportByteArray[answer, "RawJSON", "Compact" -> True];
-  stream = OpenWrite[$resPath, BinaryFormat -> True];
+  stream = OpenWrite[resFile, BinaryFormat -> True];
   BinaryWrite[stream, outBytes];
   Close[stream];
+];
+
+executeRequest[] := executeRequestFile[$reqPath, $resPath, $timeLimit];
+
+daemonLoop[] := Module[{line, msg, reqFile, resFile, id, reqLimit},
+  WriteString["stdout", "QUOD_READY\n"];
+  While[True,
+    line = Quiet@Check[InputString[""], EndOfFile];
+    If[line === EndOfFile || !StringQ[line], Break[]];
+    line = StringTrim[line];
+    If[line === "", Continue[]];
+    If[line === "QUIT", Break[]];
+    msg = Quiet@Check[ImportString[line, "RawJSON"], $Failed];
+    If[!AssociationQ[msg],
+      WriteString["stdout", "QUOD_DONE 0\n"];
+      Continue[]];
+    reqFile = Lookup[msg, "req", ""];
+    resFile = Lookup[msg, "res", ""];
+    id = ToString[Lookup[msg, "id", "0"]];
+    reqLimit = Replace[Lookup[msg, "timeLimit", $timeLimit], Except[_Integer?Positive] -> $timeLimit];
+    If[StringQ[reqFile] && reqFile =!= "" && StringQ[resFile] && resFile =!= "",
+      Quiet@Check[executeRequestFile[reqFile, resFile, reqLimit], Null]];
+    If[MemoryInUse[] > 500*^6, Quiet@ClearSystemCache[]];
+    WriteString["stdout", "QUOD_DONE " <> id <> "\n"];
+  ];
 ];
 
 End[];
 
 (* Lock and protect host definitions before evaluating any submitted code. *)
 Quiet[Scan[ToExpression[#, InputForm, Function[sym, SetAttributes[sym, {Protected, Locked}], HoldAll]] &, Names["QuodHost`*"]]];
-QuodHost`executeRequest[];
+If[QuodHost`$daemonMode, QuodHost`daemonLoop[], QuodHost`executeRequest[]];
 Exit[0];

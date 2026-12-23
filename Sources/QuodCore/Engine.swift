@@ -3,15 +3,33 @@ import Foundation
 
 /// What was selected, and where.
 public struct Selection: @unchecked Sendable {
-    public var image: CGImage
+    public var image: CGImage?
+    /// Text or LaTeX pasted directly from the clipboard when no screen image was captured.
+    public var clipboardText: String? = nil
     /// The whole window it was made in, read only on this Mac to find the page.
     public var window: CGImage?
     public var paper: Paper?
     /// Why the paper isn't there, for the result to say.
     public var paperNote: String?
+    /// Explicit status of silent background context retrieval.
+    public var contextStatus: ContextStatus?
 
-    public init(image: CGImage, window: CGImage? = nil, paper: Paper? = nil, paperNote: String? = nil) {
-        (self.image, self.window, self.paper, self.paperNote) = (image, window, paper, paperNote)
+    public init(image: CGImage, window: CGImage? = nil, paper: Paper? = nil, paperNote: String? = nil, contextStatus: ContextStatus? = nil) {
+        self.image = image
+        self.clipboardText = nil
+        self.window = window
+        self.paper = paper
+        self.paperNote = paperNote
+        self.contextStatus = contextStatus
+    }
+
+    public init(clipboardText: String, paper: Paper? = nil, paperNote: String? = nil, contextStatus: ContextStatus? = nil) {
+        self.image = nil
+        self.clipboardText = clipboardText
+        self.window = nil
+        self.paper = paper
+        self.paperNote = paperNote
+        self.contextStatus = contextStatus
     }
 }
 
@@ -30,6 +48,12 @@ public struct Report: Sendable, Codable {
     public var seconds: Double
     /// The definitions and assumptions as Wolfram set them, by their code.
     public var shown: [String: String] = [:]
+    /// Stable paper identifier used for glossary persistence (optional for backwards compatibility with saved history).
+    public var paperKey: String? = nil
+    /// How the paper context was obtained (optional for backwards compatibility with saved history).
+    public var contextStatus: ContextStatus? = nil
+    /// Which math backend executed this check (optional for backwards compatibility with saved history).
+    public var backend: ActiveMathBackend? = nil
 
     /// The worst verdict of any step. One that only names something doesn't count beside others.
     public var overall: Verdict {
@@ -41,14 +65,18 @@ public struct Report: Sendable, Codable {
 }
 
 public enum Stage: Sendable {
-    case reading, planning(String), lookingAtPages([Int]), checking, plotting
+    case reading, planning(String), refining(String), lookingAtPages([Int]), checking, plotting
+    case checkingBackend(ActiveMathBackend), plottingBackend(ActiveMathBackend)
     public var title: String {
         switch self {
         case .reading: "Finding the page…"
         case .planning(let model): "Reading the maths and its context with \(model)…"
+        case .refining(let model): "Updating with \(model)…"
         case .lookingAtPages(let pages): "Looking at page \(pages.map(String.init).joined(separator: ", "))…"
         case .checking: "Checking with Wolfram…"
         case .plotting: "Plotting with Wolfram…"
+        case .checkingBackend(let backend): "Checking with \(backend.displayName)…"
+        case .plottingBackend(let backend): "Plotting with \(backend.displayName)…"
         }
     }
 }
@@ -56,7 +84,69 @@ public enum Stage: Sendable {
 public struct Engine: Sendable {
     let client: ModelClient
     let runner = WolframRunner()
-    public init(provider: ModelProvider = .current, model: String? = nil, effort: String? = nil) { client = ModelClient(provider, model: model, effort: effort) }
+    let sympyRunner = SymPyRunner()
+    let backendPreference: MathBackendPreference
+    let glossary: GlossaryStore?
+    public init(provider: ModelProvider = .current, model: String? = nil, effort: String? = nil,
+                backend: MathBackendPreference = .current, glossary: GlossaryStore? = nil) {
+        client = ModelClient(provider, model: model, effort: effort)
+        self.backendPreference = backend
+        self.glossary = glossary
+    }
+
+    func resolveBackend(requirePlot: Bool = false) async -> ActiveMathBackend {
+        switch backendPreference {
+        case .wolfram:
+            return .wolfram
+        case .sympy:
+            return .sympy
+        case .automatic:
+            if !WolframRunner.kernels.isEmpty {
+                return .wolfram
+            }
+            if await SymPyRunner.resolvePython(requirePlot: requirePlot) != nil {
+                return .sympy
+            }
+            return .wolfram
+        }
+    }
+
+    private func runCheckWithBackend(steps: [PlannedStep], context: [ContextItem], missing: [MissingContext],
+                                     progress: @escaping @Sendable (Stage) -> Void) async throws
+        -> (results: [StepResult], kernel: String, shown: [String: String], script: String, active: ActiveMathBackend) {
+        let active = await resolveBackend(requirePlot: false)
+        switch active {
+        case .wolfram:
+            progress(.checking)
+            do {
+                let checked = try await Checker.run(steps: steps, context: context, missing: missing, with: runner)
+                let script = (try? Checker.script(steps: steps, context: context)) ?? ""
+                return (checked.results, Self.kernelName(checked.answer), checked.shown, script, .wolfram)
+            } catch let refusal as WolframRefusal {
+                throw refusal
+            } catch {
+                if backendPreference == .automatic, await SymPyRunner.resolvePython(requirePlot: false) != nil {
+                    progress(.checkingBackend(.sympy))
+                    let checked = try await Checker.run(steps: steps, context: context, missing: missing, with: sympyRunner)
+                    let script = checked.standaloneScript.isEmpty
+                        ? SymPyRunner.standaloneCheckScript(steps: steps, context: context, results: checked.results)
+                        : checked.standaloneScript
+                    return (checked.results, Self.sympyKernelName(checked.answer, fallback: true), checked.shown, script, .sympy)
+                }
+                if backendPreference == .automatic && WolframRunner.kernels.isEmpty {
+                    throw QuodError("No math engine available. Install Wolfram Engine / Mathematica, or set up SymPy in Settings → Math Engine.")
+                }
+                throw error
+            }
+        case .sympy:
+            progress(.checkingBackend(.sympy))
+            let checked = try await Checker.run(steps: steps, context: context, missing: missing, with: sympyRunner)
+            let script = checked.standaloneScript.isEmpty
+                ? SymPyRunner.standaloneCheckScript(steps: steps, context: context, results: checked.results)
+                : checked.standaloneScript
+            return (checked.results, Self.sympyKernelName(checked.answer), checked.shown, script, .sympy)
+        }
+    }
 
     /// What the model answered about a selection, with what is needed to judge the answer and to ask once more.
     struct Reading {
@@ -71,20 +161,41 @@ public struct Engine: Sendable {
 
     /// Finds the page, puts the question together and asks, sending more pages if the model wants them.
     func read(_ selection: Selection, system: String, schema: JSONValue, task: String,
-              progress: @escaping @Sendable (Stage) -> Void) async throws -> Reading {
+              forCheck: Bool = true, progress: @escaping @Sendable (Stage) -> Void) async throws -> Reading {
         progress(.reading)
         let paper = selection.paper
+        let clipboardText = selection.clipboardText
         // With a paper, reading the screen only tells which page it is, and the model reads the maths. Without one, the text on screen
         // is what quotes are looked up in; it is read while the model works.
-        async let chosen = Pictures.text(in: selection.image, carefully: paper == nil)
-        async let around = selection.window.asyncMap { await Pictures.text(in: $0, carefully: paper == nil) }
         var page: Int?
-        if let paper { page = paper.page(showing: await chosen, window: await around ?? "") }
-        guard let shot = Pictures.png(selection.image) else { throw QuodError("The selection couldn't be read as a picture.") }
+        var chosenText = ""
+        let aroundText: String
+        let shot: Data?
+        if let image = selection.image {
+            async let chosen = Pictures.text(in: image, carefully: paper == nil)
+            async let around = selection.window.asyncMap { await Pictures.text(in: $0, carefully: paper == nil) }
+            chosenText = await chosen
+            aroundText = await around ?? ""
+            if let paper {
+                page = paper.page(showing: chosenText, window: aroundText)
+            }
+            guard let png = Pictures.png(image) else { throw QuodError("The selection couldn't be read as a picture.") }
+            shot = png
+        } else if let clipboardText, !clipboardText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            chosenText = clipboardText
+            aroundText = ""
+            if let paper {
+                page = paper.page(showing: clipboardText, window: "")
+            }
+            shot = nil
+        } else {
+            throw QuodError("The selection is empty.")
+        }
 
         var limits: [String] = []
         if let note = selection.paperNote { limits.append(note) }
         var question = Question(system: system, document: "", pictures: [], ask: "", schema: schema)
+        var supplementalParts: [String] = []
         var shown: [Int] = []
         if let paper {
             let (text, sent) = paper.excerpt(around: page)
@@ -99,15 +210,26 @@ public struct Engine: Sendable {
                 let near = [1, 2] + (page.map { [$0 - 1, $0, $0 + 1] } ?? [])
                 shown = paper.pages.count <= 8 ? Array(1...paper.pages.count) : Set(near).filter { $0 >= 1 && $0 <= paper.pages.count }.sorted()
             }
-            if !paper.hasPictures { limits.append("Only the paper's text could be read, so equations on other pages may be misread.") }
+            if !paper.hasPictures, selection.contextStatus?.isDegradedOrMissing != true {
+                limits.append("Only the paper's text could be read, so equations on other pages may be misread.")
+            }
+            if let block = glossary?.promptBlock(for: paper.key, forCheck: forCheck, excludingSelection: chosenText) {
+                supplementalParts.append(block)
+            }
         } else {
             question.document = "No paper is available. The window the selection was made in is all there is; take quotes from it."
         }
+        if let clipboardText, shot == nil {
+            supplementalParts.append("The selection (from clipboard):\n\(clipboardText)")
+        }
+        question.supplemental = supplementalParts.joined(separator: "\n\n")
 
         func ask() async throws -> (JSONValue, String) {
             question.pictures = shown.compactMap { number in paper?.picture(ofPage: number).map { ("Page \(number):", $0) } }
             if paper == nil, let window = selection.window.flatMap({ Pictures.jpeg($0) }) { question.pictures.append(("The window:", window)) }
-            question.pictures.append(("The selection\(page.map { ", from page \($0)" } ?? ""):", shot))
+            if let shot {
+                question.pictures.append(("The selection\(page.map { ", from page \($0)" } ?? ""):", shot))
+            }
             question.ask = task
             return try await client.ask(question)
         }
@@ -119,52 +241,216 @@ public struct Engine: Sendable {
             shown = (shown + wanted).sorted()
             (answer, model) = try await ask()
         }
-        let screen = paper == nil ? await chosen + "\n" + (await around ?? "") : ""
+        let screen = paper == nil ? (shot == nil ? chosenText : chosenText + "\n" + aroundText) : ""
         return Reading(question: question, answer: answer, model: model, page: page, limits: limits, screen: screen)
     }
 
     public func check(_ selection: Selection, progress: @escaping @Sendable (Stage) -> Void = { _ in }) async throws -> Report {
         let start = Date()
         let paper = selection.paper
-        let reading = try await read(selection, system: Planner.system, schema: Planner.schema, task: "Prepare the selection for checking.", progress: progress)
+        let reading = try await read(selection, system: Planner.system, schema: Planner.schema, task: "Prepare the selection for checking.", forCheck: true, progress: progress)
         var (question, answer, model) = (reading.question, reading.answer, reading.model)
         let (page, limits, screen) = (reading.page, reading.limits, reading.screen)
         var plan = Planner.plan(from: answer, model: model, paper: paper, page: page, screen: screen)
+        let savedGlossary = paper.flatMap { glossary?.entries(for: $0.key) } ?? []
+        Self.applyUserGlossary(&plan.context, from: savedGlossary)
         if plan.steps.isEmpty {
             guard !plan.defines.isEmpty else { throw QuodError(answer["problem"]?.text ?? "No claim was found to check in the selection.") }
-            return Report(plan: plan, results: [], script: "", paperTitle: paper?.title, effort: client.effort, page: page, limits: limits, kernel: "", seconds: Date().timeIntervalSince(start))
+            return Report(plan: plan, results: [], script: "", paperTitle: paper?.title, effort: client.effort, page: page, limits: limits,
+                          kernel: "", seconds: Date().timeIntervalSince(start), paperKey: paper?.key, contextStatus: selection.contextStatus)
         }
 
-        progress(.checking)
-        var checked: (results: [StepResult], answer: WolframRunner.Answer?, shown: [String: String])
+        var checked: (results: [StepResult], kernel: String, shown: [String: String], script: String, active: ActiveMathBackend)
         do {
-            checked = try await Checker.run(steps: plan.steps, context: plan.context, missing: plan.missing, with: runner)
+            checked = try await runCheckWithBackend(steps: plan.steps, context: plan.context, missing: plan.missing, progress: progress)
         } catch let refusal as WolframRefusal {
-            // The Wolfram Language itself was at fault: the model gets one chance to write it properly.
+            // The expression syntax was at fault: the model gets one chance to write it properly.
             question.ask = """
-            Prepare the selection for checking. An earlier answer was refused by Wolfram: \(refusal.message)
+            Prepare the selection for checking. An earlier answer was refused: \(refusal.message)
             That answer was: \(String(decoding: try answer.data(), as: UTF8.self))
             Give it again with the Wolfram Language corrected. Change only its syntax; keep what the selection says as printed.
             """
             (answer, model) = try await client.ask(question)
             plan = Planner.plan(from: answer, model: model, paper: paper, page: page, screen: screen)
-            checked = try await Checker.run(steps: plan.steps, context: plan.context, missing: plan.missing, with: runner)
+            Self.applyUserGlossary(&plan.context, from: savedGlossary)
+            checked = try await runCheckWithBackend(steps: plan.steps, context: plan.context, missing: plan.missing, progress: progress)
         }
-        var report = Report(plan: plan, results: checked.0, script: (try? Checker.script(steps: plan.steps, context: plan.context)) ?? "", paperTitle: paper?.title,
-                      effort: client.effort, page: page, limits: limits, kernel: Self.kernelName(checked.1), seconds: Date().timeIntervalSince(start))
-        report.shown = checked.2
+        var report = Report(plan: plan, results: checked.results, script: checked.script, paperTitle: paper?.title,
+                            effort: client.effort, page: page, limits: limits, kernel: checked.kernel,
+                            seconds: Date().timeIntervalSince(start), paperKey: paper?.key, contextStatus: selection.contextStatus,
+                            backend: checked.active)
+        report.shown = checked.shown
         return report
+    }
+
+    /// Updates an existing check report according to a natural-language or LaTeX follow-up instruction.
+    public func refine(_ report: Report, instruction: String, selection: Selection? = nil,
+                       progress: @escaping @Sendable (Stage) -> Void = { _ in }) async throws -> Report {
+        let start = Date()
+        let paper = selection?.paper
+        let savedGlossary = (report.paperKey ?? paper?.key).flatMap { glossary?.entries(for: $0) } ?? []
+        var document = ""
+        var supplementalParts: [String] = []
+        if let paper {
+            let (text, _) = paper.excerpt(around: report.page)
+            document = "The paper, \(paper.title), \(paper.pages.count) pages:\n\n\(text)"
+            if let block = glossary?.promptBlock(for: paper.key, forCheck: true) {
+                supplementalParts.append(block)
+            }
+        }
+        let encodedPlan = Self.encodedCheckPlan(report.plan)
+        let resultsSummary = report.results.map { result in
+            var line = "- Step \(result.id): \(result.verdict.title). \(result.finding)"
+            if !result.solved.isEmpty { line += " Solved: \(result.solved)" }
+            return line
+        }.joined(separator: "\n")
+        supplementalParts.append("Current check plan (JSON):\n\(encodedPlan)")
+        if !resultsSummary.isEmpty {
+            supplementalParts.append("Current Wolfram results:\n\(resultsSummary)")
+        }
+
+        var pictures: [(label: String, data: Data)] = []
+        if let paper, paper.hasPictures, let page = report.page, let pagePic = paper.picture(ofPage: page) {
+            pictures.append(("Page \(page):", pagePic))
+        }
+        if let image = selection?.image, let shot = Pictures.png(image) {
+            pictures.append(("The selection\(report.page.map { ", from page \($0)" } ?? ""):", shot))
+        }
+        if let clipboardText = selection?.clipboardText, !clipboardText.isEmpty {
+            supplementalParts.append("The selection (from clipboard):\n\(clipboardText)")
+        }
+
+        var question = Question(
+            system: Planner.system,
+            document: document,
+            pictures: pictures,
+            supplemental: supplementalParts.joined(separator: "\n\n"),
+            ask: """
+            Update the existing check plan according to the user's follow-up instruction:
+            "\(instruction)"
+
+            Keep unchanged parts intact, preserve verbatim quotes from the paper, and reflect any assumption, convention, or expression changes requested by the user.
+            """,
+            schema: Planner.schema
+        )
+
+        progress(.refining(ModelProvider.label(client.model, client.effort)))
+        var (answer, model) = try await client.ask(question)
+        let screen: String
+        if paper == nil {
+            if let image = selection?.image {
+                screen = await Pictures.text(in: image, carefully: false)
+            } else {
+                screen = selection?.clipboardText ?? ""
+            }
+        } else {
+            screen = ""
+        }
+        var plan = Planner.plan(from: answer, model: model, paper: paper, page: report.page, screen: screen)
+        Self.preserveUserGrounding(&plan.context, from: report.plan.context)
+        Self.applyUserGlossary(&plan.context, from: savedGlossary)
+
+        if plan.steps.isEmpty {
+            guard !plan.defines.isEmpty else { throw QuodError(answer["problem"]?.text ?? "No claim was found after applying that update.") }
+            return Report(plan: plan, results: [], script: "", paperTitle: report.paperTitle, effort: client.effort, page: report.page,
+                          limits: report.limits, kernel: "", seconds: Date().timeIntervalSince(start),
+                          paperKey: report.paperKey ?? paper?.key, contextStatus: report.contextStatus)
+        }
+
+        var checked: (results: [StepResult], kernel: String, shown: [String: String], script: String, active: ActiveMathBackend)
+        do {
+            checked = try await runCheckWithBackend(steps: plan.steps, context: plan.context, missing: plan.missing, progress: progress)
+        } catch let refusal as WolframRefusal {
+            question.ask = """
+            The updated answer was refused: \(refusal.message)
+            That answer was: \(String(decoding: try answer.data(), as: UTF8.self))
+            Give it again with the Wolfram Language corrected while keeping the user's instruction: "\(instruction)"
+            """
+            (answer, model) = try await client.ask(question)
+            plan = Planner.plan(from: answer, model: model, paper: paper, page: report.page, screen: screen)
+            Self.preserveUserGrounding(&plan.context, from: report.plan.context)
+            Self.applyUserGlossary(&plan.context, from: savedGlossary)
+            checked = try await runCheckWithBackend(steps: plan.steps, context: plan.context, missing: plan.missing, progress: progress)
+        }
+        var updated = Report(plan: plan, results: checked.results, script: checked.script,
+                             paperTitle: report.paperTitle, effort: client.effort, page: report.page, limits: report.limits,
+                             kernel: checked.kernel, seconds: Date().timeIntervalSince(start),
+                             paperKey: report.paperKey ?? paper?.key, contextStatus: report.contextStatus,
+                             backend: checked.active)
+        updated.shown = checked.shown
+        return updated
+    }
+
+    static func applyUserGlossary(_ items: inout [ContextItem], from glossary: [GlossaryEntry]) {
+        guard !glossary.isEmpty else { return }
+        let userEntries = glossary.filter { $0.grounding == .user }
+        guard !userEntries.isEmpty else { return }
+        for index in items.indices where items[index].grounding == .notFound {
+            let item = items[index]
+            if userEntries.contains(where: { $0.kind == item.kind && $0.code == item.code }) {
+                items[index].grounding = .user
+            }
+        }
+    }
+
+    static func preserveUserGrounding(_ items: inout [ContextItem], from previous: [ContextItem]) {
+        let confirmed = previous.filter { $0.grounding == .user }
+        guard !confirmed.isEmpty else { return }
+        for index in items.indices where items[index].grounding == .notFound {
+            let item = items[index]
+            let matches = confirmed.contains { old in
+                if old.kind != item.kind { return false }
+                if old.code == item.code { return true }
+                return old.kind == .definition && !old.symbol.isEmpty && old.symbol == item.symbol && old.wolfram == item.wolfram
+            }
+            if matches { items[index].grounding = .user }
+        }
+    }
+
+    static func encodedCheckPlan(_ plan: Plan) -> String {
+        let contextList = plan.context.map { item -> JSONValue in
+            .object([
+                "id": .string(item.id),
+                "kind": .string(item.kind.rawValue),
+                "latex": .string(item.latex),
+                "symbol_wl": .string(item.symbol),
+                "parameters": .array(item.parameters.map(JSONValue.string)),
+                "wolfram": .string(item.wolfram),
+                "quote": .string(item.quote),
+            ])
+        }
+        let stepList = plan.steps.map { step -> JSONValue in
+            .object([
+                "operation": .string(step.operation),
+                "left_wl": .string(step.left),
+                "right_wl": .string(step.right),
+                "claim_wl": .string(step.claim ?? ""),
+                "uses": .array(step.uses.map(JSONValue.string)),
+                "is_approximation": .bool(step.isApproximation),
+                "tolerance": step.tolerance.map(JSONValue.number) ?? .null,
+                "note": .string(step.note),
+                "equations": .array(step.equations.map(JSONValue.string)),
+            ])
+        }
+        let value: JSONValue = .object([
+            "latex": .array(plan.latex.map(JSONValue.string)),
+            "context": .array(contextList),
+            "steps": .array(stepList),
+            "defines": .string(plan.defines),
+        ])
+        return (try? String(decoding: value.data(), as: UTF8.self)) ?? "{}"
     }
 
     /// Runs the check again after the user changed the context or a step. Nothing is sent to a model.
     public func recheck(_ report: Report) async throws -> Report {
         let start = Date()
         var report = report
-        let (results, answer, shown) = try await Checker.run(steps: report.plan.steps, context: report.plan.context, missing: report.plan.missing, with: runner)
-        report.results = results
-        report.shown.merge(shown) { _, new in new }
-        report.script = try Checker.script(steps: report.plan.steps, context: report.plan.context)
-        report.kernel = Self.kernelName(answer)
+        let checked = try await runCheckWithBackend(steps: report.plan.steps, context: report.plan.context, missing: report.plan.missing) { _ in }
+        report.results = checked.results
+        report.shown.merge(checked.shown) { _, new in new }
+        report.script = checked.script
+        report.kernel = checked.kernel
+        report.backend = checked.active
         report.seconds = Date().timeIntervalSince(start)
         return report
     }
@@ -174,6 +460,12 @@ public struct Engine: Sendable {
         let used = "\(WolframRunner.name(answer.kernel)) \(answer.version.split(separator: " ").first ?? "")"
         guard let chosen = UserDefaults.standard.string(forKey: WolframRunner.kernelKey), !chosen.isEmpty, chosen != answer.kernel else { return used }
         return "\(used), since \(WolframRunner.name(chosen)) didn't start"
+    }
+
+    static func sympyKernelName(_ answer: SymPyRunner.Answer?, fallback: Bool = false) -> String {
+        guard let answer else { return "" }
+        let label = answer.version.isEmpty ? "SymPy" : "SymPy \(answer.version)"
+        return fallback ? "\(label) (fallback)" : label
     }
 
     static func ranges(_ pages: [Int]) -> String {

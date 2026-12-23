@@ -6,14 +6,17 @@ import SwiftUI
 @MainActor
 final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let history = HistoryModel()
-    private lazy var model = CheckModel(history: history)
+    private let glossary = GlossaryModel()
+    private lazy var model = CheckModel(history: history, glossary: glossary)
     private let overlay = SelectionOverlay()
     private var item: NSStatusItem?
     private var settings: NSWindow?
     private var historyWindow: NSWindow?
-    private lazy var panel = ResultPanel(title: "Quod", size: CGSize(width: 460, height: 620), content: ResultView(model: model))
-    private lazy var plot = PlotModel(finder: model.finder, history: history)
-    private lazy var plotPanel = ResultPanel(title: "Quod Plot", size: CGSize(width: 520, height: 700), content: PlotView(model: plot))
+    private var glossaryWindow: NSWindow?
+    private var pinnedPanels: [ResultPanel] = []
+    private lazy var panel = ResultPanel(title: "Quod", size: CGSize(width: 460, height: 620), content: ResultView(model: model, onOpenSettings: { [weak self] in self?.showSettings() }, onPin: { [weak self] in self?.pinCurrentCheck() }))
+    private lazy var plot = PlotModel(finder: model.finder, history: history, glossary: glossary)
+    private lazy var plotPanel = ResultPanel(title: "Quod Plot", size: CGSize(width: 520, height: 700), content: PlotView(model: plot, onOpenSettings: { [weak self] in self?.showSettings() }, onPin: { [weak self] in self?.pinCurrentPlot() }))
 
     static func main() {
         let app = NSApplication.shared
@@ -39,6 +42,11 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool { showSettings(); return false }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        WolframRunner.shutdownWarmWorkers()
+        SymPyRunner.shutdownWarmWorkers()
+    }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         for (command, title, action) in [(Shortcut.Command.check, "Check Selection", #selector(selectToCheck)),
@@ -46,15 +54,24 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let shortcut = Shortcut.current(command)
             add(title, action, to: menu, key: shortcut.character).keyEquivalentModifierMask = shortcut.modifiers
         }
+        add("Check Clipboard", #selector(checkFromClipboard), to: menu)
+        add("Plot Clipboard", #selector(plotFromClipboard), to: menu)
         if model.report != nil || model.isWorking { add("Show Last Result", #selector(showResult), to: menu) }
         if plot.report != nil || plot.isWorking { add("Show Last Plot", #selector(showPlot), to: menu) }
         let historyItem = NSMenuItem(title: "History", action: nil, keyEquivalent: "")
         historyItem.submenu = makeHistoryMenu()
         menu.addItem(historyItem)
+        let memoryTitle = glossary.factCount == 0 ? "Paper Memory…" : "Paper Memory (\(glossary.factCount))…"
+        add(memoryTitle, #selector(showGlossaryWindow), to: menu)
         menu.addItem(.separator())
         if !Permissions.screen { add("Allow Screen Recording…", #selector(showSettings), to: menu) }
         if !Permissions.accessibility { add("Allow Accessibility…", #selector(showSettings), to: menu) }
-        menu.addItem(NSMenuItem(title: "Reads with \(ModelProvider.current.label)", action: nil, keyEquivalent: ""))
+        let modelMenuItem = NSMenuItem(title: "Model: \(ModelProvider.current.label)", action: nil, keyEquivalent: "")
+        modelMenuItem.submenu = makeModelMenu()
+        menu.addItem(modelMenuItem)
+        let backendMenuItem = NSMenuItem(title: "Math Engine: \(MathBackendPreference.current.shortTitle)", action: nil, keyEquivalent: "")
+        backendMenuItem.submenu = makeBackendMenu()
+        menu.addItem(backendMenuItem)
         add("Settings…", #selector(showSettings), to: menu, key: ",")
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Quod", action: #selector(NSApplication.terminate), keyEquivalent: "q"))
@@ -70,21 +87,147 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func selectToCheck() { select(for: .check) }
     @objc private func selectToPlot() { select(for: .plot) }
+    @objc private func checkFromClipboard() {
+        model.checkClipboard()
+        panel.showInFront()
+    }
+    @objc private func plotFromClipboard() {
+        plot.plotClipboard()
+        plotPanel.showInFront()
+    }
+
+    private func pinCurrentCheck() {
+        guard let report = model.report else { return }
+        let pinnedModel = model.makePinnedCopy()
+        let title = report.paperTitle.map { "Quod — \($0)" } ?? "Quod — \(report.overall.title)"
+        let pinned = ResultPanel(
+            title: title,
+            size: CGSize(width: 460, height: 620),
+            content: ResultView(model: pinnedModel, onOpenSettings: { [weak self] in self?.showSettings() })
+        )
+        presentPinned(pinned, relativeTo: panel)
+    }
+
+    private func pinCurrentPlot() {
+        guard let report = plot.report else { return }
+        let pinnedModel = plot.makePinnedCopy()
+        let title = report.paperTitle.map { "Quod Plot — \($0)" } ?? "Quod Plot — \(report.plan.kind.title)"
+        let pinned = ResultPanel(
+            title: title,
+            size: CGSize(width: 520, height: 700),
+            content: PlotView(model: pinnedModel, onOpenSettings: { [weak self] in self?.showSettings() })
+        )
+        presentPinned(pinned, relativeTo: plotPanel)
+    }
+
+    private func presentPinned(_ pinned: ResultPanel, relativeTo source: ResultPanel) {
+        var origin = source.frame.origin
+        origin.x += 28
+        origin.y -= 28
+        if let screen = source.screen ?? NSScreen.main {
+            let visible = screen.visibleFrame
+            origin.x = min(max(origin.x, visible.minX), visible.maxX - pinned.frame.width)
+            origin.y = min(max(origin.y, visible.minY), visible.maxY - pinned.frame.height)
+        }
+        pinned.setFrameOrigin(origin)
+        pinnedPanels.append(pinned)
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: pinned, queue: .main) { [weak self, weak pinned] _ in
+            guard let pinned else { return }
+            MainActor.assumeIsolated {
+                self?.pinnedPanels.removeAll { $0 === pinned }
+            }
+        }
+        pinned.orderFrontRegardless()
+    }
 
     private func select(for command: Shortcut.Command) {
         if overlay.isShown { return overlay.cancel() }
         guard Permissions.screen else { return showSettings() }
         Task {
-            guard let rect = await overlay.select() else { return }
-            switch command {
+            guard let picked = await overlay.select(initialMode: command) else { return }
+            switch picked.mode {
             case .check:
-                model.check(rect)
-                panel.show(beside: rect)
+                model.check(picked.rect)
+                panel.show(beside: picked.rect)
             case .plot:
-                plot.plot(rect)
-                plotPanel.show(beside: rect)
+                plot.plot(picked.rect)
+                plotPanel.show(beside: picked.rect)
             }
         }
+    }
+
+    private func makeModelMenu() -> NSMenu {
+        let submenu = NSMenu(title: "Model")
+        let current = ModelProvider.current
+        for provider in ModelProvider.allCases {
+            let title = provider.isReady ? provider.title : "\(provider.title) (not ready)"
+            let item = NSMenuItem(title: title, action: #selector(selectProvider(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = provider.rawValue
+            item.state = provider == current ? .on : .off
+            item.isEnabled = provider.isReady || provider == current
+            submenu.addItem(item)
+        }
+        submenu.addItem(.separator())
+        let checkHeader = NSMenuItem(title: "Check Thinking", action: nil, keyEquivalent: "")
+        checkHeader.isEnabled = false
+        submenu.addItem(checkHeader)
+        let levels = ModelProvider.standardLevels(for: current)
+        for level in levels {
+            let item = NSMenuItem(title: ModelProvider.levelName(level), action: #selector(selectCheckEffort(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = level
+            item.state = current.effort == level ? .on : .off
+            submenu.addItem(item)
+        }
+        submenu.addItem(.separator())
+        let plotHeader = NSMenuItem(title: "Plot Thinking", action: nil, keyEquivalent: "")
+        plotHeader.isEnabled = false
+        submenu.addItem(plotHeader)
+        for level in levels {
+            let item = NSMenuItem(title: ModelProvider.levelName(level), action: #selector(selectPlotEffort(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = level
+            item.state = current.plotEffort == level ? .on : .off
+            submenu.addItem(item)
+        }
+        return submenu
+    }
+
+    @objc private func selectProvider(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let provider = ModelProvider(rawValue: raw) else { return }
+        ModelProvider.current = provider
+    }
+
+    @objc private func selectCheckEffort(_ sender: NSMenuItem) {
+        guard let level = sender.representedObject as? String else { return }
+        var provider = ModelProvider.current
+        provider.effort = level
+    }
+
+    @objc private func selectPlotEffort(_ sender: NSMenuItem) {
+        guard let level = sender.representedObject as? String else { return }
+        var provider = ModelProvider.current
+        provider.plotEffort = level
+    }
+
+    private func makeBackendMenu() -> NSMenu {
+        let submenu = NSMenu(title: "Math Engine")
+        let current = MathBackendPreference.current
+        for pref in MathBackendPreference.allCases {
+            let item = NSMenuItem(title: pref.title, action: #selector(selectBackend(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = pref.rawValue
+            item.state = pref == current ? .on : .off
+            submenu.addItem(item)
+        }
+        return submenu
+    }
+
+    @objc private func selectBackend(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let pref = MathBackendPreference(rawValue: raw) else { return }
+        MathBackendPreference.current = pref
     }
 
     @objc private func showResult() { panel.showInFront() }
@@ -180,16 +323,32 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func showGlossaryWindow() {
+        if glossaryWindow == nil {
+            let host = NSHostingController(rootView: GlossaryView(glossary: glossary))
+            let window = NSWindow(contentViewController: host)
+            window.title = "Quod Paper Memory"
+            window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
+            window.isReleasedWhenClosed = false
+            window.setContentSize(CGSize(width: 580, height: 500))
+            window.center()
+            glossaryWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        glossaryWindow?.makeKeyAndOrderFront(nil)
+    }
+
     @objc private func showSettings() {
         if settings == nil {
-            let host = NSHostingController(rootView: SettingsView())
+            let settingsView = SettingsView(glossary: glossary) { [weak self] in self?.showGlossaryWindow() }
+            let host = NSHostingController(rootView: settingsView)
             host.sizingOptions = []
             let window = NSWindow(contentViewController: host)
             window.title = "Quod Settings"
             window.styleMask = [.titled, .closable, .resizable]
             window.isReleasedWhenClosed = false
             // Tall enough to show everything at once, unless the screen is too small for that.
-            let all = NSHostingView(rootView: SettingsView().fixedSize(horizontal: false, vertical: true)).fittingSize.height
+            let all = NSHostingView(rootView: settingsView.fixedSize(horizontal: false, vertical: true)).fittingSize.height
             let room = (NSScreen.main?.visibleFrame.height ?? 800) - 40
             window.setContentSize(CGSize(width: 480, height: min(all, room)))
             window.center()

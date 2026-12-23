@@ -18,7 +18,15 @@ public struct WolframRunner: Sendable {
     }
 
     let timeLimit: Int
-    public init(timeLimit: Int = 90) { self.timeLimit = timeLimit }
+    let useWarmWorker: Bool
+    public init(timeLimit: Int = 90, useWarmWorker: Bool = true) {
+        self.timeLimit = timeLimit
+        self.useWarmWorker = useWarmWorker
+    }
+
+    public static func shutdownWarmWorkers() {
+        Task { await WarmWolframPool.shared.shutdown() }
+    }
 
     static func resource(_ name: String) throws -> URL {
         // In the app, the resources sit in Contents/Resources; from the command line, in the package's bundle.
@@ -54,17 +62,24 @@ public struct WolframRunner: Sendable {
 
     /// Whether a kernel runs here: its version, or else why not.
     public static func test(_ kernel: String) async -> (version: String?, problem: String) {
-        do { return (try await WolframRunner(timeLimit: 30).run("\"ok\"", on: kernel).version.split(separator: " ").first.map(String.init) ?? "", "") }
+        do { return (try await WolframRunner(timeLimit: 30, useWarmWorker: false).run("\"ok\"", on: kernel).version.split(separator: " ").first.map(String.init) ?? "", "") }
         catch { return (nil, (error as? KernelRefused)?.reason ?? error.localizedDescription) }
     }
 
-    private struct KernelRefused: Error { var reason: String }
+    struct KernelRefused: Error { var reason: String }
 
     public static func name(_ kernel: String) -> String {
         kernel.split(separator: "/").first { $0.hasSuffix(".app") }.map { String($0.dropLast(4)) } ?? kernel
     }
 
     private func run(_ code: String, on kernel: String) async throws -> Answer {
+        if useWarmWorker {
+            return try await WarmWolframPool.shared.run(code: code, on: kernel, timeLimit: timeLimit)
+        }
+        return try await runOneShot(code, on: kernel)
+    }
+
+    private func runOneShot(_ code: String, on kernel: String) async throws -> Answer {
         let files = FileManager.default
         let made = files.temporaryDirectory.appending(path: "quod-wolfram-\(UUID().uuidString)")
         try files.createDirectory(at: made, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -106,4 +121,404 @@ public struct WolframRunner: Sendable {
 public struct WolframRefusal: LocalizedError, Sendable {
     public let message: String
     public var errorDescription: String? { message }
+}
+
+/// Maintains a single warm sandboxed Wolfram kernel worker per app to avoid cold-start overhead.
+/// Automatically shuts down after `idleTimeout` seconds of inactivity and cleanly respawns on crash/timeout/cancel.
+public actor WarmWolframPool {
+    public static let shared = WarmWolframPool(idleTimeout: 300)
+
+    private let idleTimeout: TimeInterval
+
+    private final class LineReader: @unchecked Sendable {
+        private let lock = NSLock()
+        private var buffer = Data()
+        private var waiters: [CheckedContinuation<String?, Never>] = []
+        private var queuedLines: [String] = []
+        private var isEOF = false
+
+        func feed(_ data: Data) {
+            if data.isEmpty {
+                finish()
+                return
+            }
+            var toResume: [(CheckedContinuation<String?, Never>, String)] = []
+            lock.withLock {
+                buffer.append(data)
+                while let newlineRange = buffer.firstRange(of: Data([0x0A])) {
+                    let lineData = buffer.subdata(in: 0..<newlineRange.lowerBound)
+                    buffer.removeSubrange(0..<newlineRange.upperBound)
+                    let line = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+                    if !waiters.isEmpty {
+                        let waiter = waiters.removeFirst()
+                        toResume.append((waiter, line))
+                    } else {
+                        queuedLines.append(line)
+                    }
+                }
+            }
+            for (waiter, line) in toResume { waiter.resume(returning: line) }
+        }
+
+        func finish() {
+            var remainingWaiters: [CheckedContinuation<String?, Never>] = []
+            var trailing: String?
+            lock.withLock {
+                if isEOF { return }
+                isEOF = true
+                if !buffer.isEmpty {
+                    let line = String(decoding: buffer, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+                    buffer.removeAll()
+                    if !waiters.isEmpty {
+                        trailing = line
+                    } else {
+                        queuedLines.append(line)
+                    }
+                }
+                remainingWaiters = waiters
+                waiters.removeAll()
+            }
+            if let trailing, !remainingWaiters.isEmpty {
+                let first = remainingWaiters.removeFirst()
+                first.resume(returning: trailing)
+            }
+            for waiter in remainingWaiters { waiter.resume(returning: nil) }
+        }
+
+        func nextLine() async -> String? {
+            await withCheckedContinuation { continuation in
+                var immediate: String??
+                lock.withLock {
+                    if !queuedLines.isEmpty {
+                        immediate = .some(queuedLines.removeFirst())
+                    } else if isEOF {
+                        immediate = .some(nil)
+                    } else {
+                        waiters.append(continuation)
+                    }
+                }
+                if let immediate { continuation.resume(returning: immediate) }
+            }
+        }
+    }
+
+    private final class ErrorCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        func append(_ chunk: Data) {
+            guard !chunk.isEmpty else { return }
+            lock.withLock {
+                data.append(chunk)
+                if data.count > 8192 { data = data.suffix(8192) }
+            }
+        }
+        var text: String {
+            lock.withLock { String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
+        }
+    }
+
+    private final class WorkerSession {
+        let kernel: String
+        let process: Process
+        let workDir: String
+        let stdinHandle: FileHandle
+        let stdoutHandle: FileHandle
+        let stderrHandle: FileHandle
+        let lines: LineReader
+        let stderr: ErrorCollector
+        var counter: Int = 0
+
+        init(kernel: String, process: Process, workDir: String, stdinHandle: FileHandle, stdoutHandle: FileHandle, stderrHandle: FileHandle, lines: LineReader, stderr: ErrorCollector) {
+            self.kernel = kernel
+            self.process = process
+            self.workDir = workDir
+            self.stdinHandle = stdinHandle
+            self.stdoutHandle = stdoutHandle
+            self.stderrHandle = stderrHandle
+            self.lines = lines
+            self.stderr = stderr
+        }
+
+        var isAlive: Bool { process.isRunning }
+
+        func stop() {
+            stdoutHandle.readabilityHandler = nil
+            stderrHandle.readabilityHandler = nil
+            if process.isRunning {
+                try? stdinHandle.write(contentsOf: Data("QUIT\n".utf8))
+                try? stdinHandle.close()
+                let pid = process.processIdentifier
+                let proc = process
+                proc.terminate()
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
+                    if proc.isRunning { kill(pid, SIGKILL) }
+                }
+            } else {
+                try? stdinHandle.close()
+            }
+            lines.finish()
+            try? stdoutHandle.close()
+            try? stderrHandle.close()
+            try? FileManager.default.removeItem(atPath: workDir)
+        }
+    }
+
+    private var session: WorkerSession?
+    private var isBusy = false
+    private var queue: [CheckedContinuation<Void, Never>] = []
+    private var idleTask: Task<Void, Never>?
+
+    public init(idleTimeout: TimeInterval = 300) {
+        self.idleTimeout = max(0.5, idleTimeout)
+    }
+
+    public var isRunning: Bool {
+        session?.isAlive == true
+    }
+
+    public func shutdown() {
+        idleTask?.cancel()
+        idleTask = nil
+        if let current = session {
+            session = nil
+            current.stop()
+        }
+    }
+
+    private func acquire() async {
+        if !isBusy {
+            isBusy = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            queue.append(continuation)
+        }
+    }
+
+    private func release() {
+        if !queue.isEmpty {
+            let next = queue.removeFirst()
+            next.resume()
+        } else {
+            isBusy = false
+        }
+    }
+
+    private func scheduleIdleShutdown() {
+        idleTask?.cancel()
+        let timeout = idleTimeout
+        idleTask = Task {
+            try? await Task.sleep(for: .seconds(timeout))
+            if Task.isCancelled { return }
+            self.shutdownIfIdle()
+        }
+    }
+
+    private func shutdownIfIdle() {
+        guard !isBusy else { return }
+        shutdown()
+    }
+
+    func run(code: String, on kernel: String, timeLimit: Int) async throws -> WolframRunner.Answer {
+        await acquire()
+        defer { release() }
+        try Task.checkCancellation()
+        idleTask?.cancel()
+        idleTask = nil
+
+        let worker = try await ensureSession(for: kernel)
+        worker.counter += 1
+        let requestID = worker.counter
+        let reqPath = "\(worker.workDir)/req-\(requestID).json"
+        let resPath = "\(worker.workDir)/res-\(requestID).json"
+        defer {
+            if FileManager.default.fileExists(atPath: reqPath) {
+                try? FileManager.default.removeItem(atPath: reqPath)
+            }
+            if FileManager.default.fileExists(atPath: resPath) {
+                try? FileManager.default.removeItem(atPath: resPath)
+            }
+        }
+
+        try JSONValue.object(["code": .string(code)]).data().write(to: URL(fileURLWithPath: reqPath))
+        let command = try JSONValue.object([
+            "id": .string(String(requestID)),
+            "req": .string(reqPath),
+            "res": .string(resPath),
+            "timeLimit": .number(Double(timeLimit)),
+        ]).data() + Data("\n".utf8)
+
+        do {
+            try worker.stdinHandle.write(contentsOf: command)
+        } catch {
+            let reason = worker.stderr.text
+            shutdown()
+            throw WolframRunner.KernelRefused(reason: reason.isEmpty ? "the warm kernel stopped unexpectedly." : String(reason.prefix(200)))
+        }
+
+        let expected = "QUOD_DONE \(requestID)"
+        let doneLine: String?
+        do {
+            doneLine = try await waitForLine(matching: expected, in: worker, timeout: TimeInterval(timeLimit) + 15)
+        } catch {
+            shutdown()
+            throw error
+        }
+
+        guard doneLine != nil else {
+            let reason = worker.stderr.text
+            shutdown()
+            if reason.contains("license") {
+                throw WolframRunner.KernelRefused(reason: "its licence was refused. It may have expired, or too many kernels may be open.")
+            }
+            throw WolframRunner.KernelRefused(reason: reason.isEmpty ? "the warm kernel stopped without an answer." : String(reason.prefix(200)))
+        }
+
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: resPath)), !data.isEmpty else {
+            let reason = worker.stderr.text
+            shutdown()
+            throw WolframRunner.KernelRefused(reason: reason.isEmpty ? "it stopped without an answer, which usually means it isn't activated." : String(reason.prefix(200)))
+        }
+
+        let answer = try JSONValue.parse(data)
+        scheduleIdleShutdown()
+
+        guard answer["ok"]?.boolValue == true, let text = answer["text"]?.stringValue else {
+            throw WolframRefusal(message: answer["error"]?.stringValue ?? "Wolfram gave no answer.")
+        }
+        return WolframRunner.Answer(
+            text: text,
+            version: answer["version"]?.stringValue ?? "",
+            kernel: kernel,
+            seconds: answer["seconds"]?.doubleValue ?? 0
+        )
+    }
+
+    private func ensureSession(for kernel: String) async throws -> WorkerSession {
+        if let existing = session, existing.kernel == kernel, existing.isAlive {
+            return existing
+        }
+        shutdown()
+
+        let files = FileManager.default
+        let made = files.temporaryDirectory.appending(path: "quod-wolfram-warm-\(UUID().uuidString)")
+        try files.createDirectory(at: made, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard let real = realpath(made.path, nil) else {
+            try? files.removeItem(at: made)
+            throw QuodError("Couldn't make a folder for Wolfram.")
+        }
+        let work = String(cString: real)
+        free(real)
+
+        let workerScript: URL
+        let sandboxProfile: URL
+        do {
+            workerScript = try WolframRunner.resource("worker.wl").resolvingSymlinksInPath()
+            sandboxProfile = try WolframRunner.resource("sandbox.sb")
+        } catch {
+            try? files.removeItem(atPath: work)
+            throw error
+        }
+
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        let lines = LineReader()
+        let stderr = ErrorCollector()
+
+        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+            lines.feed(handle.availableData)
+        }
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                stderr.append(chunk)
+            }
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        process.arguments = [
+            "-f", sandboxProfile.path,
+            "-D", "HOME=" + NSHomeDirectory(),
+            "-D", "HOST=" + workerScript.deletingLastPathComponent().path,
+            "-D", "WORK_DIR=" + work,
+            kernel, "-noprompt", "-script", workerScript.path,
+        ]
+        var env = Subprocess.environment()
+        env["QUOD_WOLFRAM_DAEMON"] = "1"
+        env["QUOD_WOLFRAM_TIME_LIMIT"] = "90"
+        env["QUOD_WOLFRAM_MEMORY_LIMIT"] = "2000000000"
+        process.environment = env
+        process.currentDirectoryURL = URL(fileURLWithPath: work)
+        process.standardInput = stdinPipe
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        process.terminationHandler = { _ in lines.finish() }
+
+        do {
+            try process.run()
+        } catch {
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            try? files.removeItem(atPath: work)
+            throw WolframRunner.KernelRefused(reason: error.localizedDescription)
+        }
+
+        let created = WorkerSession(
+            kernel: kernel,
+            process: process,
+            workDir: work,
+            stdinHandle: stdinPipe.fileHandleForWriting,
+            stdoutHandle: stdoutPipe.fileHandleForReading,
+            stderrHandle: stderrPipe.fileHandleForReading,
+            lines: lines,
+            stderr: stderr
+        )
+        session = created
+
+        let readyLine: String?
+        do {
+            readyLine = try await waitForLine(matching: "QUOD_READY", in: created, timeout: 25)
+        } catch {
+            shutdown()
+            throw WolframRunner.KernelRefused(reason: "it took too long to start.")
+        }
+
+        guard readyLine != nil else {
+            let reason = stderr.text
+            shutdown()
+            if reason.contains("license") {
+                throw WolframRunner.KernelRefused(reason: "its licence was refused. It may have expired, or too many kernels may be open.")
+            }
+            throw WolframRunner.KernelRefused(reason: reason.isEmpty ? "it stopped without an answer, which usually means it isn't activated." : String(reason.prefix(200)))
+        }
+        return created
+    }
+
+    private func waitForLine(matching target: String, in worker: WorkerSession, timeout: TimeInterval) async throws -> String? {
+        try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: String?.self) { group in
+                group.addTask {
+                    while let line = await worker.lines.nextLine() {
+                        if line.trimmingCharacters(in: .whitespacesAndNewlines) == target {
+                            return line
+                        }
+                    }
+                    return nil
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(timeout))
+                    throw QuodError("Wolfram ran past \(Int(timeout)) seconds and was stopped.")
+                }
+                let result = try await group.next() ?? nil
+                group.cancelAll()
+                return result
+            }
+        } onCancel: {
+            Task { await self.shutdown() }
+        }
+    }
 }

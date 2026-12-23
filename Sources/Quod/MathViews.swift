@@ -8,18 +8,26 @@ struct FormulaView: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        if let formula = MathFormula(tex, size: size, display: true, textFont: CTFontCreateUIFontForLanguage(.system, size, nil)!) {
-            // A formula wider than the window is set smaller, and only one that still doesn't fit has to be scrolled.
-            ViewThatFits(in: .horizontal) {
-                drawn(formula, 1)
-                drawn(formula, 0.85)
-                drawn(formula, 0.7)
-                ScrollView(.horizontal) { drawn(formula, 0.7) }.scrollIndicators(.visible)
+        Group {
+            if let formula = MathFormula(tex, size: size, display: true, textFont: CTFontCreateUIFontForLanguage(.system, size, nil)!) {
+                // A formula wider than the window is set smaller, and only one that still doesn't fit has to be scrolled.
+                ViewThatFits(in: .horizontal) {
+                    drawn(formula, 1)
+                    drawn(formula, 0.85)
+                    drawn(formula, 0.7)
+                    ScrollView(.horizontal) { drawn(formula, 0.7) }.scrollIndicators(.visible)
+                }
+                .accessibilityElement()
+                .accessibilityLabel(MathFormula.spoken(tex) ?? tex)
+            } else {
+                Text(tex).font(.system(size: size - 4, design: .monospaced)).textSelection(.enabled)
             }
-            .accessibilityElement()
-            .accessibilityLabel(MathFormula.spoken(tex) ?? tex)
-        } else {
-            Text(tex).font(.system(size: size - 4, design: .monospaced)).textSelection(.enabled)
+        }
+        .contextMenu {
+            Button("Copy LaTeX") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(tex, forType: .string)
+            }
         }
     }
 

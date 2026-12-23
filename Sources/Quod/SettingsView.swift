@@ -23,15 +23,26 @@ enum Permissions {
 }
 
 struct SettingsView: View {
+    @ObservedObject var glossary: GlossaryModel
+    var onOpenPaperMemory: () -> Void = {}
     @State private var shortcuts = Dictionary(uniqueKeysWithValues: Shortcut.Command.allCases.map { ($0, Shortcut.current($0)) })
     @State private var recording: Shortcut.Command?
     @State private var recorder: Any?
     @State private var shortcutProblem = ""
     @State private var isTesting = false
     @AppStorage(WolframRunner.kernelKey) private var kernel = ""
+    @AppStorage(MathBackendPreference.preferenceKey) private var backendRaw = MathBackendPreference.automatic.rawValue
+    @AppStorage(SymPyRunner.pythonPathKey) private var customPythonPath = ""
+    @State private var sympyStatus: SymPyRunner.EnvironmentStatus?
+    @State private var isTestingSymPy = false
+    @State private var isInstallingSymPy = false
+    @State private var sympyInstallProgress = ""
+    @State private var sympyInstallProblem = ""
+    @State private var sympyInstallTask: Task<Void, Never>?
     @State private var provider = ModelProvider.current
     @State private var modelName = ModelProvider.current.model
     @State private var effort = ModelProvider.current.effort
+    @State private var plotEffort = ModelProvider.current.plotEffort
     @State private var models: [ModelChoice] = []
     @State private var isLoading = false
     @State private var listProblem = ""
@@ -83,8 +94,11 @@ struct SettingsView: View {
                 }
                 Picker("Model", selection: $modelName) { ForEach(shownModels) { Text($0.name).tag($0.id) } }
                     .onChange(of: modelName) { UserDefaults.standard.set(modelName, forKey: provider.modelKey); fitLevel() }
-                Picker("Thinking", selection: $effort) { ForEach(shownLevels, id: \.self) { Text(ModelProvider.levelName($0)).tag($0) } }
+                Picker("Check thinking", selection: $effort) { ForEach(shownLevels, id: \.self) { Text(ModelProvider.levelName($0)).tag($0) } }
                     .onChange(of: effort) { UserDefaults.standard.set(effort, forKey: provider.effortKey) }
+                    .disabled(shownLevels == [""])
+                Picker("Plot thinking", selection: $plotEffort) { ForEach(shownPlotLevels, id: \.self) { Text(ModelProvider.levelName($0)).tag($0) } }
+                    .onChange(of: plotEffort) { UserDefaults.standard.set(plotEffort, forKey: provider.plotEffortKey) }
                     .disabled(shownLevels == [""])
                 if isLoading {
                     HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Getting the models from \(provider.title)…").font(.callout).foregroundStyle(.secondary) }
@@ -92,21 +106,45 @@ struct SettingsView: View {
                     LabeledContent { Button("Try Again") { load() } } label: { Text("The model list couldn't be loaded. \(listProblem)").font(.callout).foregroundStyle(.secondary) }
                 }
             } header: { Text("Model") } footer: {
-                Text("For each check or plot, the model gets the selection, the paper's text and pictures of the pages around it. Wolfram runs on this Mac.").font(.callout).foregroundStyle(.secondary)
+                Text("For each check or plot, the model gets the selection, the paper's text and pictures of the pages around it. Math runs locally on this Mac.").font(.callout).foregroundStyle(.secondary)
             }
-            Section("Wolfram") {
-                Picker("Kernel", selection: $kernel) {
-                    Text("Automatic").tag("")
-                    ForEach(Array(Set(WolframRunner.kernels + (kernel.isEmpty ? [] : [kernel]))).sorted(), id: \.self) { Text(kernelTitle($0)).tag($0) }
+            Section("Math Engine") {
+                Picker("Backend", selection: $backendRaw) {
+                    ForEach(MathBackendPreference.allCases) { pref in
+                        Text(pref.title).tag(pref.rawValue)
+                    }
                 }
-                Text("The program on this Mac that does the maths. Automatic takes the first one that works.").font(.callout).foregroundStyle(.secondary)
+                if backendPreference == .automatic || backendPreference == .wolfram {
+                    Picker("Wolfram Kernel", selection: $kernel) {
+                        Text("Automatic").tag("")
+                        ForEach(Array(Set(WolframRunner.kernels + (kernel.isEmpty ? [] : [kernel]))).sorted(), id: \.self) { Text(kernelTitle($0)).tag($0) }
+                    }
+                    Text("Automatic picks the first working Wolfram kernel.").font(.callout).foregroundStyle(.secondary)
+                }
+                if backendPreference == .automatic || backendPreference == .sympy {
+                    sympyControls
+                }
+            }
+            Section("Paper Memory") {
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        Button("Inspect…") { onOpenPaperMemory() }
+                        Button("Clear") { glossary.clearAll() }
+                            .disabled(glossary.factCount == 0)
+                    }
+                } label: {
+                    Text(glossary.factCount == 0 ? "No remembered facts yet" : "\(glossary.factCount) fact\(glossary.factCount == 1 ? "" : "s") across \(glossary.paperCount) paper\(glossary.paperCount == 1 ? "" : "s")")
+                    Text("Grounded and user-confirmed definitions are reused automatically across selections in the same paper.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
         .frame(width: 480)
-        .onAppear { load(); testKernels() }
+        .onAppear { load(); testKernels(); testSymPy() }
         // A kernel may have been activated or lapsed since the window was last looked at.
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in testKernels() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in testKernels(); testSymPy() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in stopRecording() }
         .onReceive(timer) { _ in (screen, accessibility) = (Permissions.screen, Permissions.accessibility) }
     }
@@ -153,6 +191,156 @@ struct SettingsView: View {
         for command in Shortcut.Command.allCases { HotKey.shared.register(shortcuts[command] ?? command.standard, for: command) }
     }
 
+    private var backendPreference: MathBackendPreference {
+        MathBackendPreference(rawValue: backendRaw) ?? .automatic
+    }
+
+    @ViewBuilder
+    private var sympyControls: some View {
+        LabeledContent {
+            HStack(spacing: 6) {
+                if isTestingSymPy {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button("Test") { testSymPy() }
+                        .disabled(isInstallingSymPy)
+                }
+                if isInstallingSymPy {
+                    Button("Cancel") {
+                        sympyInstallTask?.cancel()
+                        sympyInstallTask = nil
+                        isInstallingSymPy = false
+                        sympyInstallProgress = ""
+                    }
+                } else if FileManager.default.fileExists(atPath: SymPyRunner.managedVenvURL.path) {
+                    Button("Reinstall") { installSymPy() }
+                    Button("Remove") { removeSymPy() }
+                } else {
+                    Button("Set Up SymPy…") { installSymPy() }
+                }
+            }
+        } label: {
+            Text("SymPy (Python)")
+            if isInstallingSymPy {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(sympyInstallProgress.isEmpty ? "Setting up SymPy…" : sympyInstallProgress)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let status = sympyStatus {
+                if status.isReadyForPlot {
+                    let source = status.isManagedVenv ? "managed" : "custom"
+                    Text("Ready · SymPy \(status.sympyVersion), NumPy \(status.numpyVersion), Matplotlib \(status.matplotlibVersion) (Python \(status.pythonVersion), \(source))")
+                        .font(.callout)
+                        .foregroundStyle(.green)
+                } else if status.isReadyForCheck {
+                    Text("Checks ready · SymPy \(status.sympyVersion) (Python \(status.pythonVersion)). \(status.problem)")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text(status.problem.isEmpty ? "Not set up yet." : status.problem)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Zero-license alternative using local Python, SymPy, NumPy, and Matplotlib.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        if !sympyInstallProblem.isEmpty {
+            Text(sympyInstallProblem)
+                .font(.callout)
+                .foregroundStyle(.red)
+                .textSelection(.enabled)
+        }
+        LabeledContent("Custom Python") {
+            HStack(spacing: 6) {
+                TextField("Automatic", text: $customPythonPath)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { testSymPy() }
+                Button("Browse…") { browsePython() }
+                if !customPythonPath.isEmpty {
+                    Button("Reset") {
+                        customPythonPath = ""
+                        testSymPy()
+                    }
+                }
+            }
+        }
+    }
+
+    private func testSymPy() {
+        guard !isTestingSymPy, !isInstallingSymPy else { return }
+        isTestingSymPy = true
+        Task {
+            defer { isTestingSymPy = false }
+            let trimmed = customPythonPath.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty {
+                sympyStatus = await SymPyRunner.test(trimmed)
+            } else if let found = await SymPyRunner.resolvePython(requirePlot: true) {
+                sympyStatus = found.status
+            } else if let found = await SymPyRunner.resolvePython(requirePlot: false) {
+                sympyStatus = found.status
+            } else if FileManager.default.fileExists(atPath: SymPyRunner.managedPythonPath) {
+                sympyStatus = await SymPyRunner.test(SymPyRunner.managedPythonPath)
+            } else {
+                sympyStatus = SymPyRunner.EnvironmentStatus(pythonPath: "", problem: "Not installed yet. Click Set Up SymPy… or choose a Python executable.")
+            }
+        }
+    }
+
+    private func installSymPy() {
+        guard !isInstallingSymPy else { return }
+        isInstallingSymPy = true
+        sympyInstallProblem = ""
+        sympyInstallProgress = "Preparing…"
+        sympyInstallTask = Task {
+            do {
+                let status = try await SymPyRunner.installManagedEnvironment { msg in
+                    Task { @MainActor in
+                        self.sympyInstallProgress = msg
+                    }
+                }
+                if !Task.isCancelled {
+                    sympyStatus = status
+                    sympyInstallProgress = ""
+                }
+            } catch {
+                if !Task.isCancelled {
+                    sympyInstallProblem = error.localizedDescription
+                }
+            }
+            isInstallingSymPy = false
+            sympyInstallTask = nil
+        }
+    }
+
+    private func removeSymPy() {
+        do {
+            try SymPyRunner.removeManagedEnvironment()
+            sympyInstallProblem = ""
+            testSymPy()
+        } catch {
+            sympyInstallProblem = error.localizedDescription
+        }
+    }
+
+    private func browsePython() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Python Executable"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        if panel.runModal() == .OK, let url = panel.url {
+            customPythonPath = url.path
+            testSymPy()
+        }
+    }
+
     private func testKernels() {
         guard !isTesting else { return }
         isTesting = true
@@ -175,12 +363,17 @@ struct SettingsView: View {
         return model.levels.isEmpty ? [""] : model.levels
     }
 
+    private var shownPlotLevels: [String] {
+        guard let model = models.first(where: { $0.id == modelName }) else { return [plotEffort] }
+        return model.levels.isEmpty ? [""] : model.levels
+    }
+
     private func kernelTitle(_ path: String) -> String { WolframRunner.name(path) + (kernelStates[path].map { " (\($0))" } ?? "") }
 
     private func load() {
         loading?.cancel()
         (models, listProblem, isLoading) = ([], "", true)
-        (modelName, effort) = (provider.model, provider.effort)
+        (modelName, effort, plotEffort) = (provider.model, provider.effort, provider.plotEffort)
         loading = Task {
             do {
                 let found = try await ModelCatalog.choices(for: provider)
@@ -194,8 +387,13 @@ struct SettingsView: View {
 
     /// Keeps the thinking level when the model takes it, else goes to the usual one or the nearest it has.
     private func fitLevel() {
-        guard let model = models.first(where: { $0.id == modelName }), !model.levels.contains(effort) else { return }
-        effort = model.levels.contains(provider.defaultEffort) ? provider.defaultEffort : model.levels.first ?? ""
+        guard let model = models.first(where: { $0.id == modelName }) else { return }
+        if !model.levels.contains(effort) {
+            effort = model.levels.contains(provider.defaultEffort) ? provider.defaultEffort : model.levels.first ?? ""
+        }
+        if !model.levels.contains(plotEffort) {
+            plotEffort = model.levels.contains(provider.defaultPlotEffort) ? provider.defaultPlotEffort : model.levels.first ?? ""
+        }
     }
 
     /// Once an alert has been turned down, macOS may leave Quod out of its list, and then it has to be put there.

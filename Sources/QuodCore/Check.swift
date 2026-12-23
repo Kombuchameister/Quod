@@ -130,6 +130,9 @@ public struct StepResult: Sendable, Hashable, Identifiable, Codable {
     public var decided = ""
     /// Whether the statement is the listed lines as they are, or has the definitions already put in.
     public var asWritten = false
+    /// The actual Wolfram Language expression evaluated for non-equation-solving steps (e.g. `FullSimplify[...]`), and its output.
+    public var evaluated: String? = nil
+    public var evaluatedResult: String? = nil
     public var id: Int { step.id }
 }
 
@@ -146,11 +149,11 @@ public enum Checker {
             case "[": heads.append(word); word = ""
             case "{", "(": heads.append(""); word = ""
             case "]", "}", ")": _ = heads.popLast(); word = ""
-            case "," where heads.last == "With" || heads.last == "ForAll" || heads.last == "Resolve":
+            case "," where ["With", "ForAll", "Resolve", "FullSimplify", "Assuming"].contains(heads.last ?? ""):
                 characters = characters.drop { $0 == " " }
                 newLine(heads.count)
                 word = ""
-            case "&" where characters.first == "&" && heads.last == "ForAll":
+            case "&" where characters.first == "&" && ["ForAll", "FullSimplify", "Assuming"].contains(heads.last ?? ""):
                 out.append(characters.removeFirst())
                 characters = characters.drop { $0 == " " }
                 newLine(heads.count)
@@ -159,6 +162,74 @@ public enum Checker {
             }
         }
         return out
+    }
+
+    /// Clean, self-contained Wolfram Language script using only built-in functions (no `quodCheck` wrapper).
+    /// Suitable for display in the result panel and pasting directly into Mathematica for manual verification.
+    public static func standaloneScript(steps: [PlannedStep], context: [ContextItem], results: [StepResult] = []) -> String {
+        let used = context.filter(\.isEnabled)
+        let definitions = used.filter { $0.kind == .definition && !$0.isClaim }
+        let assumptions = assumed(steps, used)
+        let hasDefs = !definitions.isEmpty
+        let hasAssumptions = !assumptions.isEmpty
+        let applyDefs = hasDefs ? " //. defs" : ""
+        let multiStep = steps.count > 1
+
+        var sections: [String] = []
+        if hasDefs {
+            let body = definitions.map { "  \($0.code)" }.joined(separator: ",\n")
+            sections.append("(* Definitions *)\ndefs = {\n\(body)\n};")
+        }
+        if hasAssumptions {
+            let cond = assumptions.map { "(\($0.code))" }.joined(separator: " && ")
+            sections.append("(* Assumptions *)\nassumptions = (\(cond))\(applyDefs);")
+        }
+
+        let resultsByID = Dictionary(uniqueKeysWithValues: results.map { ($0.id, $0) })
+        for (index, step) in steps.enumerated() {
+            var lines: [String] = []
+            if multiStep {
+                lines.append("(* Step \(step.id) *)")
+            }
+            let suffix = multiStep ? "\(index + 1)" : ""
+            if !step.equations.isEmpty {
+                if let statement = resultsByID[step.id]?.statement, !statement.isEmpty {
+                    lines.append(laidOut(statement))
+                } else {
+                    let eqList = step.equations.compactMap { id in used.first(where: { $0.id == id })?.code }
+                    if eqList.isEmpty {
+                        lines.append("(* No enabled equations for this step. *)")
+                    } else {
+                        let eqsVar = "eqs\(suffix)"
+                        lines.append("\(eqsVar) = {\n\(eqList.map { "  \($0)" }.joined(separator: ",\n"))\n}\(applyDefs);")
+                        if !step.left.isEmpty {
+                            lines.append("Solve[\(eqsVar), \(step.left)]")
+                        } else if hasAssumptions {
+                            lines.append("FullSimplify[And @@ \(eqsVar), assumptions]")
+                        } else {
+                            lines.append("FullSimplify[And @@ \(eqsVar)]")
+                        }
+                    }
+                }
+            } else if let claim = step.claim, !claim.isEmpty {
+                let claimVar = "claim\(suffix)"
+                lines.append("\(claimVar) = (\(claim))\(applyDefs);")
+                lines.append(hasAssumptions ? "FullSimplify[\(claimVar), assumptions]" : "FullSimplify[\(claimVar)]")
+            } else {
+                let lhsVar = "lhs\(suffix)"
+                let rhsVar = "rhs\(suffix)"
+                lines.append("\(lhsVar) = (\(step.left))\(applyDefs);")
+                lines.append("\(rhsVar) = (\(step.right))\(applyDefs);")
+                if let tol = step.tolerance {
+                    let tolStr = String(format: "%.12f", tol)
+                    lines.append("N[Abs[\(lhsVar) - \(rhsVar)] <= \(tolStr) Max[Abs[\(lhsVar)], Abs[\(rhsVar)]]]")
+                } else {
+                    lines.append(hasAssumptions ? "FullSimplify[\(lhsVar) == \(rhsVar), assumptions]" : "FullSimplify[\(lhsVar) == \(rhsVar)]")
+                }
+            }
+            sections.append(lines.joined(separator: "\n"))
+        }
+        return sections.joined(separator: "\n\n")
     }
 
     /// The script for these steps under this context. It is both what runs and what the window shows.
@@ -193,11 +264,27 @@ public enum Checker {
         guard !checkable.isEmpty else { return (steps.map { StepResult(step: $0, verdict: .unchecked, finding: $0.note) }, nil, [:]) }
         let enabled = context.filter(\.isEnabled)
         let grounded = enabled.filter(\.grounding.isGrounded)
+        let answer: WolframRunner.Answer
+        let all: [JSONValue]
+        let without: [JSONValue]?
         // What rests on something that isn't in the paper is only conditional, unless it holds without that too.
-        async let less = grounded.count < enabled.count ? runner.run(script(steps: checkable, context: grounded)) : nil
-        let answer = try await runner.run(script(steps: checkable, context: enabled))
-        let all = try parse(answer.text, count: checkable.count)
-        let without = try await less.map { try parse($0.text, count: checkable.count) }
+        // Run both passes inside a single Wolfram kernel invocation to avoid cold-starting two kernels in parallel.
+        if grounded.count < enabled.count {
+            let core = try String(contentsOf: WolframRunner.resource("check.wl"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+            let combined = core + "\n\n\"[\" <> " + call(steps: checkable, context: enabled) + " <> \",\" <> " + call(steps: checkable, context: grounded) + " <> \"]\""
+            answer = try await runner.run(combined)
+            guard let pair = try? JSONValue.parse(Data(answer.text.utf8)).arrayValue, pair.count == 2,
+                  let fullList = pair[0].arrayValue, fullList.count == checkable.count,
+                  let groundedList = pair[1].arrayValue, groundedList.count == checkable.count else {
+                throw QuodError("Wolfram's answer couldn't be read.")
+            }
+            all = fullList
+            without = groundedList
+        } else {
+            answer = try await runner.run(script(steps: checkable, context: enabled))
+            all = try parse(answer.text, count: checkable.count)
+            without = nil
+        }
         // Each definition and assumption as Wolfram read it, found again by the code that was sent.
         var shown: [String: String] = [:]
         for (items, key) in [(enabled.filter { $0.kind == .definition }, "defsTeX"), (assumed(checkable, enabled), "assumTeX")] {
@@ -213,6 +300,92 @@ public enum Checker {
         return (steps.map { results[$0.id] ?? StepResult(step: $0, verdict: .unchecked, finding: $0.note.isEmpty ? "There is nothing here Wolfram can check." : $0.note) }, answer, shown)
     }
 
+    public static func run(steps: [PlannedStep], context: [ContextItem], missing: [MissingContext],
+                           with runner: SymPyRunner) async throws -> (results: [StepResult], answer: SymPyRunner.Answer?, shown: [String: String], standaloneScript: String) {
+        let checkable = steps.filter { $0.claim != nil || (!$0.left.isEmpty && !$0.right.isEmpty) || !$0.equations.isEmpty }
+        guard !checkable.isEmpty else { return (steps.map { StepResult(step: $0, verdict: .unchecked, finding: $0.note) }, nil, [:], "") }
+        let enabled = context.filter(\.isEnabled)
+        let grounded = enabled.filter(\.grounding.isGrounded)
+
+        func passJSON(_ ctx: [ContextItem]) -> JSONValue {
+            let defs = ctx.filter { $0.kind == .definition }.map { JSONValue.string($0.code) }
+            let assums = assumed(checkable, ctx).map { JSONValue.string($0.code) }
+            let stepVals = checkable.map { step -> JSONValue in
+                var fields: [String: JSONValue] = [:]
+                if !step.equations.isEmpty {
+                    let used = step.equations.compactMap { id in ctx.first { $0.id == id && $0.isEnabled }?.code }
+                    if used.count == step.equations.count {
+                        fields["equations"] = .array(used.map(JSONValue.string))
+                        if !step.left.isEmpty && !step.right.isEmpty {
+                            fields["left"] = .string(step.left)
+                            fields["right"] = .string(step.right)
+                        }
+                    } else {
+                        fields["equations"] = .array([.string("anEquationIsSwitchedOff")])
+                    }
+                } else if let claim = step.claim, !claim.isEmpty {
+                    fields["claim"] = .string(claim)
+                } else {
+                    fields["left"] = .string(step.left)
+                    fields["right"] = .string(step.right)
+                }
+                if let tol = step.tolerance {
+                    fields["tolerance"] = .number(tol)
+                }
+                return .object(fields)
+            }
+            return .object([
+                "definitions": .array(defs),
+                "assumptions": .array(assums),
+                "steps": .array(stepVals),
+            ])
+        }
+
+        let answer: SymPyRunner.Answer
+        let all: [JSONValue]
+        let without: [JSONValue]?
+        if grounded.count < enabled.count {
+            let request: JSONValue = .object([
+                "mode": .string("check"),
+                "passes": .array([passJSON(enabled), passJSON(grounded)]),
+            ])
+            answer = try await runner.run(request: request, requirePlot: false)
+            guard let pair = try? JSONValue.parse(Data(answer.text.utf8)).arrayValue, pair.count == 2,
+                  let fullList = pair[0].arrayValue, fullList.count == checkable.count,
+                  let groundedList = pair[1].arrayValue, groundedList.count == checkable.count else {
+                throw QuodError("SymPy's answer couldn't be read.")
+            }
+            all = fullList
+            without = groundedList
+        } else {
+            var base = passJSON(enabled)
+            if case .object(var dict) = base {
+                dict["mode"] = .string("check")
+                base = .object(dict)
+            }
+            answer = try await runner.run(request: base, requirePlot: false)
+            guard let list = try? JSONValue.parse(Data(answer.text.utf8)).arrayValue, list.count == checkable.count else {
+                throw QuodError("SymPy's answer couldn't be read.")
+            }
+            all = list
+            without = nil
+        }
+
+        var shown: [String: String] = [:]
+        for (items, key) in [(enabled.filter { $0.kind == .definition }, "defsTeX"), (assumed(checkable, enabled), "assumTeX")] {
+            for (item, tex) in zip(items, all[0][key]?.arrayValue ?? []) { shown[item.code] = tex.text.map(tidy) }
+        }
+        var results: [Int: StepResult] = [:]
+        for (index, step) in checkable.enumerated() {
+            for (id, tex) in zip(step.equations, all[index]["givenTeX"]?.arrayValue ?? []) {
+                if let equation = enabled.first(where: { $0.id == id }), let read = tex.text { shown[equation.code] = tidy(read) }
+            }
+            results[step.id] = judge(step, all[index], without: without?[index], context: enabled, missing: missing, shown: shown, backendName: "SymPy")
+        }
+        let standalone = all[0]["standaloneScript"]?.stringValue ?? ""
+        return (steps.map { results[$0.id] ?? StepResult(step: $0, verdict: .unchecked, finding: $0.note.isEmpty ? "There is nothing here SymPy can check." : $0.note) }, answer, shown, standalone)
+    }
+
     static func parse(_ text: String, count: Int) throws -> [JSONValue] {
         guard let list = try? JSONValue.parse(Data(text.utf8)).arrayValue, list.count == count else {
             throw QuodError("Wolfram's answer couldn't be read.")
@@ -223,13 +396,17 @@ public enum Checker {
     static let passing: Set<String> = ["VERIFIED", "NUMERIC_OK", "BY_DEFINITION", "BY_ASSUMPTION"]
 
     static func judge(_ step: PlannedStep, _ answer: JSONValue, without: JSONValue?, context: [ContextItem], missing: [MissingContext],
-                      shown: [String: String] = [:]) -> StepResult {
+                      shown: [String: String] = [:], backendName: String = "Wolfram") -> StepResult {
         func text(_ key: String) -> String { answer[key]?.stringValue ?? "" }
         var tag = text("tag")
         var result = StepResult(step: step, verdict: .unchecked, finding: "", readLeft: tidy(text("readLeft")), readRight: tidy(text("readRight")),
                                 usedLeft: text("usedLeft"), usedRight: text("usedRight"),
                                 worked: step.equations.isEmpty ? "" : tidy(text("workedTeX")), solved: tidy(text("solvedTeX")),
                                 statement: text("statement"), decided: text("decided"), asWritten: answer["asWritten"]?.boolValue ?? false)
+        let evalText = text("evaluated")
+        if !evalText.isEmpty { result.evaluated = evalText }
+        let evalOut = text("evaluatedResult")
+        if !evalOut.isEmpty { result.evaluatedResult = evalOut }
         var rests: [ContextItem] = []
         if passing.contains(tag), let other = without?["tag"]?.stringValue {
             if passing.contains(other) { tag = other } else {
@@ -242,11 +419,11 @@ public enum Checker {
         let values = "\(point)left side = \(shortened(text("leftValue"))), right side = \(shortened(text("rightValue")))."
         switch tag {
         case "VERIFIED":
-            (result.verdict, result.finding) = (.verified, result.decided == "True" ? "Wolfram returned True." : "Proved symbolically.")
+            (result.verdict, result.finding) = (.verified, result.decided == "True" ? "\(backendName) returned True." : "Proved symbolically.")
         case "FAILS_AT":
             result.verdict = .conditional
             result.finding = text("conditionTeX").isEmpty
-                ? "Solving gives the same formula, but it fails at special values that Wolfram couldn't name."
+                ? "Solving gives the same formula, but it fails at special values that \(backendName) couldn't name."
                 : "It holds for $\(text("conditionTeX"))$, which the context doesn't state. Elsewhere the equations don't fix the quantity."
         case "BY_DEFINITION":
             (result.verdict, result.finding) = (.byDefinition, "Both sides are the same once the definitions are put in, so this restates a definition.")
@@ -267,16 +444,36 @@ public enum Checker {
             if tag == "CONDITIONAL" { result.finding += " Otherwise it can fail. \(values)" }
         case "COUNTEREXAMPLE":
             result.verdict = .wrong
-            result.finding = "The two sides differ. \(values)"
+            let relation = text("relation")
+            let lead: String
+            if relation == "ratio" {
+                let factor = text("factor")
+                let factorTeX = tidy(text("factorTeX"))
+                if factor == "-1" {
+                    lead = "The two sides have opposite signs (differ by a factor of $-1$). "
+                } else if !factorTeX.isEmpty {
+                    lead = "The two sides differ by a constant factor of $\(factorTeX)$. "
+                } else {
+                    lead = "The two sides differ. "
+                }
+            } else if relation == "offset" {
+                let offsetTeX = tidy(text("offsetTeX"))
+                lead = !offsetTeX.isEmpty
+                    ? "The two sides differ by a constant offset of $\(offsetTeX)$. "
+                    : "The two sides differ. "
+            } else {
+                lead = "The two sides differ. "
+            }
+            result.finding = "\(lead)\(values)"
             if !text("conditionTeX").isEmpty { result.finding += " It does hold for $\(text("conditionTeX"))$, but the stated assumptions allow other values." }
         case "FALSE":
-            (result.verdict, result.finding) = (.wrong, "Wolfram proved that this doesn't hold.")
+            (result.verdict, result.finding) = (.wrong, "\(backendName) proved that this doesn't hold.")
         case "CONTRADICTORY":
             result.finding = "The assumptions contradict each other, so anything would pass. Nothing was checked."
         case "UNSOLVED" where result.decided == "False":
-            result.finding = "Wolfram couldn't solve the equations to show why."
+            result.finding = "\(backendName) couldn't solve the equations to show why."
         case "UNSURE_ASSUMPTIONS":
-            (result.verdict, result.finding) = (.conditional, "Follows from the assumptions, but Wolfram couldn't confirm that they can all hold at once. If they can't, anything would pass.")
+            (result.verdict, result.finding) = (.conditional, "Follows from the assumptions, but \(backendName) couldn't confirm that they can all hold at once. If they can't, anything would pass.")
         case "CIRCULAR":
             result.finding = "The definitions refer to each other in a circle. Nothing was checked."
         case "SAME_TEXT":
@@ -284,15 +481,15 @@ public enum Checker {
         case "OUT_OF_TIME":
             result.finding = "The steps before it used up the time for one check. Select this step by itself."
         case "TIMEOUT":
-            result.finding = "Wolfram couldn't evaluate the two sides in time."
+            result.finding = "\(backendName) couldn't evaluate the two sides in time."
         case "UNDEFINED":
-            result.finding = "One side has no finite value in Wolfram, for example because an integral diverges."
+            result.finding = "One side has no finite value in \(backendName), for example because an integral diverges."
         case "SHAPES":
             result.finding = "The two sides have different dimensions."
         case "UNSOLVED":
-            result.finding = "Wolfram couldn't solve the equations for the quantity, so nothing was tested."
+            result.finding = "\(backendName) couldn't solve the equations for the quantity, so nothing was tested."
         default:
-            result.finding = "Wolfram could neither prove this nor test it with numbers."
+            result.finding = "\(backendName) could neither prove this nor test it with numbers."
         }
         if step.isApproximation, [.verified, .numeric, .byDefinition].contains(result.verdict) {
             result.verdict = .approximate
@@ -309,8 +506,8 @@ public enum Checker {
             if equations.count < step.equations.count { result.finding = "An equation this step is checked with is switched off." }
             else if !step.left.isEmpty, result.verdict == .wrong { result.finding = "Solving the equations gives something else. " + result.finding }
             if equations.count == step.equations.count {
-                if result.decided == "False" { result.finding = "Wolfram returned False. " + result.finding }
-                if result.decided == "Undecided" { result.finding += " Wolfram couldn't decide the true-or-false statement itself." }
+                if result.decided == "False" { result.finding = "\(backendName) returned False. " + result.finding }
+                if result.decided == "Undecided" { result.finding += " \(backendName) couldn't decide the true-or-false statement itself." }
             }
             // A failure against equations that aren't the paper's says nothing final about the paper.
             if result.verdict == .wrong, !equations.allSatisfy(\.grounding.isGrounded) {
@@ -368,5 +565,87 @@ public enum Checker {
             .replacingOccurrences(of: #"(?<![A-Za-z\\])i(?=\s*_)"#, with: "I", options: .regularExpression)
             // The model writes capE, capC, capN, ... to avoid Wolfram's built-in names; show the paper's letter.
             .replacingOccurrences(of: #"\\text\{cap([A-Z])\}"#, with: "$1", options: .regularExpression)
+    }
+}
+
+public extension Report {
+    /// Formats this check report as clean Markdown suitable for notes or referee reports.
+    func markdownSummary() -> String {
+        var lines: [String] = []
+        let sourceDesc: String
+        if let title = paperTitle, !title.isEmpty {
+            sourceDesc = page.map { "\(title), page \($0)" } ?? title
+        } else {
+            sourceDesc = "Selection only"
+        }
+        lines.append("## Quod Check: \(overall.title)")
+        lines.append("**Source:** \(sourceDesc)")
+        lines.append("")
+
+        if !plan.latex.isEmpty {
+            lines.append("### Read As")
+            lines.append("```latex")
+            lines.append(contentsOf: plan.latex)
+            lines.append("```")
+            lines.append("")
+        }
+
+        if results.isEmpty {
+            if !plan.defines.isEmpty {
+                lines.append(plan.defines + " It makes no claim, so there is nothing to check.")
+                lines.append("")
+            }
+        } else {
+            lines.append("### Steps")
+            for result in results {
+                var heading = "- **Step \(result.id): \(result.verdict.title)**"
+                if !result.step.operation.isEmpty, result.step.equations.isEmpty {
+                    heading += " — \(result.step.operation)"
+                }
+                lines.append(heading)
+                if !result.readLeft.isEmpty, result.step.equations.isEmpty || !result.step.left.isEmpty {
+                    let expr = result.readRight.isEmpty ? result.readLeft : "\(result.readLeft) = \(result.readRight)"
+                    lines.append("  - Expression: `\(expr)`")
+                }
+                if !result.finding.isEmpty {
+                    lines.append("  - Finding: \(result.finding)")
+                }
+                if !result.solved.isEmpty {
+                    lines.append("  - Solved: `\(result.readLeft) = \(result.solved)`")
+                }
+            }
+            lines.append("")
+        }
+
+        let given = plan.context.filter { !$0.isClaim }
+        if !given.isEmpty || !plan.missing.isEmpty {
+            lines.append("### Taken as Given")
+            for item in given {
+                let badge: String = switch item.grounding {
+                case .paper(let p): "Page \(p)"
+                case .screen: "On Screen"
+                case .user: "You"
+                case .notFound: "Not in Paper"
+                }
+                let state = item.isEnabled ? "" : " (disabled)"
+                let expr = shown[item.code] ?? item.latex
+                var row = "- [\(badge)\(state)] `\(expr)`"
+                if !item.quote.isEmpty, item.grounding.isGrounded, item.grounding != .user {
+                    let cleaned = item.quote.replacingOccurrences(of: "\n", with: " ")
+                    row += " — \"\(cleaned)\""
+                }
+                lines.append(row)
+            }
+            for item in plan.missing {
+                lines.append("- [Missing] `\(item.latex)` — \(item.why)")
+            }
+            lines.append("")
+        }
+
+        var meta = "Read by \(ModelProvider.label(plan.model, effort))"
+        if !kernel.isEmpty { meta += "; checked by \(kernel)" }
+        meta += "; \(Int(seconds.rounded()))s"
+        lines.append("_\(meta)_")
+        return lines.joined(separator: "\n")
     }
 }

@@ -5,36 +5,63 @@ import ImageIO
 import PDFKit
 import Vision
 
+/// How Quod obtained the document behind a selection. Degraded or missing context is surfaced loudly in the UI.
+public enum ContextStatus: Sendable, Hashable, Codable {
+    case fullPDF
+    case textFile
+    case textOnly(reason: String)
+    case selectionOnly(reason: String)
+    case attachedPDF
+
+    public var isDegradedOrMissing: Bool {
+        switch self {
+        case .textOnly, .selectionOnly: true
+        case .fullPDF, .textFile, .attachedPDF: false
+        }
+    }
+}
+
 /// The document a selection was made in: its text page by page and, where the file could be read, its pages as pictures.
 public final class Paper: @unchecked Sendable {
     public let title: String
+    /// Stable key identifying the paper (standardized file path, web URL, or fallback title).
+    public let key: String
     /// Each page's text. Maths in it is usually scrambled; prose is reliable.
     public let pages: [String]
     private let document: PDFDocument?
     private let lock = NSLock()
+    private var pagePictureCache: [String: Data] = [:]
+    private var pagePictureOrder: [String] = []
+    private let maxCachedPagePictures = 24
     /// The pages with letters and digits only, for looking quotes up.
     private lazy var plain = pages.map(Self.plain)
 
-    public init(title: String, pages: [String], document: PDFDocument? = nil) {
-        (self.title, self.pages, self.document) = (title, pages, document)
+    public init(title: String, pages: [String], document: PDFDocument? = nil, key: String? = nil) {
+        (self.title, self.key, self.pages, self.document) = (title, key ?? title, pages, document)
     }
 
     /// nil when the data is no PDF, or a locked one.
-    public convenience init?(data: Data, title: String) {
+    public convenience init?(data: Data, title: String, key: String? = nil) {
         guard data.prefix(1024).range(of: Data("%PDF".utf8)) != nil, let document = PDFDocument(data: data), !document.isLocked, document.pageCount > 0 else { return nil }
-        self.init(title: title, pages: (0..<document.pageCount).map { document.page(at: $0)?.string ?? "" }, document: document)
+        self.init(title: title, pages: (0..<document.pageCount).map { document.page(at: $0)?.string ?? "" }, document: document, key: key)
     }
 
     public convenience init?(file: URL) {
         guard let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return nil }
-        self.init(data: data, title: file.lastPathComponent)
+        self.init(data: data, title: file.lastPathComponent, key: file.standardizedFileURL.path)
     }
 
     public var hasPictures: Bool { document != nil }
 
     /// A page, counted from 1, as a JPEG drawn from the file, whatever is on screen.
     public func picture(ofPage number: Int, dpi: CGFloat = 130) -> Data? {
-        lock.withLock {
+        let cacheKey = "\(number)@\(Int(dpi.rounded()))"
+        return lock.withLock {
+            if let cached = pagePictureCache[cacheKey] {
+                pagePictureOrder.removeAll { $0 == cacheKey }
+                pagePictureOrder.append(cacheKey)
+                return cached
+            }
             guard let page = document?.page(at: number - 1) else { return nil }
             let bounds = page.bounds(for: .cropBox)
             let turned = page.rotation % 180 != 0
@@ -46,8 +73,92 @@ public final class Paper: @unchecked Sendable {
             context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
             context.scaleBy(x: scale, y: scale)
             page.draw(with: .cropBox, to: context)
-            return context.makeImage().flatMap { Pictures.jpeg($0) }
+            guard let data = context.makeImage().flatMap({ Pictures.jpeg($0) }) else { return nil }
+            pagePictureCache[cacheKey] = data
+            pagePictureOrder.append(cacheKey)
+            while pagePictureOrder.count > maxCachedPagePictures {
+                let oldest = pagePictureOrder.removeFirst()
+                pagePictureCache.removeValue(forKey: oldest)
+            }
+            return data
         }
+    }
+
+    /// Renders a page (1-indexed) as an `NSImage`, optionally highlighting `quote` matches in translucent yellow.
+    public func previewImage(ofPage number: Int, highlighting quote: String?, dpi: CGFloat = 140) -> NSImage? {
+        lock.withLock {
+            guard let document, let page = document.page(at: number - 1) else { return nil }
+            let bounds = page.bounds(for: .cropBox)
+            let turned = page.rotation % 180 != 0
+            let size = turned ? CGSize(width: bounds.height, height: bounds.width) : bounds.size
+            let scale = min(dpi / 72, 1800 / max(size.width, size.height))
+            let width = max(1, Int(size.width * scale))
+            let height = max(1, Int(size.height * scale))
+            guard let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) else { return nil }
+
+            context.setFillColor(.white)
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            context.saveGState()
+            context.scaleBy(x: scale, y: scale)
+            page.draw(with: .cropBox, to: context)
+
+            if let quote = quote?.trimmingCharacters(in: .whitespacesAndNewlines), quote.count >= 4 {
+                let candidates = Self.highlightCandidates(for: quote)
+                var highlightRects: [CGRect] = []
+                for needle in candidates {
+                    let matches = document.findString(needle, withOptions: .caseInsensitive)
+                    let onPage = matches.filter { selection in
+                        selection.pages.contains { document.index(for: $0) == number - 1 }
+                    }
+                    if !onPage.isEmpty {
+                        for selection in onPage {
+                            let rect = selection.bounds(for: page)
+                            if !rect.isNull && !rect.isEmpty {
+                                highlightRects.append(rect)
+                            }
+                        }
+                        break
+                    }
+                }
+                if !highlightRects.isEmpty {
+                    let transform = page.transform(for: .cropBox)
+                    context.concatenate(transform)
+                    context.setFillColor(NSColor.systemYellow.withAlphaComponent(0.38).cgColor)
+                    for rect in highlightRects {
+                        context.fill(rect.insetBy(dx: -2, dy: -1))
+                    }
+                }
+            }
+
+            context.restoreGState()
+            guard let cgImage = context.makeImage() else { return nil }
+            return NSImage(cgImage: cgImage, size: NSSize(width: size.width, height: size.height))
+        }
+    }
+
+    private static func highlightCandidates(for quote: String) -> [String] {
+        let collapsed = quote
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        var results: [String] = [collapsed]
+        let tokens = collapsed.split(separator: " ").map(String.init)
+        for windowSize in [6, 5, 4, 3] where tokens.count >= windowSize {
+            results.append(tokens.prefix(windowSize).joined(separator: " "))
+            if tokens.count > windowSize {
+                let mid = (tokens.count - windowSize) / 2
+                results.append(tokens[mid..<(mid + windowSize)].joined(separator: " "))
+            }
+        }
+        return results
     }
 
     /// The page the user is looking at, counted from 1, found by the words read on screen. Rare words count for more.

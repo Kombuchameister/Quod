@@ -1,11 +1,13 @@
 import Foundation
 import Security
 
-/// A question to a model: instructions, a long text that stays the same from question to question, pictures, and what is asked.
+/// A question to a model: instructions, a long text that stays the same from question to question, pictures, dynamic context, and what is asked.
 struct Question: Sendable {
     var system: String
     var document: String
     var pictures: [(label: String, data: Data)]
+    /// Dynamic context that changes per scan (e.g. Paper Memory, current plan JSON, clipboard selection) so `document` stays cacheable.
+    var supplemental: String = ""
     var ask: String
     var schema: JSONValue
 }
@@ -38,6 +40,13 @@ public enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
         case .gemini: "medium"
         }
     }
+    public var defaultPlotEffort: String {
+        switch self {
+        case .codex: "medium"
+        case .claudeCode, .claude: "low"
+        case .gemini: "low"
+        }
+    }
     var tool: String? { self == .claudeCode ? "claude" : self == .codex ? "codex" : nil }
 
     public var isReady: Bool { needsKey ? Keys.read(self) != nil : tool.flatMap(Subprocess.find) != nil }
@@ -45,6 +54,7 @@ public enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
     static let providerKey = "model.provider"
     public var modelKey: String { "model.\(rawValue)" }
     public var effortKey: String { "model.\(rawValue).effort" }
+    public var plotEffortKey: String { "model.\(rawValue).plotEffort" }
 
     /// The provider set in Settings, else the first that is ready.
     public static var current: ModelProvider {
@@ -57,8 +67,25 @@ public enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
         return set.isEmpty ? defaultModel : set
     }
 
-    /// How long the model may think before it answers; empty for a model that takes no such setting.
-    public var effort: String { UserDefaults.standard.string(forKey: effortKey) ?? defaultEffort }
+    /// How long the model may think before it answers for checks; empty for a model that takes no such setting.
+    public var effort: String {
+        get { UserDefaults.standard.string(forKey: effortKey) ?? defaultEffort }
+        set { UserDefaults.standard.set(newValue, forKey: effortKey) }
+    }
+
+    /// How long the model may think before it answers for plots.
+    public var plotEffort: String {
+        get { UserDefaults.standard.object(forKey: plotEffortKey) as? String ?? defaultPlotEffort }
+        set { UserDefaults.standard.set(newValue, forKey: plotEffortKey) }
+    }
+
+    public static func standardLevels(for provider: ModelProvider) -> [String] {
+        switch provider {
+        case .codex: ["low", "medium", "high", "xhigh"]
+        case .claudeCode, .claude: ["low", "medium", "high", "max"]
+        case .gemini: ["low", "medium", "high", "xhigh"]
+        }
+    }
 
     public static func levelName(_ level: String) -> String {
         ["": "Not adjustable", "minimal": "Minimal", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra High", "max": "Maximum"][level] ?? level.capitalized
@@ -67,6 +94,7 @@ public enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
     /// Which model answers and how long it thinks, for the menu and the results. It is never left out.
     public static func label(_ model: String, _ effort: String) -> String { effort.isEmpty ? model : "\(model), \(levelName(effort).lowercased()) thinking" }
     public var label: String { Self.label(model, effort) }
+    public var plotLabel: String { Self.label(model, plotEffort) }
 }
 
 /// API keys, in this Mac's keychain.
@@ -134,6 +162,9 @@ struct ModelClient: Sendable {
             blocks.append(.object(["type": .string("text"), "text": .string(picture.label)]))
             blocks.append(.object(["type": .string("image"), "source": .object([
                 "type": .string("base64"), "media_type": .string(mediaType(picture.data)), "data": .string(picture.data.base64EncodedString())])]))
+        }
+        if !question.supplemental.isEmpty {
+            blocks.append(.object(["type": .string("text"), "text": .string(question.supplemental)]))
         }
         blocks.append(.object(["type": .string("text"), "text": .string(question.ask)]))
         return .array(blocks)
@@ -214,7 +245,10 @@ struct ModelClient: Sendable {
             arguments += ["-i", file.path]
         }
         let labels = question.pictures.enumerated().map { "Picture \($0.offset + 1): \($0.element.label)" }.joined(separator: "\n")
-        let prompt = [question.system, "Answer from what is given here. Don't run commands or open files.", question.document, labels, question.ask].joined(separator: "\n\n")
+        var promptParts = [question.system, "Answer from what is given here. Don't run commands or open files.", question.document, labels]
+        if !question.supplemental.isEmpty { promptParts.append(question.supplemental) }
+        promptParts.append(question.ask)
+        let prompt = promptParts.joined(separator: "\n\n")
         let output = try await Subprocess.run(tool, arguments + ["-"], environment: Subprocess.environment(keeping: ["CODEX_HOME"]), directory: box,
                                               input: Data(prompt.utf8), timeout: 300)
         if output.timedOut { throw QuodError("Codex didn't answer within five minutes.") }
@@ -233,6 +267,9 @@ struct ModelClient: Sendable {
         var parts = question.document.isEmpty ? [] : [text(question.document)]
         for picture in question.pictures {
             parts += [text(picture.label), .object(["inlineData": .object(["mimeType": .string(mediaType(picture.data)), "data": .string(picture.data.base64EncodedString())])])]
+        }
+        if !question.supplemental.isEmpty {
+            parts.append(text(question.supplemental))
         }
         parts.append(text(question.ask + "\n\nAnswer with one JSON object of this schema:\n" + String(decoding: try question.schema.data(), as: UTF8.self)))
         var settings: [String: JSONValue] = ["responseMimeType": .string("application/json")]

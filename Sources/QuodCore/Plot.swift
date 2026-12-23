@@ -78,6 +78,12 @@ public struct PlotReport: Sendable, Codable {
     public var effort = ""
     public var kernel: String
     public var seconds: Double
+    /// Stable paper identifier used for glossary persistence (optional for backwards compatibility with saved history).
+    public var paperKey: String? = nil
+    /// How the paper context was obtained (optional for backwards compatibility with saved history).
+    public var contextStatus: ContextStatus? = nil
+    /// Which math backend generated this plot (optional for backwards compatibility with saved history).
+    public var backend: ActiveMathBackend? = nil
 }
 
 enum PlotPlanner {
@@ -207,47 +213,300 @@ public enum Plotter {
         func strings(_ key: String) -> [String] { drawn[key]?.arrayValue?.compactMap(\.stringValue) ?? [] }
         return (image, strings("tex").map(Checker.tidy), strings("plotted"), strings("notes"), answer)
     }
+
+    public static func exportPDF(_ plan: PlotPlan, with runner: WolframRunner = WolframRunner()) async throws -> Data {
+        let answer = try await runner.run(core() + "\n\nquodRenderPDF[\(call(plan))]")
+        guard let drawn = try? JSONValue.parse(Data(answer.text.utf8)), drawn.objectValue != nil else {
+            throw QuodError("Wolfram's PDF couldn't be read.")
+        }
+        if let problem = drawn["error"]?.stringValue { throw WolframRefusal(message: problem) }
+        guard let encoded = drawn["pdf"]?.stringValue,
+              let pdf = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters),
+              !pdf.isEmpty else {
+            throw WolframRefusal(message: "Wolfram produced no PDF.")
+        }
+        return pdf
+    }
+
+    static func sympyRequest(_ plan: PlotPlan, mode: String) -> JSONValue {
+        let used = plan.context.filter(\.isEnabled)
+        let definitions = used.filter { $0.kind == .definition }.map { JSONValue.string($0.code) }
+        let parameters = plan.parameters.map { JSONValue.string("\($0.name) :> (\($0.value))") }
+        let domains = used.filter { $0.kind == .domain }.map { JSONValue.string($0.code) }
+        let variables = plan.variables.map {
+            JSONValue.object([
+                "name": .string($0.name),
+                "from": .string($0.from),
+                "to": .string($0.to),
+            ])
+        }
+        let curves = plan.curves.map { JSONValue.string($0.wolfram) }
+        let labels = plan.curves.map { JSONValue.string($0.label.isEmpty ? "\($0.id)" : $0.label) }
+        return .object([
+            "mode": .string(mode),
+            "kind": .string(plan.kind.rawValue),
+            "definitions": .array(definitions),
+            "parameters": .array(parameters),
+            "domains": .array(domains),
+            "variables": .array(variables),
+            "curves": .array(curves),
+            "labels": .array(labels),
+            "logX": .bool(plan.logX),
+            "logY": .bool(plan.logY),
+        ])
+    }
+
+    static func run(_ plan: PlotPlan, with runner: SymPyRunner) async throws
+        -> (image: Data, tex: [String], plotted: [String], notes: [String], standaloneScript: String, answer: SymPyRunner.Answer) {
+        let answer = try await runner.run(request: sympyRequest(plan, mode: "plot"), requirePlot: true)
+        guard let drawn = try? JSONValue.parse(Data(answer.text.utf8)), drawn.objectValue != nil else {
+            throw QuodError("SymPy's picture couldn't be read.")
+        }
+        if let problem = drawn["error"]?.stringValue { throw WolframRefusal(message: problem) }
+        guard let encoded = drawn["png"]?.stringValue,
+              let image = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters),
+              !image.isEmpty else {
+            throw WolframRefusal(message: "SymPy drew no picture. \(answer.text.prefix(200))")
+        }
+        func strings(_ key: String) -> [String] { drawn[key]?.arrayValue?.compactMap(\.stringValue) ?? [] }
+        let standalone = drawn["standaloneScript"]?.stringValue ?? ""
+        return (image, strings("tex"), strings("plotted"), strings("notes"), standalone, answer)
+    }
+
+    public static func exportPDF(_ plan: PlotPlan, with runner: SymPyRunner) async throws -> Data {
+        let answer = try await runner.run(request: sympyRequest(plan, mode: "plot_pdf"), requirePlot: true)
+        guard let drawn = try? JSONValue.parse(Data(answer.text.utf8)), drawn.objectValue != nil else {
+            throw QuodError("SymPy's PDF couldn't be read.")
+        }
+        if let problem = drawn["error"]?.stringValue { throw WolframRefusal(message: problem) }
+        guard let encoded = drawn["pdf"]?.stringValue,
+              let pdf = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters),
+              !pdf.isEmpty else {
+            throw WolframRefusal(message: "SymPy produced no PDF.")
+        }
+        return pdf
+    }
 }
 
 extension Engine {
+    private func runPlotWithBackend(_ plan: PlotPlan, progress: @escaping @Sendable (Stage) -> Void) async throws
+        -> (image: Data, tex: [String], plotted: [String], notes: [String], script: String, kernel: String, active: ActiveMathBackend) {
+        let active = await resolveBackend(requirePlot: true)
+        switch active {
+        case .wolfram:
+            progress(.plotting)
+            do {
+                let drawn = try await Plotter.run(plan, with: runner)
+                return (drawn.image, drawn.tex, drawn.plotted, drawn.notes, try Plotter.script(plan), Self.kernelName(drawn.answer), .wolfram)
+            } catch let refusal as WolframRefusal {
+                throw refusal
+            } catch {
+                if backendPreference == .automatic, let _ = await SymPyRunner.resolvePython(requirePlot: true) {
+                    progress(.plottingBackend(.sympy))
+                    let drawn = try await Plotter.run(plan, with: sympyRunner)
+                    let script = drawn.standaloneScript.isEmpty ? SymPyRunner.standalonePlotScript(plan) : drawn.standaloneScript
+                    return (drawn.image, drawn.tex, drawn.plotted, drawn.notes, script, Self.sympyKernelName(drawn.answer, fallback: true), .sympy)
+                }
+                throw error
+            }
+        case .sympy:
+            progress(.plottingBackend(.sympy))
+            let drawn = try await Plotter.run(plan, with: sympyRunner)
+            let script = drawn.standaloneScript.isEmpty ? SymPyRunner.standalonePlotScript(plan) : drawn.standaloneScript
+            return (drawn.image, drawn.tex, drawn.plotted, drawn.notes, script, Self.sympyKernelName(drawn.answer), .sympy)
+        }
+    }
+
     public func plot(_ selection: Selection, progress: @escaping @Sendable (Stage) -> Void = { _ in }) async throws -> PlotReport {
         let start = Date()
         let paper = selection.paper
-        let reading = try await read(selection, system: PlotPlanner.system, schema: PlotPlanner.schema, task: "Prepare a picture of the selection.", progress: progress)
+        let reading = try await read(selection, system: PlotPlanner.system, schema: PlotPlanner.schema, task: "Prepare a picture of the selection.", forCheck: false, progress: progress)
         func plan(_ answer: JSONValue, _ model: String) throws -> PlotPlan {
             try PlotPlanner.plan(from: answer, model: model, paper: paper, page: reading.page, screen: reading.screen)
         }
         var planned = try plan(reading.answer, reading.model)
-        progress(.plotting)
-        let drawn: (image: Data, tex: [String], plotted: [String], notes: [String], answer: WolframRunner.Answer)
+        let savedGlossary = paper.flatMap { glossary?.entries(for: $0.key) } ?? []
+        Self.applyUserGlossary(&planned.context, from: savedGlossary)
+        let drawn: (image: Data, tex: [String], plotted: [String], notes: [String], script: String, kernel: String, active: ActiveMathBackend)
         do {
-            drawn = try await Plotter.run(planned, with: runner)
+            drawn = try await runPlotWithBackend(planned, progress: progress)
         } catch let refusal as WolframRefusal {
-            // The model gets one chance to put right what Wolfram couldn't draw.
+            // The model gets one chance to put right what the math engine couldn't draw.
             var question = reading.question
             question.ask = """
-            Prepare a picture of the selection. An earlier answer couldn't be drawn by Wolfram: \(refusal.message)
+            Prepare a picture of the selection. An earlier answer couldn't be drawn: \(refusal.message)
             That answer was: \(String(decoding: try reading.answer.data(), as: UTF8.self))
             Give it again, corrected. Keep what the selection says as printed.
             """
             let (answer, model) = try await client.ask(question)
             planned = try plan(answer, model)
-            drawn = try await Plotter.run(planned, with: runner)
+            Self.applyUserGlossary(&planned.context, from: savedGlossary)
+            drawn = try await runPlotWithBackend(planned, progress: progress)
         }
-        return PlotReport(plan: planned, image: drawn.image, tex: drawn.tex, plotted: drawn.plotted, notes: drawn.notes, script: try Plotter.script(planned),
+        return PlotReport(plan: planned, image: drawn.image, tex: drawn.tex, plotted: drawn.plotted, notes: drawn.notes, script: drawn.script,
                           paperTitle: paper?.title, page: reading.page, limits: reading.limits, effort: client.effort,
-                          kernel: Self.kernelName(drawn.answer), seconds: Date().timeIntervalSince(start))
+                          kernel: drawn.kernel, seconds: Date().timeIntervalSince(start),
+                          paperKey: paper?.key, contextStatus: selection.contextStatus, backend: drawn.active)
+    }
+
+    /// Updates an existing plot report according to a natural-language or LaTeX follow-up instruction.
+    public func refine(_ report: PlotReport, instruction: String, selection: Selection? = nil,
+                       progress: @escaping @Sendable (Stage) -> Void = { _ in }) async throws -> PlotReport {
+        let start = Date()
+        let paper = selection?.paper
+        let savedGlossary = (report.paperKey ?? paper?.key).flatMap { glossary?.entries(for: $0) } ?? []
+        var document = ""
+        var supplementalParts: [String] = []
+        if let paper {
+            let (text, _) = paper.excerpt(around: report.page)
+            document = "The paper, \(paper.title), \(paper.pages.count) pages:\n\n\(text)"
+            if let block = glossary?.promptBlock(for: paper.key, forCheck: false) {
+                supplementalParts.append(block)
+            }
+        }
+        supplementalParts.append("Current plot plan (JSON):\n\(Self.encodedPlotPlan(report.plan))")
+        if !report.plotted.isEmpty {
+            supplementalParts.append("Expressions Wolfram drew: \(report.plotted.joined(separator: "; "))")
+        }
+        if !report.notes.isEmpty {
+            supplementalParts.append("Wolfram notes: \(report.notes.joined(separator: " "))")
+        }
+
+        var pictures: [(label: String, data: Data)] = []
+        if let paper, paper.hasPictures, let page = report.page, let pagePic = paper.picture(ofPage: page) {
+            pictures.append(("Page \(page):", pagePic))
+        }
+        if let image = selection?.image, let shot = Pictures.png(image) {
+            pictures.append(("The selection\(report.page.map { ", from page \($0)" } ?? ""):", shot))
+        }
+        if let clipboardText = selection?.clipboardText, !clipboardText.isEmpty {
+            supplementalParts.append("The selection (from clipboard):\n\(clipboardText)")
+        }
+
+        var question = Question(
+            system: PlotPlanner.system,
+            document: document,
+            pictures: pictures,
+            supplemental: supplementalParts.joined(separator: "\n\n"),
+            ask: """
+            Update the existing plot plan according to the user's follow-up instruction:
+            "\(instruction)"
+
+            Keep unchanged parts intact. You may change the plot kind, slice a variable, add comparison curves, adjust ranges or parameter values, or transform the expression as requested.
+            """,
+            schema: PlotPlanner.schema
+        )
+
+        func applyGrounding(_ plan: inout PlotPlan) {
+            Self.preserveUserGrounding(&plan.context, from: report.plan.context)
+            Self.applyUserGlossary(&plan.context, from: savedGlossary)
+            for idx in plan.parameters.indices {
+                let param = plan.parameters[idx]
+                if let old = report.plan.parameters.first(where: { $0.name == param.name }) {
+                    if old.grounding == .user && param.grounding == .notFound {
+                        plan.parameters[idx].grounding = .user
+                    } else if old.value != param.value && param.grounding == .notFound {
+                        plan.parameters[idx].grounding = .user
+                    }
+                }
+            }
+        }
+
+        progress(.refining(ModelProvider.label(client.model, client.effort)))
+        let screen: String
+        if paper == nil {
+            if let image = selection?.image {
+                screen = await Pictures.text(in: image, carefully: false)
+            } else {
+                screen = selection?.clipboardText ?? ""
+            }
+        } else {
+            screen = ""
+        }
+        var (answer, model) = try await client.ask(question)
+        var planned = try PlotPlanner.plan(from: answer, model: model, paper: paper, page: report.page, screen: screen)
+        applyGrounding(&planned)
+
+        let drawn: (image: Data, tex: [String], plotted: [String], notes: [String], script: String, kernel: String, active: ActiveMathBackend)
+        do {
+            drawn = try await runPlotWithBackend(planned, progress: progress)
+        } catch let refusal as WolframRefusal {
+            question.ask = """
+            The updated plot couldn't be drawn: \(refusal.message)
+            That answer was: \(String(decoding: try answer.data(), as: UTF8.self))
+            Give it again, corrected, while keeping the user's instruction: "\(instruction)"
+            """
+            (answer, model) = try await client.ask(question)
+            planned = try PlotPlanner.plan(from: answer, model: model, paper: paper, page: report.page, screen: screen)
+            applyGrounding(&planned)
+            drawn = try await runPlotWithBackend(planned, progress: progress)
+        }
+        return PlotReport(plan: planned, image: drawn.image, tex: drawn.tex, plotted: drawn.plotted, notes: drawn.notes, script: drawn.script,
+                          paperTitle: report.paperTitle, page: report.page, limits: report.limits, effort: client.effort,
+                          kernel: drawn.kernel, seconds: Date().timeIntervalSince(start),
+                          paperKey: report.paperKey ?? paper?.key, contextStatus: report.contextStatus, backend: drawn.active)
+    }
+
+    static func encodedPlotPlan(_ plan: PlotPlan) -> String {
+        let value: JSONValue = .object([
+            "latex": .array(plan.latex.map(JSONValue.string)),
+            "kind": .string(plan.kind.rawValue),
+            "reason": .string(plan.reason),
+            "curves": .array(plan.curves.map { .object(["wolfram": .string($0.wolfram), "label_wl": .string($0.label)]) }),
+            "variables": .array(plan.variables.map { .object(["name_wl": .string($0.name), "latex": .string($0.latex), "from_wl": .string($0.from), "to_wl": .string($0.to)]) }),
+            "parameters": .array(plan.parameters.map { .object(["name_wl": .string($0.name), "latex": .string($0.latex), "value_wl": .string($0.value), "why": .string($0.why), "quote": .string($0.quote)]) }),
+            "context": .array(plan.context.map {
+                .object([
+                    "id": .string($0.id),
+                    "kind": .string($0.kind.rawValue),
+                    "latex": .string($0.latex),
+                    "symbol_wl": .string($0.symbol),
+                    "parameters": .array($0.parameters.map(JSONValue.string)),
+                    "wolfram": .string($0.wolfram),
+                    "quote": .string($0.quote),
+                ])
+            }),
+            "log_x": .bool(plan.logX),
+            "log_y": .bool(plan.logY),
+        ])
+        return (try? String(decoding: value.data(), as: UTF8.self)) ?? "{}"
     }
 
     /// Draws again after the user changed a value, a range or an expression. Nothing is sent to a model.
     public func replot(_ report: PlotReport) async throws -> PlotReport {
         let start = Date()
         var report = report
-        let drawn = try await Plotter.run(report.plan, with: runner)
+        let drawn = try await runPlotWithBackend(report.plan) { _ in }
         (report.image, report.tex, report.plotted, report.notes) = (drawn.image, drawn.tex, drawn.plotted, drawn.notes)
-        report.script = try Plotter.script(report.plan)
-        report.kernel = Self.kernelName(drawn.answer)
+        report.script = drawn.script
+        report.kernel = drawn.kernel
+        report.backend = drawn.active
         report.seconds = Date().timeIntervalSince(start)
         return report
+    }
+
+    /// Exports the current plot as vector PDF using the active backend.
+    public func exportPlotPDF(_ report: PlotReport) async throws -> Data {
+        let target: ActiveMathBackend
+        if let existing = report.backend, backendPreference == .automatic {
+            target = existing
+        } else {
+            target = await resolveBackend(requirePlot: true)
+        }
+        switch target {
+        case .wolfram:
+            do {
+                return try await Plotter.exportPDF(report.plan, with: runner)
+            } catch let refusal as WolframRefusal {
+                throw refusal
+            } catch {
+                if backendPreference == .automatic, let _ = await SymPyRunner.resolvePython(requirePlot: true) {
+                    return try await Plotter.exportPDF(report.plan, with: sympyRunner)
+                }
+                throw error
+            }
+        case .sympy:
+            return try await Plotter.exportPDF(report.plan, with: sympyRunner)
+        }
     }
 }

@@ -18,12 +18,24 @@ extension PlotKind {
 
 struct PlotView: View {
     @ObservedObject var model: PlotModel
+    var onOpenSettings: () -> Void = {}
+    var onPin: (() -> Void)? = nil
+    @State private var isDropTargeted = false
 
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header
+                    if let status = model.report?.contextStatus, status.isDegradedOrMissing {
+                        ContextBanner(
+                            status: status,
+                            canAttachPDF: model.canAttachPDF,
+                            isWorking: model.isWorking,
+                            onAttachPDF: { model.attachPDF($0) },
+                            onOpenSettings: onOpenSettings
+                        )
+                    }
                     // Once the picture is there it takes the selection's place at the top.
                     if model.report == nil, let image = model.thumbnail { thumbnail(image) }
                     if let report = model.report { PlotReportView(model: model, report: report) }
@@ -31,9 +43,32 @@ struct PlotView: View {
                 }
                 .padding(16)
             }
-            if model.report != nil { footer }
+            if model.report != nil {
+                Divider()
+                RefineBar(
+                    placeholder: "Refine plot (e.g. slice at ky = 0, switch to contour, overlay J = 0.5, 1)…",
+                    isDisabled: model.isWorking,
+                    suggestions: plotSuggestions(for: model.report),
+                    onSubmit: { model.refine($0) }
+                )
+                footer
+            }
         }
         .frame(minWidth: 420, idealWidth: 520, maxWidth: .infinity, minHeight: 180, maxHeight: .infinity)
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.accentColor, lineWidth: 2)
+                    .padding(4)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            guard model.canAttachPDF else { return false }
+            return pdfURL(from: providers) { url in
+                if let url { model.attachPDF(url) }
+            }
+        }
     }
 
     private func thumbnail(_ image: CGImage) -> some View {
@@ -77,24 +112,74 @@ struct PlotView: View {
 
     private var footer: some View {
         HStack {
+            if let onPin {
+                Button {
+                    onPin()
+                } label: {
+                    Label("Pin", systemImage: "pin")
+                }
+                .help("Keep this plot open in its own window")
+            }
             Spacer()
             Button("Read Again") { model.again() }.disabled(!model.canReadAgain || model.isWorking)
                 .help(model.canReadAgain ? "Ask the model to read the selection again" : "The original selection isn't kept from earlier sessions")
             Button("Redraw") { model.redraw() }.disabled(!model.isEdited || model.isWorking).keyboardShortcut(.defaultAction)
-                .help("Draw your changes with Wolfram; nothing is sent to a model")
+                .help("Draw your changes with the math engine; nothing is sent to a model")
         }
         .controlSize(.small)
         .padding(.horizontal, 16).padding(.vertical, 9)
         .background(.bar)
+    }
+
+    private func plotSuggestions(for report: PlotReport?) -> [RefineSuggestion] {
+        guard let report else { return [] }
+        var chips: [RefineSuggestion] = []
+        if let firstParam = report.plan.parameters.first {
+            let name = firstParam.latex.isEmpty ? firstParam.name : firstParam.latex
+            chips.append(RefineSuggestion(label: "Sweep \(name)", prompt: "Overlay 3 representative values of \(name) on the same plot"))
+        }
+        if report.notes.contains(where: { $0.localizedCaseInsensitiveContains("complex") }) {
+            chips.append(RefineSuggestion(label: "Magnitude & phase", prompt: "Plot the magnitude and phase instead of real and imaginary parts"))
+        }
+        if report.plan.kind == .surface || report.plan.kind == .contour || report.plan.kind == .density {
+            if report.plan.variables.count >= 2 {
+                let v = report.plan.variables[1].latex
+                chips.append(RefineSuggestion(label: "1D slice in \(v)", prompt: "Make a 1D line plot slice at a representative value of \(v)"))
+            }
+        }
+        chips.append(RefineSuggestion(label: "Asymptotic limit", prompt: "Overlay the asymptotic behavior for large variable values"))
+        return Array(chips.prefix(4))
     }
 }
 
 private struct PlotReportView: View {
     @ObservedObject var model: PlotModel
     let report: PlotReport
+    @State private var sliderBounds: [Int: ClosedRange<Double>] = [:]
+    @State private var logSliders: Set<Int> = []
+    @State private var isExportingPDF = false
+
+    private static let scalarKinds: [PlotKind] = [.surface, .contour, .density]
 
     var body: some View {
         if !model.redrawProblem.isEmpty { warning(model.redrawProblem) }
+        if Self.scalarKinds.contains(report.plan.kind) {
+            Picker("Style", selection: Binding(
+                get: { report.plan.kind },
+                set: { newKind in
+                    guard newKind != report.plan.kind else { return }
+                    model.edit { $0.kind = newKind }
+                    model.redraw()
+                }
+            )) {
+                Text("3D").tag(PlotKind.surface)
+                Text("Contour").tag(PlotKind.contour)
+                Text("Density").tag(PlotKind.density)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(model.isWorking)
+        }
         if let picture = NSImage(data: report.image) {
             // Always on white, as Wolfram draws it, like a figure in the paper.
             Image(nsImage: picture).resizable().scaledToFit().padding(6).frame(maxWidth: .infinity)
@@ -106,7 +191,16 @@ private struct PlotReportView: View {
         }
         ForEach(report.notes + report.limits, id: \.self) { warning($0) }
         section("Plotted") {
-            Button("Copy Image") { if let picture = NSImage(data: report.image) { copy(picture) } }
+            HStack(spacing: 6) {
+                Button("Copy LaTeX") { ExportHelpers.copyText(report.tex.joined(separator: "\n")) }
+                    .disabled(report.tex.isEmpty)
+                Menu(isExportingPDF ? "Exporting…" : "Save…") {
+                    Button("Save PNG…") { ExportHelpers.saveData(report.image, suggestedName: "quod-plot.png", contentType: .png) }
+                    Button("Save Vector PDF…") { exportPDF() }
+                }
+                .disabled(isExportingPDF || model.isWorking)
+                Button("Copy Image") { if let picture = NSImage(data: report.image) { copy(picture) } }
+            }
         } content: {
             ForEach(report.tex, id: \.self) { FormulaView(tex: $0, size: 15) }
             DisclosureGroup("Exact Expressions") {
@@ -116,16 +210,41 @@ private struct PlotReportView: View {
                             if let at = plan.curves.firstIndex(where: { $0.id == curve.id }) { plan.curves[at].wolfram = value }
                         }
                     }
-                    Text("With the values put in, Wolfram drew:").font(.caption).foregroundStyle(.secondary)
+                    Text("With the values put in, \((report.backend ?? .wolfram).displayName) drew:").font(.caption).foregroundStyle(.secondary)
                     ForEach(report.plotted, id: \.self) { code($0) }
                 }
                 .padding(.top, 4)
             }
             .font(.callout)
         }
-        section("Over") { EmptyView() } content: {
+        section("Over") {
+            if report.plan.kind == .line {
+                HStack(spacing: 10) {
+                    Toggle("Log X", isOn: Binding(
+                        get: { report.plan.logX },
+                        set: { on in
+                            guard on != report.plan.logX else { return }
+                            model.edit { $0.logX = on }
+                            model.redraw()
+                        }
+                    ))
+                    Toggle("Log Y", isOn: Binding(
+                        get: { report.plan.logY },
+                        set: { on in
+                            guard on != report.plan.logY else { return }
+                            model.edit { $0.logY = on }
+                            model.redraw()
+                        }
+                    ))
+                }
+                .toggleStyle(.checkbox)
+                .font(.caption)
+                .disabled(model.isWorking)
+            }
+        } content: {
             ForEach(report.plan.variables) { variable in
-                HStack(spacing: 8) {
+                let canZoom = PlotMathValue.zoomRange(from: variable.from, to: variable.to, factor: 1.0, positiveOnly: false) != nil
+                HStack(spacing: 6) {
                     FormulaView(tex: variable.latex, size: 14).frame(width: 56, alignment: .leading)
                     Text("from").foregroundStyle(.secondary)
                     field("From", variable.from) { value, plan in
@@ -135,13 +254,32 @@ private struct PlotReportView: View {
                     field("To", variable.to) { value, plan in
                         if let at = plan.variables.firstIndex(where: { $0.id == variable.id }) { plan.variables[at].to = value }
                     }
+                    if canZoom {
+                        let isPositive = report.plan.logX && variable.id == report.plan.variables.first?.id
+                        Button("−") { zoom(variable: variable, factor: 2.0, positiveOnly: isPositive) }
+                            .controlSize(.mini)
+                            .help("Zoom out (×2)")
+                            .disabled(model.isWorking)
+                        Button("+") { zoom(variable: variable, factor: 0.5, positiveOnly: isPositive) }
+                            .controlSize(.mini)
+                            .help("Zoom in (×0.5)")
+                            .disabled(model.isWorking)
+                    }
                 }
             }
         }
         if !report.plan.parameters.isEmpty {
-            section("Values") { EmptyView() } content: {
+            section("Values") {
+                if model.canResetValues {
+                    Button("Reset") { model.resetValues() }
+                        .disabled(model.isWorking)
+                        .help("Restore initial parameter values and variable ranges")
+                }
+            } content: {
                 ForEach(report.plan.parameters) { parameter in
-                    VStack(alignment: .leading, spacing: 3) {
+                    let parsed = PlotMathValue.parse(parameter.value)
+                    let isLog = logSliders.contains(parameter.id) && (parsed ?? 0) > 0
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 8) {
                             FormulaView(tex: parameter.latex, size: 14).frame(width: 56, alignment: .leading)
                             Text("=").foregroundStyle(.secondary)
@@ -149,10 +287,84 @@ private struct PlotReportView: View {
                                 if let at = plan.parameters.firstIndex(where: { $0.id == parameter.id }) {
                                     (plan.parameters[at].value, plan.parameters[at].grounding) = (value, .user)
                                 }
+                                if let numeric = PlotMathValue.parse(value), numeric.isFinite {
+                                    expandBounds(for: parameter.id, including: numeric)
+                                }
                             }
                             .frame(maxWidth: 110)
+                            if let numeric = parsed, numeric > 0 {
+                                Toggle("Log", isOn: Binding(
+                                    get: { logSliders.contains(parameter.id) },
+                                    set: { on in
+                                        if on {
+                                            logSliders.insert(parameter.id)
+                                        } else {
+                                            logSliders.remove(parameter.id)
+                                        }
+                                    }
+                                ))
+                                .toggleStyle(.checkbox)
+                                .font(.caption2)
+                                .controlSize(.mini)
+                                .help("Logarithmic slider scale")
+                            }
                             Spacer(minLength: 0)
-                            GroundingBadge(grounding: parameter.grounding, unfound: ("Chosen", "The paper doesn't give this number; it only illustrates"))
+                            GroundingBadge(grounding: parameter.grounding, unfound: ("Chosen", "The paper doesn't give this number; it only illustrates"), quote: parameter.quote, paper: model.previewPaper)
+                        }
+                        if let numeric = parsed, numeric.isFinite {
+                            if isLog {
+                                let lo = max(numeric / 100.0, 1e-9)
+                                let hi = max(numeric * 100.0, lo * 10.0)
+                                let savedBounds = sliderBounds[parameter.id]
+                                let logLo = log10(max((savedBounds?.lowerBound ?? lo) > 0 ? min(savedBounds!.lowerBound, lo) : lo, 1e-9))
+                                let logHi = log10(max((savedBounds?.upperBound ?? hi), hi))
+                                let clampedLog = min(max(log10(max(numeric, 1e-9)), logLo), logHi)
+                                Slider(
+                                    value: Binding(
+                                        get: { clampedLog },
+                                        set: { newLog in
+                                            let formatted = PlotMathValue.format(pow(10.0, newLog))
+                                            model.edit { plan in
+                                                if let at = plan.parameters.firstIndex(where: { $0.id == parameter.id }) {
+                                                    plan.parameters[at].value = formatted
+                                                    plan.parameters[at].grounding = .user
+                                                }
+                                            }
+                                        }
+                                    ),
+                                    in: logLo...logHi,
+                                    onEditingChanged: { editing in
+                                        if !editing { model.redraw() }
+                                    }
+                                )
+                                .controlSize(.small)
+                                .disabled(model.isWorking)
+                                .padding(.leading, 64)
+                            } else {
+                                let bounds = sliderBounds[parameter.id] ?? Self.initialBounds(for: numeric)
+                                let clamped = min(max(numeric, bounds.lowerBound), bounds.upperBound)
+                                Slider(
+                                    value: Binding(
+                                        get: { clamped },
+                                        set: { newValue in
+                                            let formatted = PlotMathValue.format(newValue)
+                                            model.edit { plan in
+                                                if let at = plan.parameters.firstIndex(where: { $0.id == parameter.id }) {
+                                                    plan.parameters[at].value = formatted
+                                                    plan.parameters[at].grounding = .user
+                                                }
+                                            }
+                                        }
+                                    ),
+                                    in: bounds,
+                                    onEditingChanged: { editing in
+                                        if !editing { model.redraw() }
+                                    }
+                                )
+                                .controlSize(.small)
+                                .disabled(model.isWorking)
+                                .padding(.leading, 64)
+                            }
                         }
                         if parameter.grounding != .user, !parameter.why.isEmpty { MathText(parameter.why, size: 11).foregroundStyle(.secondary) }
                     }
@@ -162,22 +374,70 @@ private struct PlotReportView: View {
         if !report.plan.context.isEmpty {
             section("Taken as Given") { EmptyView() } content: {
                 ForEach(report.plan.context) { item in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        FormulaView(tex: item.latex, size: 14).fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                        GroundingBadge(grounding: item.grounding, unfound: ("Not in Paper", "The model added this"))
-                    }
+                    PlotContextRow(model: model, item: item)
                 }
             }
         }
         if !report.plan.reason.isEmpty { MathText(report.plan.reason, size: 11).foregroundStyle(.secondary) }
-        section("Wolfram Script") {
-            Button("Copy Script") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(report.script, forType: .string) }
-                .help("Copy the whole script, which draws the same picture in Mathematica")
+        let active = report.backend ?? .wolfram
+        let shownScript = active == .sympy ? report.script : Plotter.call(report.plan)
+        section(active.scriptTitle) {
+            HStack(spacing: 6) {
+                Button(active.openActionTitle) { ExportHelpers.openScript(script: report.script, prefix: "quod-plot", fileExtension: active.fileExtension) }
+                    .help(active == .sympy ? "Write a temporary .py file and open it" : "Write a temporary .wl file and open it in Mathematica / Wolfram")
+                Button("Copy Script") { ExportHelpers.copyText(report.script) }
+                    .help(active == .sympy ? "Copy the standalone Python/SymPy script" : "Copy the whole script, which draws the same picture in Mathematica")
+            }
         } content: {
-            code(Plotter.call(report.plan)).padding(8).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+            code(shownScript).padding(8).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
         }
         Text("Read by \(ModelProvider.label(report.plan.model, report.effort)); drawn by \(report.kernel); \(Int(report.seconds.rounded())) seconds").font(.caption).foregroundStyle(.secondary)
+            .onChange(of: report.plan.curves) { _, _ in
+                sliderBounds = Self.makeBounds(for: report.plan.parameters)
+            }
+            .onAppear {
+                if sliderBounds.isEmpty {
+                    sliderBounds = Self.makeBounds(for: report.plan.parameters)
+                }
+            }
+    }
+
+    private func zoom(variable: PlotVariable, factor: Double, positiveOnly: Bool) {
+        guard let next = PlotMathValue.zoomRange(from: variable.from, to: variable.to, factor: factor, positiveOnly: positiveOnly) else { return }
+        model.edit { plan in
+            if let at = plan.variables.firstIndex(where: { $0.id == variable.id }) {
+                plan.variables[at].from = next.from
+                plan.variables[at].to = next.to
+            }
+        }
+        model.redraw()
+    }
+
+    private func expandBounds(for id: Int, including value: Double) {
+        let current = sliderBounds[id] ?? Self.initialBounds(for: value)
+        if value < current.lowerBound {
+            sliderBounds[id] = value...current.upperBound
+        } else if value > current.upperBound {
+            sliderBounds[id] = current.lowerBound...value
+        } else {
+            sliderBounds[id] = current
+        }
+    }
+
+    private static func makeBounds(for parameters: [PlotParameter]) -> [Int: ClosedRange<Double>] {
+        var result: [Int: ClosedRange<Double>] = [:]
+        for parameter in parameters {
+            if let value = PlotMathValue.parse(parameter.value), value.isFinite {
+                result[parameter.id] = initialBounds(for: value)
+            }
+        }
+        return result
+    }
+
+    private static func initialBounds(for value: Double) -> ClosedRange<Double> {
+        if value > 0 { return (value * 0.1)...(value * 4.0) }
+        if value < 0 { return (value * 3.0)...(-value * 3.0) }
+        return -5.0...5.0
     }
 
     private func warning(_ text: String) -> some View {
@@ -205,5 +465,85 @@ private struct PlotReportView: View {
     private func copy(_ picture: NSImage) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.writeObjects([picture])
+    }
+
+    private func exportPDF() {
+        isExportingPDF = true
+        Task {
+            defer { isExportingPDF = false }
+            do {
+                let targetPref: MathBackendPreference = switch report.backend {
+                case .sympy: .sympy
+                case .wolfram: .wolfram
+                case nil: .current
+                }
+                let pdf = try await Engine(backend: targetPref, glossary: nil).exportPlotPDF(report)
+                ExportHelpers.saveData(pdf, suggestedName: "quod-plot.pdf", contentType: .pdf)
+            } catch {
+                let alert = NSAlert(error: error)
+                alert.runModal()
+            }
+        }
+    }
+}
+
+private struct PlotContextRow: View {
+    @ObservedObject var model: PlotModel
+    let item: ContextItem
+    @State private var isOpen = false
+
+    var body: some View {
+        let formula = FormulaView(tex: item.latex, size: 14).fixedSize(horizontal: false, vertical: true)
+        let marks = HStack(spacing: 6) {
+            GroundingBadge(grounding: item.grounding, unfound: ("Not in Paper", "The model added this"), quote: item.quote, paper: model.previewPaper)
+            if !item.grounding.isGrounded {
+                Button("Confirm") { model.confirmContext(item.id) }
+                    .controlSize(.mini)
+                    .help("Mark this assumption as confirmed by you and remember it for this paper")
+            }
+            Button { isOpen.toggle() } label: { Image(systemName: "pencil") }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Edit")
+                .help("Edit what Wolfram is given")
+        }
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Toggle("Use this", isOn: Binding(get: { item.isEnabled }, set: { on in change { $0.isEnabled = on } }))
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+            VStack(alignment: .leading, spacing: 4) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { formula; Spacer(minLength: 0); marks }
+                    VStack(alignment: .leading, spacing: 4) { HStack { Spacer(minLength: 0); marks }; formula }
+                }
+                if isOpen {
+                    TextField("Wolfram", text: Binding(get: { item.wolfram }, set: { value in
+                        if value != item.wolfram {
+                            change {
+                                $0.wolfram = value
+                                $0.latex = Self.typed(value, for: $0)
+                                $0.grounding = .user
+                            }
+                        }
+                    }), axis: .vertical)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { model.redraw() }
+                }
+            }
+        }
+        .opacity(item.isEnabled ? 1 : 0.5)
+    }
+
+    private static func typed(_ code: String, for item: ContextItem) -> String {
+        let plain = code.replacingOccurrences(of: "\\", with: "").replacingOccurrences(of: "{", with: "\\{").replacingOccurrences(of: "}", with: "\\}")
+        return item.kind == .definition ? "\\text{\(item.symbol.replacingOccurrences(of: "\\", with: "")) = \(plain)}" : "\\text{\(plain)}"
+    }
+
+    private func change(_ edit: @escaping (inout ContextItem) -> Void) {
+        model.edit { plan in
+            if let index = plan.context.firstIndex(where: { $0.id == item.id }) {
+                edit(&plan.context[index])
+            }
+        }
     }
 }

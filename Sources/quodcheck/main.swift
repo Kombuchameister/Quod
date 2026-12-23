@@ -39,8 +39,15 @@ guard arguments.count >= 4, let paper = Paper(file: URL(fileURLWithPath: argumen
 let part = arguments[3].split(separator: ",").compactMap { Double($0) }
 let (width, height) = (Double(image.width), Double(image.height))
 let box = CGRect(x: part[0] * width, y: part[1] * height, width: part[2] * width, height: part[3] * height)
+let backendEnv = ProcessInfo.processInfo.environment["QUOD_BACKEND"]?.lowercased()
+let backendPref: MathBackendPreference = switch backendEnv {
+case "wolfram": .wolfram
+case "sympy": .sympy
+case "auto", "automatic": .automatic
+default: .current
+}
 let engine = Engine(provider: arguments.count > 4 ? ModelProvider(rawValue: arguments[4]) ?? .current : .current, model: arguments.count > 5 ? arguments[5] : nil,
-                    effort: ProcessInfo.processInfo.environment["QUOD_EFFORT"])
+                    effort: ProcessInfo.processInfo.environment["QUOD_EFFORT"], backend: backendPref)
 let begun = Date()
 do {
     let alone = ProcessInfo.processInfo.environment["QUOD_SELECTION_ONLY"] != nil

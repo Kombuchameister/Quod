@@ -162,12 +162,13 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
       Reverse@SortBy[names, StringLength[First[#]] &]], body}];
   shownText[held_Hold] := StringTake[Replace[named[held], Hold[x_] :> ToString[Unevaluated[x], InputForm]], UpTo[6000]];
   checkOne[held_Hold, tolerance_, equationIn_Hold : Hold[]] := Module[
-    {solved = None, worked = None, name, found, solving, goal, told = None, written, verdict, statement = "", decided = "", asked = False, eliminated = {}, plainAnswer, failsAt, proved, refuted, safely, side, numL, numR, rough, counted, answer, isEquation, full, start = AbsoluteTime[], sides, lhs, rhs, diff, zero, simp, own, vars, implied, reals, ints, negOnly, posOnly,
-      signed, open, draw, compare, sample, allowedQ, point, under, bad = None, okPos = 0, okSigned = 0, okReal = 0, okComplex = 0, claim, result},
+    {solved = None, worked = None, name, found, solving, goal, told = None, written, verdict, statement = "", decided = "", evalExpr = "", evalOut = "", asked = False, eliminated = {}, plainAnswer, failsAt, proved, refuted, safely, side, numL, numR, rough, counted, answer, isEquation, full, start = AbsoluteTime[], sides, lhs, rhs, diff, zero, simp, own, vars, implied, reals, ints, negOnly, posOnly,
+      signed, open, draw, compare, sample, allowedQ, point, diagnose, under, bad = None, okPos = 0, okSigned = 0, okReal = 0, okComplex = 0, claim, result},
     isEquation = Length[held] == 2;
     full = substitute[exact[held]];
     plainAnswer[tag_, extra_] := Join[<|"tag" -> tag,
       "statement" -> statement, "decided" -> decided, "asWritten" -> asked,
+      "evaluated" -> evalExpr, "evaluatedResult" -> evalOut,
       "readLeft" -> tex[HoldForm @@ held[[{1}]]], "readRight" -> If[isEquation, tex[HoldForm @@ held[[{2}]]], ""],
       "usedLeft" -> If[ValueQ[lhs], text[lhs], ""], "usedRight" -> If[ValueQ[rhs], text[rhs], ""],
       "givenTeX" -> Table[tex[Extract[equationIn, i, HoldForm]], {i, Length[equationIn]}], "solvedTeX" -> If[solved === None, "", tex[solved]],
@@ -225,7 +226,9 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
       With[{solution = solved}, full = full /. Hold[_, r_] :> Hold[solution, r]]];
     If[! isEquation,
       claim = ReleaseHold[full];
+      evalExpr = With[{c = claim, a = assum}, text[If[a === True, HoldForm[FullSimplify[c]], HoldForm[FullSimplify[c, a]]]]];
       simp = Quiet@within[FullSimplify[claim, assum], 6, $Aborted];
+      evalOut = If[simp === $Aborted, "$Aborted", text[simp]];
       Return[Which[TrueQ[simp], proved[], simp === False, refuted[], True, answer["INCONCLUSIVE"]], Module]];
     (* Both sides written alike say nothing about the step. *)
     If[held[[{1}]] === held[[{2}]], Return[answer["SAME_TEXT"], Module]];
@@ -245,7 +248,9 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
     diff = Flatten[{lhs - rhs}];
     zero = And @@ Thread[diff == 0];
     If[tolerance === None,
+      evalExpr = With[{z = zero, a = assum}, text[If[a === True, HoldForm[FullSimplify[z]], HoldForm[FullSimplify[z, a]]]]];
       simp = Quiet@within[FullSimplify[zero, assum], 6, $Aborted];
+      evalOut = Which[simp === $Aborted, "$Aborted (tested numerically)", True, text[simp]];
       If[TrueQ[simp], Return[proved[], Module]];
       If[MatchQ[simp, ConditionalExpression[True, _]],
         Return[answer["HOLDS_IF", <|"condition" -> text[Last[simp]], "conditionTeX" -> tex[Last[simp]]|>], Module]]];
@@ -304,16 +309,39 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
       count];
     point[] := <|"at" -> If[own === {}, "", StringRiffle[text /@ Select[bad[[1]], MemberQ[own, First[#]] &], ", "]],
       "leftValue" -> text[bad[[3]]], "rightValue" -> text[bad[[4]]]|>;
+    diagnose[] := If[rough || ListQ[lhs] || ListQ[rhs] || ! ValueQ[lhs] || ! ValueQ[rhs], <||>,
+      within[Module[{ratio, delta, r0, candidates, hit, extra, tries, pts, ok},
+        ratio = Quiet@within[FullSimplify[lhs/rhs, assum], 1.2, $Aborted];
+        If[ratio =!= $Aborted && ratio =!= 0 && ratio =!= 1 && FreeQ[ratio, Alternatives @@ own] && TrueQ[NumericQ[ratio]],
+          Return[<|"relation" -> "ratio", "factor" -> text[ratio], "factorTeX" -> tex[ratio]|>, Module]];
+        delta = Quiet@within[FullSimplify[lhs - rhs, assum], 1.0, $Aborted];
+        If[delta =!= $Aborted && delta =!= 0 && FreeQ[delta, Alternatives @@ own] && TrueQ[NumericQ[delta]],
+          Return[<|"relation" -> "offset", "offset" -> text[delta], "offsetTeX" -> tex[delta]|>, Module]];
+        If[TrueQ[NumericQ[bad[[3]]] && NumericQ[bad[[4]]] && bad[[3]] != 0 && bad[[4]] != 0],
+          r0 = N[bad[[3]]/bad[[4]]];
+          candidates = {-1, 2, -2, 1/2, -1/2, 4, 1/4, Pi, -Pi, 1/Pi, 2 Pi, -2 Pi, 1/(2 Pi), I, -I};
+          hit = SelectFirst[candidates, TrueQ[Abs[r0 - N[#]] <= 10^-7 Max[1., Abs[N[#]]]] &, None];
+          If[hit =!= None,
+            extra = 0; tries = 0; ok = True;
+            While[extra < 2 && tries < 20 && ok,
+              tries++;
+              pts = (# -> draw[#, {}, {}]) & /@ vars;
+              If[allowedQ[pts],
+                With[{ev = Quiet[{N[lhs /. pts], N[rhs /. pts]}]},
+                  If[AllTrue[ev, NumericQ] && ev[[2]] != 0,
+                    If[TrueQ[Abs[ev[[1]]/ev[[2]] - N[hit]] <= 10^-6 Max[1., Abs[N[hit]]]], extra++, ok = False]]]]];
+            If[ok && extra >= 2, Return[<|"relation" -> "ratio", "factor" -> text[hit], "factorTeX" -> tex[hit]|>, Module]]]];
+        <||>], 2, <||>]];
     under[conds_] := With[{proved = SelectFirst[conds, TrueQ[Quiet@within[FullSimplify[zero, assum && #], 2, False]] &, None]},
       With[{shown = If[proved === None, Last[conds], proved]},
         <|"condition" -> text[shown], "conditionTeX" -> tex[shown], "conditionProved" -> (proved =!= None)|>]];
     (* 1. Positive values, unless an assumption makes a symbol negative. *)
     okPos = sample[{}, {}];
-    If[bad =!= None, Return[answer["COUNTEREXAMPLE", point[]], Module]];
+    If[bad =!= None, Return[answer["COUNTEREXAMPLE", Join[point[], diagnose[]]], Module]];
     (* 2. Both signs, for symbols stated to be real: a mismatch there breaks what the step claims. *)
     If[signed =!= {}, okSigned = sample[signed, {}]];
     If[bad =!= None, Return[answer["COUNTEREXAMPLE",
-      Join[point[], If[okPos == 0, <||>, under[{And @@ (# >= 0 & /@ bad[[2]]), And @@ (# > 0 & /@ bad[[2]])}]]]], Module]];
+      Join[point[], diagnose[], If[okPos == 0, <||>, under[{And @@ (# >= 0 & /@ bad[[2]]), And @@ (# > 0 & /@ bad[[2]])}]]]], Module]];
     (* 3. Negative, then complex values for symbols with no domain stated: a mismatch means that an assumption is missing. *)
     If[open =!= {}, okReal = sample[Join[open, signed], {}]];
     If[bad =!= None, Return[If[okPos + okSigned == 0, answer["COUNTEREXAMPLE", point[]],
