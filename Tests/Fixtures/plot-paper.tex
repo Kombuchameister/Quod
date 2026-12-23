@@ -1,0 +1,114 @@
+% A made-up paper for trying the plot feature (⌃⌥P): one formula for each kind of picture Quod can draw.
+% pdflatex plot-paper.tex                                              -> the same pages without the expected plots
+% pdflatex -jobname=plot-test-with-answers "\def\answers{1}\input{plot-paper}"  -> with them
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb,xcolor}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\pagestyle{plain}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+
+% The expected plot, under its formula. Without \answers it takes the same room but shows nothing,
+% so that the model that reads the paper can't read the answer too.
+\newcommand{\expect}[3]{%
+  \par\vspace{1pt}%
+  \ifdefined\answers
+    \fcolorbox{black!25}{black!5}{\parbox{\dimexpr\linewidth-2\fboxsep-2\fboxrule}{\footnotesize\sffamily
+      \textbf{Test #1 \textperiodcentered\ expected: #2.} #3}}%
+  \else
+    \phantom{\fbox{\parbox{\dimexpr\linewidth-2\fboxsep-2\fboxrule}{\footnotesize\sffamily
+      \textbf{Test #1 \textperiodcentered\ expected: #2.} #3}}}%
+  \fi
+  \par\vspace{6pt}}
+
+\title{\vspace{-1.6cm}Notes on a few model systems\\[2pt]\large A made-up paper for testing plots}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-1.2cm}
+
+\section{Driven oscillator}
+A particle of mass $m>0$ in a trap has natural frequency $\omega_0>0$ and damping rate $\gamma>0$. In all numerical examples of
+this section we take $m=1$, $\omega_0=2$ and $\gamma=0.3$. Its linear response to a drive of real frequency $\omega$ is
+\[\chi(\omega)=\frac{1}{m}\,\frac{1}{\omega_0^2-\omega^2-i\gamma\omega}.\]
+\expect{1}{line plot}{$\mathrm{Re}\,\chi$ and $\mathrm{Im}\,\chi$ against $\omega$, resonance near $\omega=2$. The values of $m$, $\omega_0$ and $\gamma$ should be marked as coming from page 1, not ``Chosen''.}
+
+How strongly the oscillator answers depends on both the drive and the damping, through
+\[R(\omega,\gamma)=\frac{1}{\sqrt{(\omega_0^2-\omega^2)^2+\gamma^2\omega^2}}.\]
+\expect{2}{3D surface (a contour or density plot would also be fair)}{$R$ over the $(\omega,\gamma)$ plane: a ridge near $\omega=\omega_0$ that grows sharp as $\gamma\to0$.}
+
+\section{Statistics and radiation}
+We set $\hbar=k_B=c=1$. Fermions at temperature $T>0$ and chemical potential $\mu=1$ occupy a level of energy $\varepsilon$ with probability
+\[f(\varepsilon)=\frac{1}{e^{(\varepsilon-\mu)/T}+1}.\]
+The step is sharp when cold, $T=0.02$, and smeared out when warm, $T=0.1$ or $T=0.5$.
+\expect{3}{line plot with several curves}{$f$ against $\varepsilon$, one curve for each of $T=0.02,\,0.1,\,0.5$, all crossing $1/2$ at $\varepsilon=\mu$.}
+
+The spectrum of thermal radiation at $T=1$, followed over five decades in frequency from $\nu=10^{-3}$, is
+\[u(\nu)=\frac{\nu^3}{e^{\nu/T}-1}.\]
+\expect{4}{line plot with logarithmic axes}{A straight rise $\propto\nu^2$ at small $\nu$ and a steep cut-off at large $\nu$.}
+
+Above its ordering temperature $T_c=2$, and also below it, the mean-field susceptibility with $C=1$ reads
+\[\chi_m(T)=\frac{C}{\left|T-T_c\right|}.\]
+\expect{5}{line plot}{A divergence at $T=2$, cut off at the top and not joined across.}
+
+\section{Orbits}
+Two perpendicular oscillations of amplitudes $A=B=1$ combine to the motion
+\[x(t)=A\sin 3t,\qquad y(t)=B\sin 2t.\]
+\expect{6}{path in the plane}{A closed Lissajous figure in $(x,y)$, not $x$ and $y$ separately against $t$.}
+
+A charge in a uniform magnetic field, with gyration radius $R=1$, cyclotron frequency $\omega_c=2\pi$ and drift speed $v_z=0.3$, follows
+\[\mathbf r(t)=\bigl(R\cos\omega_c t,\;R\sin\omega_c t,\;v_z t\bigr).\]
+\expect{7}{path in 3D}{A helix rising along $z$.}
+
+Behind a straight edge the diffracted amplitude is described by the pair
+\[C(s)=\int_0^s\cos\frac{\pi u^2}{2}\,du,\qquad S(s)=\int_0^s\sin\frac{\pi u^2}{2}\,du,\]
+and the point $(C(s),S(s))$ is followed as $s$ runs over both signs.
+\expect{8}{path in the plane}{The Cornu spiral, winding into $\pm(1/2,1/2)$.}
+
+\section{A square lattice}
+Electrons hop with amplitude $J=1$ on a square lattice of spacing $a=1$. Their band over the first Brillouin zone is
+\[E(k_x,k_y)=-2J\left(\cos k_x a+\cos k_y a\right).\]
+\expect{9}{3D surface or contour plot}{$E$ over $-\pi/a<k_x,k_y<\pi/a$: a minimum at the centre, maxima at the corners.}
+
+At chemical potential $\mu_F=-1.5$ the occupied states are bounded by
+\[-2J\left(\cos k_x a+\cos k_y a\right)=\mu_F.\]
+\expect{10}{implicit curve}{One closed, rounded Fermi line about $\mathbf k=0$.}
+
+\section{Fields and potentials}
+A two-component order parameter $(\phi_1,\phi_2)$ has, with $\mu^2=1$ and $\lambda=1$, the potential
+\[V(\phi_1,\phi_2)=-\frac{\mu^2}{2}\left(\phi_1^2+\phi_2^2\right)+\frac{\lambda}{4}\left(\phi_1^2+\phi_2^2\right)^2.\]
+\expect{11}{3D surface}{The ``Mexican hat'': a bump at the origin inside a circular valley of radius 1.}
+
+\newpage
+A pendulum of angle $\theta$ and momentum $p$ has, in suitable units, the energy
+\[H(\theta,p)=\frac{p^2}{2}-\cos\theta.\]
+\expect{12}{contour plot}{Closed loops about $\theta=0$, a separatrix at $H=1$ and open lines above and below it.}
+
+The same pendulum, damped at rate $\eta=0.2$, moves in the $(\theta,p)$ plane with the velocity
+\[\bigl(\dot\theta,\,\dot p\bigr)=\bigl(p,\;-\sin\theta-\eta p\bigr).\]
+\expect{13}{field lines}{A flow spiralling into $(0,0)$ and saddle points at $\theta=\pm\pi$.}
+
+\section{Waves}
+A free Gaussian packet of initial width $\sigma=1$, with $\hbar=m=1$, spreads with probability density
+\[\rho(x,t)=\frac{1}{\sqrt{\pi}\,\sigma\sqrt{1+t^2/\sigma^4}}\exp\!\left(-\frac{x^2}{\sigma^2\,(1+t^2/\sigma^4)}\right).\]
+\expect{14}{density plot (a 3D surface would also be fair)}{$\rho$ over $(x,t)$, widening and fading as $t$ grows.}
+
+Two point sources at $(\pm d,0)$ with $d=2$ emit waves of wavenumber $k=5$. With $r_\pm=\sqrt{(x\mp d)^2+y^2}$ the time-averaged intensity is
+\[I(x,y)=\left|e^{ikr_+}+e^{ikr_-}\right|^2.\]
+\expect{15}{density plot}{Hyperbolic interference fringes over $(x,y)$.}
+
+The partial sums of a square wave,
+\[S_N(x)=\frac{4}{\pi}\sum_{n=1}^{N}\frac{\sin\bigl((2n-1)x\bigr)}{2n-1},\]
+are compared for $N=1$, $3$ and $15$.
+\expect{16}{line plot with several curves}{Three curves of $S_N$ against $x$, approaching a square wave with overshoot at the jumps.}
+
+\section{Algebra}
+Position and momentum obey, as operators,
+\[[\hat x,\hat p]=i\hbar.\]
+\expect{17}{no plot}{Nothing here varies, so Quod should say there is nothing to plot rather than invent a picture.}
+
+\end{document}

@@ -1,0 +1,372 @@
+import Foundation
+
+/// Where a definition or assumption comes from, as Quod itself found it, not as the model claims.
+public enum Grounding: Sendable, Hashable, Codable {
+    /// Its quote stands in the paper on this page, counted from 1.
+    case paper(page: Int)
+    /// Its quote was read on screen, but there is no paper to look it up in.
+    case screen
+    /// The user wrote or confirmed it.
+    case user
+    /// The model added it, or gave a quote that isn't in the paper.
+    case notFound
+
+    public var isGrounded: Bool { self != .notFound }
+}
+
+/// Something the check takes as given: a definition to put in, or a condition or relation to assume.
+public struct ContextItem: Sendable, Hashable, Identifiable, Codable {
+    public enum Kind: String, Sendable, Codable { case definition, domain, relation }
+
+    public var id: String
+    public var kind: Kind
+    public var latex: String
+    /// For a definition: the name, its arguments if it is a function, and what it stands for. Else the condition itself.
+    public var symbol: String
+    public var parameters: [String]
+    public var wolfram: String
+    public var quote: String
+    public var grounding: Grounding
+    public var isEnabled = true
+    /// The formula being tested, where it is a function that goes into the equations. It is never listed as given.
+    public var isClaim = false
+
+    public init(id: String, kind: Kind, latex: String, symbol: String = "", parameters: [String] = [], wolfram: String,
+                quote: String = "", grounding: Grounding, isEnabled: Bool = true) {
+        (self.id, self.kind, self.latex, self.symbol, self.parameters) = (id, kind, latex, symbol, parameters)
+        (self.wolfram, self.quote, self.grounding, self.isEnabled) = (wolfram, quote, grounding, isEnabled)
+    }
+
+    /// As it goes into the script.
+    public var code: String {
+        guard kind == .definition else { return wolfram }
+        // E_n written as a function of n: its index already stands in the name.
+        if parameters.count == 1, symbol.hasPrefix("Subscript["), symbol.dropLast().split(separator: ",").last?.trimmingCharacters(in: .whitespaces) == parameters[0] {
+            return "\(symbol) :> (\(wolfram))"
+        }
+        return parameters.isEmpty ? "\(symbol) :> (\(wolfram))" : "\(symbol) :> Function[{\(parameters.joined(separator: ", "))}, \(wolfram)]"
+    }
+}
+
+/// One claim to check: that two expressions are equal, or that a statement holds.
+public struct PlannedStep: Sendable, Hashable, Identifiable, Codable {
+    public var id: Int
+    public var operation: String
+    public var left: String
+    public var right: String
+    /// A statement such as an inequality, when it isn't an equation.
+    public var claim: String?
+    /// The context the step needs, by id.
+    public var uses: [String]
+    public var isApproximation: Bool
+    /// How far apart, relative to their size, two rounded numbers may be.
+    public var tolerance: Double?
+    public var note: String
+    /// The ids of the equations in the context that the step is checked with, any number of them. With a name on the left and a
+    /// formula on the right, Wolfram solves them for the name; with neither, they must hold with the definitions put in.
+    public var equations: [String] = []
+
+    public init(id: Int, operation: String = "", left: String, right: String, claim: String? = nil,
+                uses: [String] = [], isApproximation: Bool = false, tolerance: Double? = nil, note: String = "") {
+        (self.id, self.operation, self.left, self.right) = (id, operation, left, right)
+        (self.claim, self.uses, self.isApproximation, self.tolerance, self.note) = (claim, uses, isApproximation, tolerance, note)
+    }
+
+    /// As it goes into the script. The equation comes from the context, so what runs is what is listed there.
+    func code(_ context: [ContextItem]) -> String {
+        let number = tolerance.map { String(format: "%.12f", $0) } ?? "None"
+        if !equations.isEmpty {
+            let used = equations.compactMap { id in context.first { $0.id == id && $0.isEnabled }?.code }
+            guard used.count == equations.count else { return "{Hold[anEquationIsSwitchedOff], None}" }
+            let list = used.joined(separator: ", ")
+            return left.isEmpty || right.isEmpty ? "{Hold[\(used.joined(separator: " && "))], None, Hold[\(list)]}" : "{Hold[\(left), \(right)], \(number), Hold[\(list)]}"
+        }
+        if let claim { return "{Hold[\(claim)], None}" }
+        return "{Hold[\(left), \(right)], \(number)}"
+    }
+}
+
+/// A symbol whose meaning the model couldn't find.
+public struct MissingContext: Sendable, Hashable, Codable {
+    public var latex: String
+    public var wolfram: String
+    public var why: String
+}
+
+public enum Verdict: String, Sendable, Codable, CaseIterable {
+    case wrong, needsContext, conditional, unchecked, approximate, numeric, byDefinition, verified, definition
+
+    public var title: String {
+        switch self {
+        case .verified: "Verified"
+        case .byDefinition: "True by Definition"
+        case .definition: "Only a Definition"
+        case .numeric: "Numerically Consistent"
+        case .approximate: "Holds as an Approximation"
+        case .conditional: "Conditional"
+        case .needsContext: "Missing Context"
+        case .unchecked: "Couldn't Check"
+        case .wrong: "Doesn't Hold"
+        }
+    }
+}
+
+public struct StepResult: Sendable, Hashable, Identifiable, Codable {
+    public var step: PlannedStep
+    public var verdict: Verdict
+    /// What Wolfram found, in words.
+    public var finding: String
+    /// The two sides as Wolfram read them, set as maths again by Wolfram.
+    public var readLeft = ""
+    public var readRight = ""
+    /// The two sides after the definitions were put in, which is what was compared.
+    public var usedLeft = ""
+    public var usedRight = ""
+    /// Wolfram's working with an equation: the equation with the definitions put in, and what solving it gave.
+    public var worked = ""
+    public var solved = ""
+    /// The true-or-false statement Wolfram was asked, and what it answered: "True", "False" or "Undecided".
+    public var statement = ""
+    public var decided = ""
+    /// Whether the statement is the listed lines as they are, or has the definitions already put in.
+    public var asWritten = false
+    public var id: Int { step.id }
+}
+
+public enum Checker {
+    /// A statement with a line for each part: the same expression, only spaced out to be read.
+    public static func laidOut(_ statement: String) -> String {
+        var out = "", heads: [String] = [], word = ""
+        var characters = Substring(statement)
+        func newLine(_ depth: Int) { out += "\n" + String(repeating: "  ", count: depth) }
+        while let character = characters.first {
+            characters.removeFirst()
+            out.append(character)
+            switch character {
+            case "[": heads.append(word); word = ""
+            case "{", "(": heads.append(""); word = ""
+            case "]", "}", ")": _ = heads.popLast(); word = ""
+            case "," where heads.last == "With" || heads.last == "ForAll" || heads.last == "Resolve":
+                characters = characters.drop { $0 == " " }
+                newLine(heads.count)
+                word = ""
+            case "&" where characters.first == "&" && heads.last == "ForAll":
+                out.append(characters.removeFirst())
+                characters = characters.drop { $0 == " " }
+                newLine(heads.count)
+                word = ""
+            default: word = character.isLetter ? word + String(character) : ""
+            }
+        }
+        return out
+    }
+
+    /// The script for these steps under this context. It is both what runs and what the window shows.
+    public static func script(steps: [PlannedStep], context: [ContextItem]) throws -> String {
+        let core = try String(contentsOf: WolframRunner.resource("check.wl"), encoding: .utf8)
+        return core.trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n" + call(steps: steps, context: context)
+    }
+
+    /// The part of the script that differs from check to check.
+    public static func call(steps: [PlannedStep], context: [ContextItem]) -> String {
+        let used = context.filter(\.isEnabled)
+        let definitions = used.filter { $0.kind == .definition }.map(\.code).joined(separator: ",\n    ")
+        let assumptions = assumed(steps, used).map(\.code).joined(separator: ",\n    ")
+        return """
+        quodCheck[
+          Hold[\(definitions)],
+          Hold[\(assumptions)],
+          {\(steps.map { $0.code(context) }.joined(separator: ",\n    "))}
+        ]
+        """
+    }
+
+    /// The assumptions proper. An equation that a step is checked with goes into that step instead.
+    static func assumed(_ steps: [PlannedStep], _ used: [ContextItem]) -> [ContextItem] {
+        let equations = Set(steps.flatMap(\.equations))
+        return used.filter { $0.kind != .definition && !equations.contains($0.id) }
+    }
+
+    public static func run(steps: [PlannedStep], context: [ContextItem], missing: [MissingContext],
+                           with runner: WolframRunner) async throws -> (results: [StepResult], answer: WolframRunner.Answer?, shown: [String: String]) {
+        let checkable = steps.filter { $0.claim != nil || (!$0.left.isEmpty && !$0.right.isEmpty) || !$0.equations.isEmpty }
+        guard !checkable.isEmpty else { return (steps.map { StepResult(step: $0, verdict: .unchecked, finding: $0.note) }, nil, [:]) }
+        let enabled = context.filter(\.isEnabled)
+        let grounded = enabled.filter(\.grounding.isGrounded)
+        // What rests on something that isn't in the paper is only conditional, unless it holds without that too.
+        async let less = grounded.count < enabled.count ? runner.run(script(steps: checkable, context: grounded)) : nil
+        let answer = try await runner.run(script(steps: checkable, context: enabled))
+        let all = try parse(answer.text, count: checkable.count)
+        let without = try await less.map { try parse($0.text, count: checkable.count) }
+        // Each definition and assumption as Wolfram read it, found again by the code that was sent.
+        var shown: [String: String] = [:]
+        for (items, key) in [(enabled.filter { $0.kind == .definition }, "defsTeX"), (assumed(checkable, enabled), "assumTeX")] {
+            for (item, tex) in zip(items, all[0][key]?.arrayValue ?? []) { shown[item.code] = tex.text.map(tidy) }
+        }
+        var results: [Int: StepResult] = [:]
+        for (index, step) in checkable.enumerated() {
+            for (id, tex) in zip(step.equations, all[index]["givenTeX"]?.arrayValue ?? []) {
+                if let equation = enabled.first(where: { $0.id == id }), let read = tex.text { shown[equation.code] = tidy(read) }
+            }
+            results[step.id] = judge(step, all[index], without: without?[index], context: enabled, missing: missing, shown: shown)
+        }
+        return (steps.map { results[$0.id] ?? StepResult(step: $0, verdict: .unchecked, finding: $0.note.isEmpty ? "There is nothing here Wolfram can check." : $0.note) }, answer, shown)
+    }
+
+    static func parse(_ text: String, count: Int) throws -> [JSONValue] {
+        guard let list = try? JSONValue.parse(Data(text.utf8)).arrayValue, list.count == count else {
+            throw QuodError("Wolfram's answer couldn't be read.")
+        }
+        return list
+    }
+
+    static let passing: Set<String> = ["VERIFIED", "NUMERIC_OK", "BY_DEFINITION", "BY_ASSUMPTION"]
+
+    static func judge(_ step: PlannedStep, _ answer: JSONValue, without: JSONValue?, context: [ContextItem], missing: [MissingContext],
+                      shown: [String: String] = [:]) -> StepResult {
+        func text(_ key: String) -> String { answer[key]?.stringValue ?? "" }
+        var tag = text("tag")
+        var result = StepResult(step: step, verdict: .unchecked, finding: "", readLeft: tidy(text("readLeft")), readRight: tidy(text("readRight")),
+                                usedLeft: text("usedLeft"), usedRight: text("usedRight"),
+                                worked: step.equations.isEmpty ? "" : tidy(text("workedTeX")), solved: tidy(text("solvedTeX")),
+                                statement: text("statement"), decided: text("decided"), asWritten: answer["asWritten"]?.boolValue ?? false)
+        var rests: [ContextItem] = []
+        if passing.contains(tag), let other = without?["tag"]?.stringValue {
+            if passing.contains(other) { tag = other } else {
+                let used = context.filter { !$0.grounding.isGrounded }
+                let named = used.filter { step.uses.contains($0.id) || step.equations.contains($0.id) }
+                rests = named.isEmpty ? used : named
+            }
+        }
+        let point = text("at").isEmpty ? "" : "At \(shortened(text("at"))): "
+        let values = "\(point)left side = \(shortened(text("leftValue"))), right side = \(shortened(text("rightValue")))."
+        switch tag {
+        case "VERIFIED":
+            (result.verdict, result.finding) = (.verified, result.decided == "True" ? "Wolfram returned True." : "Proved symbolically.")
+        case "FAILS_AT":
+            result.verdict = .conditional
+            result.finding = text("conditionTeX").isEmpty
+                ? "Solving gives the same formula, but it fails at special values that Wolfram couldn't name."
+                : "It holds for $\(text("conditionTeX"))$, which the context doesn't state. Elsewhere the equations don't fix the quantity."
+        case "BY_DEFINITION":
+            (result.verdict, result.finding) = (.byDefinition, "Both sides are the same once the definitions are put in, so this restates a definition.")
+        case "BY_ASSUMPTION":
+            (result.verdict, result.finding) = (.byDefinition, "This is itself one of the relations taken as given, so nothing was tested.")
+        case "NUMERIC_OK":
+            let only = text("only").isEmpty ? "" : " Only \(text("only")) values could be evaluated."
+            let points = answer["points"]?.intValue ?? 1
+            if step.tolerance != nil {
+                (result.verdict, result.finding) = (.approximate, "The numbers agree within the rounding allowed.")
+            } else {
+                (result.verdict, result.finding) = (.numeric, "Agrees at \(points) test point\(points == 1 ? "" : "s"), but wasn't proved.\(only)")
+            }
+        case "CONDITIONAL", "HOLDS_IF":
+            result.verdict = .conditional
+            let proved = answer["conditionProved"]?.boolValue ?? true
+            result.finding = "\(proved ? "Holds" : "Held at the test points") for $\(text("conditionTeX"))$, which the context doesn't state."
+            if tag == "CONDITIONAL" { result.finding += " Otherwise it can fail. \(values)" }
+        case "COUNTEREXAMPLE":
+            result.verdict = .wrong
+            result.finding = "The two sides differ. \(values)"
+            if !text("conditionTeX").isEmpty { result.finding += " It does hold for $\(text("conditionTeX"))$, but the stated assumptions allow other values." }
+        case "FALSE":
+            (result.verdict, result.finding) = (.wrong, "Wolfram proved that this doesn't hold.")
+        case "CONTRADICTORY":
+            result.finding = "The assumptions contradict each other, so anything would pass. Nothing was checked."
+        case "UNSOLVED" where result.decided == "False":
+            result.finding = "Wolfram couldn't solve the equations to show why."
+        case "UNSURE_ASSUMPTIONS":
+            (result.verdict, result.finding) = (.conditional, "Follows from the assumptions, but Wolfram couldn't confirm that they can all hold at once. If they can't, anything would pass.")
+        case "CIRCULAR":
+            result.finding = "The definitions refer to each other in a circle. Nothing was checked."
+        case "SAME_TEXT":
+            result.finding = "The model wrote the same expression for both sides, so nothing was tested."
+        case "OUT_OF_TIME":
+            result.finding = "The steps before it used up the time for one check. Select this step by itself."
+        case "TIMEOUT":
+            result.finding = "Wolfram couldn't evaluate the two sides in time."
+        case "UNDEFINED":
+            result.finding = "One side has no finite value in Wolfram, for example because an integral diverges."
+        case "SHAPES":
+            result.finding = "The two sides have different dimensions."
+        case "UNSOLVED":
+            result.finding = "Wolfram couldn't solve the equations for the quantity, so nothing was tested."
+        default:
+            result.finding = "Wolfram could neither prove this nor test it with numbers."
+        }
+        if step.isApproximation, [.verified, .numeric, .byDefinition].contains(result.verdict) {
+            result.verdict = .approximate
+            result.finding = "Follows to the order kept. " + result.finding
+        }
+        if !rests.isEmpty {
+            result.verdict = .conditional
+            result.finding += step.equations.isEmpty
+                ? " It relies on " + rests.map { "$\(shown[$0.code] ?? $0.latex)$" }.joined(separator: ", ") + ", which Quod didn't find in the paper."
+                : " It relies on what is marked Not in Paper."
+        }
+        if !step.equations.isEmpty {
+            let equations = context.filter { step.equations.contains($0.id) }
+            if equations.count < step.equations.count { result.finding = "An equation this step is checked with is switched off." }
+            else if !step.left.isEmpty, result.verdict == .wrong { result.finding = "Solving the equations gives something else. " + result.finding }
+            if equations.count == step.equations.count {
+                if result.decided == "False" { result.finding = "Wolfram returned False. " + result.finding }
+                if result.decided == "Undecided" { result.finding += " Wolfram couldn't decide the true-or-false statement itself." }
+            }
+            // A failure against equations that aren't the paper's says nothing final about the paper.
+            if result.verdict == .wrong, !equations.allSatisfy(\.grounding.isGrounded) {
+                result.finding += " The paper doesn't state every equation used, so it may use other conventions or a condition it doesn't spell out."
+                result.verdict = .needsContext
+            }
+            return result
+        }
+        // A name on the left that means nothing elsewhere is given its meaning here, as in "Z = ...".
+        if result.verdict == .wrong, isName(step.left), !mentions(step.left, in: step.right), !context.contains(where: { mentions(step.left, in: $0.code) }) {
+            result.verdict = .byDefinition
+            result.finding = "Quod found nothing else that says what \(result.readLeft.isEmpty ? step.left : "$\(result.readLeft)$") is, so it took this as the definition. Nothing was tested."
+        }
+        if result.verdict == .wrong {
+            let expression = result.usedLeft + " " + result.usedRight + " " + step.left + " " + step.right
+            let unknown = missing.filter { !$0.wolfram.isEmpty && mentions($0.wolfram, in: expression) }
+            if !unknown.isEmpty {
+                result.verdict = .needsContext
+                result.finding = "It doesn't hold as it stands, but the meaning of " + unknown.map { "$\($0.latex)$" }.joined(separator: ", ")
+                    + " wasn't found, so that may be why. " + unknown.map(\.why).filter { !$0.isEmpty }.joined(separator: " ")
+            }
+        }
+        return result
+    }
+
+    static func isName(_ code: String) -> Bool {
+        code.trimmingCharacters(in: .whitespaces).range(of: #"^(\\\[\w+\]|[A-Za-z][A-Za-z0-9]*|Subscript\[[^\[\]]*(\\\[\w+\])?[^\[\]]*\])$"#, options: .regularExpression) != nil
+    }
+
+    /// Whether `symbol` stands in `code` as a name of its own, not as part of a longer one.
+    static func mentions(_ symbol: String, in code: String) -> Bool {
+        let pieces = symbol.split(separator: " ").joined().map { character in
+            character.isLetter || character.isNumber ? String(character) : "\\s*" + NSRegularExpression.escapedPattern(for: String(character)) + "\\s*"
+        }
+        return !symbol.isEmpty && code.range(of: "(?<![\\p{L}\\p{N}$])" + pieces.joined() + "(?![\\p{L}\\p{N}$])", options: .regularExpression) != nil
+    }
+
+    /// Long decimals cut to six figures, for reading.
+    static func shortened(_ text: String) -> String {
+        let expression = try! NSRegularExpression(pattern: #"\d+\.\d{6,}"#)
+        var result = text
+        for match in expression.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            guard let range = Range(match.range, in: result), let value = Double(result[range]) else { continue }
+            result.replaceSubrange(range, with: String(format: "%.6g", value))
+        }
+        return result.replacingOccurrences(of: " -> ", with: " = ").replacingOccurrences(of: "*^", with: "e")
+    }
+
+    /// Wolfram's TeX with its odd way of writing numbers such as 6.6*^-34 put right.
+    static func tidy(_ tex: String) -> String {
+        tex.replacingOccurrences(of: #"\\text\{([\d.]+)\$\\grave\{ \}\$\*\$\{\}\^\{\\wedge\}\$(-?\d+)\}"#, with: #"$1 \\times 10^{$2}"#, options: .regularExpression)
+            .replacingOccurrences(of: #"(\d)\.(?=\s|\\|$)"#, with: "$1", options: .regularExpression)
+            // Wolfram takes E and I for its own constants, even where they carry a subscript and are a paper's names.
+            .replacingOccurrences(of: #"(?<![A-Za-z\\])e(?=\s*_)"#, with: "E", options: .regularExpression)
+            .replacingOccurrences(of: #"(?<![A-Za-z\\])i(?=\s*_)"#, with: "I", options: .regularExpression)
+            // The model writes capE, capC, capN, ... to avoid Wolfram's built-in names; show the paper's letter.
+            .replacingOccurrences(of: #"\\text\{cap([A-Z])\}"#, with: "$1", options: .regularExpression)
+    }
+}
