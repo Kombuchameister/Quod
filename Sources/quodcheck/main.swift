@@ -69,6 +69,7 @@ do {
     for result in report.results {
         print("  \(result.id). \(result.verdict.title): \(result.step.claim ?? "\(result.step.left)  ==  \(result.step.right)")\n     \(result.finding)")
         if !result.statement.isEmpty { print("     \(Checker.laidOut(result.statement))  ->  \(result.decided)\(result.asWritten ? " (as written)" : "")") }
+        for item in result.evidence ?? [] { print("     \(item.label): \(Checker.laidOut(item.code))  ->  \(item.returned)") }
         if !result.step.equations.isEmpty { print("     equations: \(result.step.equations)\n     with definitions: \(result.worked)\n     solved: \(result.solved)") }
     }
     for limit in report.limits { print("  limit:", limit) }

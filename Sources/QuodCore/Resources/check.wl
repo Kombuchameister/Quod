@@ -11,7 +11,7 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
   {defs, given, steps, subs, loose, running, atoms, named, isIndexed, indexedHeads, exact, isName, rules, eqRules, substitute, circular, assumParts, scalarAssumParts, matAssumParts, assum, scalarAssum, varsOf, symHead, dummy, domainNames, hidden = {}, stopAt, within, unknownQ, holdTogether, assumState, trusted, oneOf,
    matPredMap, matPredRules, matPredBack, quodMatProp, ncProd, matHeads, opHeads, ncHeads, matrixHeadsAll,
    isMatOrOpAssumQ, checkMatAssumClash, extractMatSpecs, checkNonCommutative, checkMatrix,
-   inert, areaOf, sumOf, productOf, apart, atPoint, sizeOf, tex, text, checkOne, shownDef, results, solveFor, decide, asWritten, shownText,
+   inert, areaOf, sumOf, productOf, apart, atPoint, sizeOf, tex, text, checkOne, shownDef, results, solveFor, decide, asWritten, shownText, bind, worded,
    dimsNamed, madeSizes = {}},
   symHead = Head[Unevaluated[dummy]];
   (* Intercept *MatrixQ predicates while still inside Hold so WL doesn't evaluate HermitianMatrixQ[A] to False. *)
@@ -218,22 +218,15 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
      is substituted or rearranged beforehand, so each listed line stands in it. It asks either whether the conditions imply the claim
      for all values (Resolve), or whether the claim simplifies to True under them (FullSimplify). Gives the statement as text and held,
      or None where it can't be put that way: a decimal or a numerical call, and for Resolve also an unknown function or a transform. *)
-  asWritten[equations_Hold, goals_Hold, asks_] := Module[{listed, fixed, premise, goal, names, bound, levels, evaluated, variables, body, binds, label},
+  asWritten[equations_Hold, goals_Hold, asks_] := Module[{listed, fixed, premise, goal, evaluated, variables, body},
     (* An assumption "name == value" fixes the name as a definition does, so it is bound with them. Left as a condition, it would come
        too late for a derivative of the name, which would then be taken to be 0. *)
     fixed = Hold /@ eqRules[[All, 1]];
     listed = Join[defs, Hold @@ eqRules];
     premise = Join[DeleteCases[given, HoldPattern[Equal[s_, _]] /; MemberQ[fixed, Hold[s]]], equations];
     goal = goals;
-    (* A subscripted name went under a symbol of its own; it is shown as its letters, w0 for Subscript[w, 0]. *)
-    names = Cases[atoms, (sub_Subscript -> fresh_) :> (ToString[fresh] -> StringJoin[ToString /@ (List @@ sub)])];
-    If[! AllTrue[Range[Length[listed]], MatchQ[Extract[listed, {#}, HoldComplete], HoldComplete[(s_ /; Head[Unevaluated[s]] === symHead) :> _]] &] ||
-        ! FreeQ[{listed, premise, goal}, _Real | NIntegrate | NSum | NProduct | N] ||
+    If[! FreeQ[{listed, premise, goal}, _Real | NIntegrate | NSum | NProduct | N] ||
         ! FreeQ[{listed, premise, goal}, e_ /; isIndexed[e]], Return[None, Module]];
-    bound = Table[Extract[listed, {i, 1}], {i, Length[listed]}];
-    levels = Table[1, {Length[listed]}];
-    Do[levels = Table[1 + Max[0, Pick[levels, Table[i =!= j && ! FreeQ[Extract[listed, {i, 2}, HoldComplete], bound[[j]]], {j, Length[bound]}]]],
-      {i, Length[listed]}], {Length[listed]}];
     goal = Replace[goal, Hold[first_, more__] :> Hold[And[first, more]]];
     If[asks === Resolve,
       evaluated = Quiet@within[List @@ (Function[e, e, HoldAll] /@ Nest[# /. List @@ listed &, Join[premise, goals], Length[listed]]), 8, $Aborted];
@@ -252,13 +245,26 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
       Replace[Join[premise, goal], Hold[p_, g_] :> Hold[Assuming[p, FullSimplify[g]]]],
       True,
       Replace[Join[goal, premise], Hold[g_, p_] :> Hold[FullSimplify[g, p]]]];
+    body = bind[listed, body];
+    If[body === None, None, {worded[body], body}]];
+  (* The listed definitions bound by With around a body, outermost those that others use. None where one can't be bound. *)
+  bind[listed_Hold, body_Hold] := Module[{bound, levels, inside = body, binds, label},
+    If[! AllTrue[Range[Length[listed]], MatchQ[Extract[listed, {#}, HoldComplete], HoldComplete[(s_ /; Head[Unevaluated[s]] === symHead) :> _]] &],
+      Return[None, Module]];
+    bound = Table[Extract[listed, {i, 1}], {i, Length[listed]}];
+    levels = Table[1, {Length[listed]}];
+    Do[levels = Table[1 + Max[0, Pick[levels, Table[i =!= j && ! FreeQ[Extract[listed, {i, 2}, HoldComplete], bound[[j]]], {j, Length[bound]}]]],
+      {i, Length[listed]}], {Length[listed]}];
     Do[
       binds = Join @@ Table[Replace[Extract[listed, {i}, HoldComplete], HoldComplete[s_ :> value_] :> Hold[s = value]],
         {i, Flatten[Position[levels, label]]}];
-      body = Replace[Join[binds, body], Hold[b__, inner_] :> Hold[With[{b}, inner]]],
+      inside = Replace[Join[binds, inside], Hold[b__, last_] :> Hold[With[{b}, last]]],
       {label, Max[0, levels], 1, -1}];
-    {StringReplace[StringTake[Replace[body, Hold[x_] :> ToString[Unevaluated[x], InputForm]], UpTo[6000]],
-      Reverse@SortBy[names, StringLength[First[#]] &]], body}];
+    inside];
+  (* A statement as text. A subscripted name went under a symbol of its own; it is shown as its letters, w0 for Subscript[w, 0]. *)
+  worded[body_Hold] := With[{names = Cases[atoms, (sub_Subscript -> fresh_) :> (ToString[fresh] -> StringJoin[ToString /@ (List @@ sub)])]},
+    StringReplace[StringTake[Replace[body, Hold[x_] :> ToString[Unevaluated[x], InputForm]], UpTo[6000]],
+      Reverse@SortBy[names, StringLength[First[#]] &]]];
   shownText[held_Hold] := StringTake[Replace[named[held], Hold[x_] :> ToString[Unevaluated[x], InputForm]], UpTo[6000]];
 
   (* === Engine A: Symbolic Non-Commuting Operator Algebra & Truncated Fock-Space Check === *)
@@ -1264,13 +1270,13 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
       finalOut]];
 
   checkOne[held_Hold, tolerance_, equationIn_Hold : Hold[]] := Module[
-    {solved = None, worked = None, name, found, solving, goal, told = None, written, verdict, statement = "", decided = "", evalExpr = "", evalOut = "", asked = False, eliminated = {}, plainAnswer, plainly, unheld, failsAt, proved, refuted, safely, side, numL, numR, rough, counted, answer, isEquation, full, start = AbsoluteTime[], sides, lhs, rhs, diff, zero, simp, own, vars, implied, reals, ints, negOnly, posOnly,
+    {solved = None, worked = None, name, found, solving, goal, told = None, written, verdict, statement = "", decided = "", evalExpr = "", evalOut = "", asked = False, eliminated = {}, plainAnswer, plainly, unheld, evidence, ran, list, working, conditionProof, qualified, listed = {}, lacking = None, holdsIf = None, failsAt, proved, refuted, safely, side, numL, numR, rough, counted, answer, isEquation, full, start = AbsoluteTime[], sides, lhs, rhs, diff, zero, simp, own, vars, implied, reals, ints, negOnly, posOnly,
       signed, open, draw, compare, sample, allowedQ, farValues, exactly, farPoints, point, diagnose, under, bad = None, okPos = 0, okSigned = 0, okReal = 0, okComplex = 0, claim, result},
     isEquation = Length[held] == 2;
     full = substitute[exact[held]];
     plainAnswer[tag_, extra_] := Join[<|"tag" -> tag,
       "statement" -> statement, "decided" -> decided, "asWritten" -> asked,
-      "evaluated" -> evalExpr, "evaluatedResult" -> evalOut,
+      "evaluated" -> evalExpr, "evaluatedResult" -> evalOut, "evidence" -> listed,
       "readLeft" -> tex[HoldForm @@ held[[{1}]]], "readRight" -> If[isEquation, tex[HoldForm @@ held[[{2}]]], ""],
       "usedLeft" -> If[ValueQ[lhs], text[lhs], ""], "usedRight" -> If[ValueQ[rhs], text[rhs], ""],
       "givenTeX" -> Table[tex[Extract[equationIn, i, HoldForm]], {i, Length[equationIn]}], "solvedTeX" -> If[solved === None, "", tex[solved]],
@@ -1285,7 +1291,61 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
         Quiet@within[If[u === {}, Reduce[broken, r], Reduce[Exists[u, broken], r]], 8, $Aborted]];
       If[region === $Aborted || ! FreeQ[region, Reduce | Exists], Return[<||>, Module]];
       condition = With[{c = ! region}, Quiet@within[Simplify[c, assum], 3, c]] /. told["back"];
+      conditionProof[condition];
+      With[{form = asWritten[equationIn, If[isEquation, Replace[held, Hold[a_, b_] :> Hold[a == b]], held], Resolve]},
+        If[form =!= None,
+          With[{search = Last[form] /. HoldPattern[Resolve[ForAll[v_, p_, g_]]] :> FindInstance[p && ! g, v]},
+            With[{found = ran[search]},
+              If[MatchQ[found, {{__Rule}..}], list["differ", "Values at which the equations hold and the formula does not", search, text[found]]]]]]];
       <|"condition" -> text[condition], "conditionTeX" -> tex[condition]|>];
+    (* The calls behind a verdict. Each is listed as it was run, with what it returned. *)
+    ran[call_Hold] := Quiet@within[ReleaseHold[call], 8, $Aborted];
+    list[kind_, label_, call_Hold, returned_String] := AppendTo[listed, <|"kind" -> kind, "label" -> label, "code" -> worded[call], "returned" -> returned|>];
+    (* Where the step as written wasn't True: the sides worked out one by one with the definitions bound, then compared. "extra" is a
+       condition added to the assumptions. Nothing is listed unless the last call returns what it should. *)
+    working[extra_Hold] := Module[{binding, premise, conditions, calculus, put, steps = {}, step, values, under, solving1, solutions, compare, got},
+      binding = Join[defs, Hold @@ eqRules];
+      premise = Join[DeleteCases[given, HoldPattern[Equal[s_, _]] /; MemberQ[Hold /@ eqRules[[All, 1]], Hold[s]]], extra];
+      conditions = If[Length[premise] > 1, Replace[premise, Hold[p__] :> Hold[And[p]]], premise];
+      calculus = ! FreeQ[{binding, held}, Integrate | Sum | Product | Limit | Series];
+      put[e_Hold] := bind[binding, If[calculus && Length[premise] > 0, Replace[Join[conditions, e], Hold[p_, x_] :> Hold[Assuming[p, x]]], e]];
+      step[label_, e_Hold] := Module[{call = put[e], value},
+        If[call === None, Return[$Aborted, Module]];
+        value = ran[call];
+        If[value =!= $Aborted && worded[call] =!= text[value], AppendTo[steps, {label, call, text[value]}]];
+        value];
+      under = If[extra === Hold[], assum, With[{a = assum, b = First[extra]}, If[a === True, b, a && b]]];
+      If[isEquation,
+        values = If[solving,
+          solving1 = With[{u = eliminated}, put[Replace[Replace[equationIn, Hold[e__] :> Hold[{e}]], Hold[q_] :> Hold[Solve[q, u]]]]];
+          If[solving1 === None, Return[False, Module]];
+          solutions = ran[solving1];
+          If[! MatchQ[solutions, {{__Rule}..}] || ! TrueQ[Quiet@within[Simplify[(name /. First[solutions]) - solved == 0, assum], 4, False]], Return[False, Module]];
+          AppendTo[steps, {"The equations, solved", solving1, text[solutions]}];
+          {name /. First[solutions], step["The formula, with the definitions", held[[{2}]]]},
+          {step["The left side", held[[{1}]]], step["The right side", held[[{2}]]]}];
+        If[! FreeQ[values, $Aborted], Return[False, Module]];
+        compare = With[{a = First[values], b = Last[values], c = under},
+          Which[ListQ[a], If[c === True, Hold[FullSimplify[a - b]], Hold[FullSimplify[a - b, c]]],
+            c === True, Hold[FullSimplify[a - b == 0]], True, Hold[FullSimplify[a - b == 0, c]]]];
+        got = ran[compare];
+        If[! (TrueQ[got] || ListQ[got] && AllTrue[Flatten[got], # === 0 &]), Return[False, Module]],
+        values = step["The claim, worked out", held /. matPredBack];
+        If[values === $Aborted, Return[False, Module]];
+        compare = With[{a = values, c = under}, If[c === True, Hold[FullSimplify[a]], Hold[FullSimplify[a, c]]]];
+        got = ran[compare];
+        If[! TrueQ[got], Return[False, Module]]];
+      AppendTo[steps, {If[isEquation, "Their difference", "Simplified"], compare, text[got]}];
+      Scan[list["step", #[[1]], #[[2]], #[[3]]] &, steps];
+      True];
+    (* The proof once the missing condition is added. *)
+    conditionProof[condition_] := Module[{extra, goal, form},
+      extra = With[{c = condition}, Hold[c]];
+      goal = If[isEquation, Replace[held, Hold[a_, b_] :> Hold[a == b]], held];
+      form = If[solving, asWritten[Join[equationIn, extra], goal, Resolve], asWritten[extra, goal, FullSimplify]];
+      If[form =!= None && TrueQ[ran[Last[form]]],
+        list["proof", "With that condition added", Last[form], "True"],
+        working[extra]]];
     plainly[goals_Hold] := Module[{form = asWritten[Hold[], goals, FullSimplify]},
       If[form === None || ! TrueQ[Quiet@within[ReleaseHold[Last[form]], 6, None]], Return[False, Module]];
       statement = First[form]; decided = "True"; asked = True];
@@ -1364,10 +1424,13 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
       evalExpr = With[{c = claim, a = assum}, unheld[text[If[a === True, HoldForm[FullSimplify[c]], HoldForm[FullSimplify[c, a]]]]]];
       simp = Quiet@within[FullSimplify[claim, assum], 6, $Aborted];
       evalOut = If[simp === $Aborted, "$Aborted", text[simp]];
+      If[TrueQ[simp] && equationIn === Hold[], working[Hold[]]];
       Return[Which[TrueQ[simp], proved[], simp === False, refuted[], True, answer["INCONCLUSIVE"]], Module]];
     (* Both sides written alike say nothing about the step. *)
     If[held[[{1}]] === held[[{2}]], Return[answer["SAME_TEXT"], Module]];
-    If[full[[{1}]] === full[[{2}]], Return[answer["BY_DEFINITION"], Module]];
+    (* Where solving gave the formula letter for letter, equations were used, so nothing is restated: it goes on to be judged, and a
+       False statement still says at which values it fails. *)
+    If[! solving && full[[{1}]] === full[[{2}]], Return[answer["BY_DEFINITION"], Module]];
     (* An integral or sum that takes Wolfram too long is left inert, for the numerical check. *)
     side[k_] := Quiet@within[Assuming[assum, ReleaseHold[full[[{k}]]]], 8, within[Assuming[assum, ReleaseHold[full[[{k}]] /. inert]], 3, $Aborted]];
     sides = {side[1], side[2]};
@@ -1388,9 +1451,10 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
       evalExpr = With[{z = zero, a = assum}, unheld[text[If[a === True, HoldForm[FullSimplify[z]], HoldForm[FullSimplify[z, a]]]]]];
       simp = Quiet@within[FullSimplify[zero, assum], 6, $Aborted];
       evalOut = Which[simp === $Aborted, "$Aborted (tested numerically)", True, text[simp]];
-      If[TrueQ[simp], Return[proved[], Module]];
-      If[MatchQ[simp, ConditionalExpression[True, _]],
-        Return[answer["HOLDS_IF", <|"condition" -> text[Last[simp]], "conditionTeX" -> tex[Last[simp]]|>], Module]]];
+      If[TrueQ[simp],
+        If[solving || equationIn === Hold[], working[Hold[]]];
+        Return[proved[], Module]];
+      If[MatchQ[simp, ConditionalExpression[True, _]], holdsIf = Last[simp]]];
     (* What the assumptions say of each symbol. "open" ones have no domain stated; "signed" ones are real, of either sign. *)
     own = varsOf[{numL, numR}];
     (* A sum or product runs up to a whole number. *)
@@ -1470,6 +1534,50 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
       count];
     point[] := <|"at" -> If[own === {}, "", StringRiffle[text /@ Select[bad[[1]], MemberQ[own, First[#]] &], ", "]],
       "leftValue" -> text[bad[[3]]], "rightValue" -> text[bad[[4]]]|>;
+    (* The counterexample as an expression that can be run: test values and definitions bound by With around the two sides. Where
+       there is a derivative or a limit, the values go in after the sides are formed, so that it still sees its variable. Rounder
+       values are tried first. It is listed only after this very expression has given two numbers that differ; its values and numbers
+       then replace the ones found by sampling. *)
+    evidence[label_] := within[Module[{binding, sides, pair, round, at, values, late, make, run, precise, got, sharp, size, apartBy, tolerated, found = None},
+      binding = Join[defs, Hold @@ eqRules];
+      sides = If[solving, With[{s = solved}, held /. Hold[_, r_] :> Hold[s, r]], held];
+      If[! FreeQ[{binding, sides}, e_ /; isIndexed[e]], Return[<||>, Module]];
+      pair = Replace[sides, Hold[a_, b_] :> Hold[{a, b}]];
+      late = ! FreeQ[{binding, sides}, D | Derivative | Dt | Limit | Series];
+      tolerated = Which[tolerance =!= None, tolerance, rough || ! FreeQ[{binding, sides}, _Real], 10^-6, True, 10^-9];
+      round[z_, step_] := step Round[Re[z]/step] + I step Round[Im[z]/step];
+      make[inner_Hold, v_] := Module[{call, binds},
+        call = If[late && v =!= {}, With[{w = v}, Replace[inner, Hold[N[p_, q___]] :> Hold[N[p /. w, q]]]], inner];
+        call = bind[binding, call];
+        If[call === None || late || v === {}, Return[call, Module]];
+        binds = Join @@ (Replace[#, (s_ -> x_) :> Hold[s = x]] & /@ v);
+        Replace[Join[binds, call], Hold[b__, last_] :> Hold[With[{b}, last]]]];
+      Do[
+        If[found === None,
+          at = (First[#] -> round[Last[#], step]) & /@ bad[[1]];
+          If[FreeQ[at, _ -> 0] && allowedQ[at],
+            values = Select[at, MemberQ[own, First[#]] &];
+            run = make[Replace[pair, Hold[p_] :> Hold[N[p]]], values];
+            precise = make[Replace[pair, Hold[p_] :> Hold[N[p, 30]]], values];
+            If[run =!= None,
+              sharp = Quiet@within[ReleaseHold[precise], 4, None];
+              If[MatchQ[sharp, {_, _}] && AllTrue[Flatten[sharp], NumericQ],
+                size = Max[Abs[Flatten[sharp]]];
+                apartBy = Max[Abs[Flatten[{First[sharp] - Last[sharp]}]]];
+                If[TrueQ[apartBy > tolerated size],
+                  got = Quiet@within[ReleaseHold[run], 4, None];
+                  (* Where machine numbers would mislead, as when large terms cancel, the 30-digit form is shown instead. *)
+                  If[! (MatchQ[got, {_, _}] && AllTrue[Flatten[got], NumericQ] && TrueQ[Max[Abs[Flatten[got - sharp]]] <= 10^-6 size]),
+                    got = sharp; run = precise];
+                  found = <|"at" -> StringRiffle[text /@ values, ", "], "leftValue" -> text[N[First[got]]], "rightValue" -> text[N[Last[got]]]|>;
+                  list["differ", label, run, StringReplace[text[got], RegularExpression["`[0-9.]*"] -> ""]]]]]]],
+        {step, {1, 1/10, 1/1000, 10^-6}}];
+      Replace[found, None -> <||>]], 8, <||>];
+    (* Holds only under a condition: the proof with it, and values without it at which the sides differ. *)
+    qualified[missing_] := Module[{seen},
+      conditionProof[lacking];
+      seen = evidence["Both sides at test values without that condition"];
+      Join[point[], missing, seen]];
     diagnose[] := If[rough || ListQ[lhs] || ListQ[rhs] || ! ValueQ[lhs] || ! ValueQ[rhs], <||>,
       within[Module[{ratio, delta, r0, candidates, hit, extra, tries, pts, ok},
         ratio = Quiet@within[FullSimplify[lhs/rhs, assum], 1.2, $Aborted];
@@ -1495,22 +1603,32 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
         <||>], 2, <||>]];
     under[conds_] := With[{proved = SelectFirst[conds, TrueQ[Quiet@within[FullSimplify[zero, assum && #], 2, False]] &, None]},
       With[{shown = If[proved === None, Last[conds], proved]},
+        lacking = shown;
         <|"condition" -> text[shown], "conditionTeX" -> tex[shown], "conditionProved" -> (proved =!= None)|>]];
+    (* True under a condition: values without it are looked for, to show what goes wrong there. *)
+    If[holdsIf =!= None,
+      sample[{}, {}];
+      If[bad === None && signed =!= {}, sample[signed, {}]];
+      If[bad === None && open =!= {}, sample[Join[open, signed], {}]];
+      If[bad === None && open =!= {}, sample[signed, open]];
+      conditionProof[holdsIf];
+      If[bad =!= None, evidence["Both sides at test values without that condition"]];
+      Return[answer["HOLDS_IF", <|"condition" -> text[holdsIf], "conditionTeX" -> tex[holdsIf]|>], Module]];
     (* 1. Positive values, unless an assumption makes a symbol negative. *)
     okPos = sample[{}, {}];
-    If[bad =!= None, Return[answer["COUNTEREXAMPLE", Join[point[], diagnose[]]], Module]];
+    If[bad =!= None, Return[answer["COUNTEREXAMPLE", Join[point[], diagnose[], evidence["Both sides at test values where they differ"]]], Module]];
     (* 2. Both signs, for symbols stated to be real: a mismatch there breaks what the step claims. *)
     If[signed =!= {}, okSigned = sample[signed, {}]];
     If[bad =!= None, Return[answer["COUNTEREXAMPLE",
-      Join[point[], diagnose[], If[okPos == 0, <||>, under[{And @@ (# >= 0 & /@ bad[[2]]), And @@ (# > 0 & /@ bad[[2]])}]]]], Module]];
+      Join[point[], diagnose[], evidence["Both sides at test values where they differ"], If[okPos == 0, <||>, under[{And @@ (# >= 0 & /@ bad[[2]]), And @@ (# > 0 & /@ bad[[2]])}]]]], Module]];
     (* 3. Negative, then complex values for symbols with no domain stated: a mismatch means that an assumption is missing. *)
     If[open =!= {}, okReal = sample[Join[open, signed], {}]];
-    If[bad =!= None, Return[If[okPos + okSigned == 0, answer["COUNTEREXAMPLE", point[]],
+    If[bad =!= None, Return[If[okPos + okSigned == 0, answer["COUNTEREXAMPLE", Join[point[], evidence["Both sides at test values where they differ"]]],
       With[{blamed = Replace[Select[bad[[2]], MemberQ[open, #] &], {} -> bad[[2]]]},
-        answer["CONDITIONAL", Join[point[], under[{And @@ (# >= 0 & /@ blamed), And @@ (# > 0 & /@ blamed)}]]]]], Module]];
+        answer["CONDITIONAL", qualified[under[{And @@ (# >= 0 & /@ blamed), And @@ (# > 0 & /@ blamed)}]]]]], Module]];
     If[open =!= {}, okComplex = sample[signed, open]];
-    If[bad =!= None, Return[If[okPos + okSigned + okReal == 0, answer["COUNTEREXAMPLE", point[]],
-      answer["CONDITIONAL", Join[point[], under[{And @@ (Element[#, Reals] & /@ open)}]]]], Module]];
+    If[bad =!= None, Return[If[okPos + okSigned + okReal == 0, answer["COUNTEREXAMPLE", Join[point[], evidence["Both sides at test values where they differ"]]],
+      answer["CONDITIONAL", qualified[under[{And @@ (Element[#, Reals] & /@ open)}]]]], Module]];
     result = okPos + okSigned + okReal + okComplex;
     Which[
       simp === False, refuted[],

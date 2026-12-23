@@ -318,14 +318,18 @@ private struct StepView: View {
                              : "Statement given to \(backend.displayName), with the definitions already put in",
                              backend == .sympy ? result.statement : Checker.laidOut(result.statement))
                         used("Its answer", result.decided == "Undecided" ? "Returned neither True nor False" : result.decided)
-                    } else if let evaluated = result.evaluated, !evaluated.isEmpty {
+                    } else if result.evidence == nil, let evaluated = result.evaluated, !evaluated.isEmpty {
                         used("Evaluated in \(backend.displayName), after Quod put the definitions in", backend == .sympy ? evaluated : Checker.laidOut(evaluated))
                         if let out = result.evaluatedResult, !out.isEmpty {
                             used("\(backend.displayName) returned", out)
                         }
                     }
-                    // Where the statement as written settled it, the sides Quod worked out are not the evidence.
-                    let settled = result.asWritten && result.decided == "True"
+                    ForEach(Array((result.evidence ?? []).enumerated()), id: \.offset) { _, item in
+                        used(item.label, Checker.laidOut(item.code))
+                        used("\(backend.displayName) returned", item.returned)
+                    }
+                    // Where the statement as written or the calls above settled it, the sides Quod worked out add nothing.
+                    let settled = result.asWritten && result.decided == "True" || result.evidence != nil
                     if !settled, !result.usedLeft.isEmpty { used(step.equations.isEmpty || step.left.isEmpty ? "Left side with the definitions put in" : "Solved from the equation", result.usedLeft) }
                     if !settled, !result.usedRight.isEmpty { used("Right side with the definitions put in", result.usedRight) }
                 }

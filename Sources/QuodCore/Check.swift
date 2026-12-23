@@ -133,7 +133,16 @@ public struct StepResult: Sendable, Hashable, Identifiable, Codable {
     /// The actual Wolfram Language expression evaluated for non-equation-solving steps (e.g. `FullSimplify[...]`), and its output.
     public var evaluated: String? = nil
     public var evaluatedResult: String? = nil
+    /// The calls behind the verdict, in order, where the statement above doesn't settle it by itself.
+    public var evidence: [Evidence]? = nil
     public var id: Int { step.id }
+}
+
+/// One call that was run, as it can be run again, and what it returned.
+public struct Evidence: Sendable, Hashable, Codable {
+    public var label: String
+    public var code: String
+    public var returned: String
 }
 
 public enum Checker {
@@ -356,6 +365,14 @@ public enum Checker {
         if !evalText.isEmpty { result.evaluated = evalText }
         let evalOut = text("evaluatedResult")
         if !evalOut.isEmpty { result.evaluatedResult = evalOut }
+        func listed(_ answer: JSONValue?, kind: String? = nil) -> [Evidence] {
+            (answer?["evidence"]?.arrayValue ?? []).compactMap { item in
+                guard kind == nil || item["kind"]?.stringValue == kind, let label = item["label"]?.stringValue,
+                      let code = item["code"]?.stringValue, let returned = item["returned"]?.stringValue else { return nil }
+                return Evidence(label: label, code: code, returned: returned)
+            }
+        }
+        var evidence = listed(answer)
         var rests: [ContextItem] = []
         if passing.contains(tag), let other = without?["tag"]?.stringValue {
             if passing.contains(other) { tag = other } else {
@@ -455,11 +472,16 @@ public enum Checker {
             result.finding = "Follows to the order kept. " + result.finding
         }
         if !rests.isEmpty {
+            // What goes wrong without it, as the pass with only the paper's own words found.
+            evidence += listed(without, kind: "differ").map {
+                Evidence(label: "Without what Quod did not find in the paper: both sides at test values", code: $0.code, returned: $0.returned)
+            }
             result.verdict = .conditional
             result.finding += step.equations.isEmpty
                 ? " It relies on " + rests.map { "$\(shown[$0.code] ?? $0.latex)$" }.joined(separator: ", ") + ", which Quod didn't find in the paper."
                 : " It relies on what is marked Not in Paper."
         }
+        if !evidence.isEmpty { result.evidence = evidence }
         if !step.equations.isEmpty {
             let equations = context.filter { step.equations.contains($0.id) }
             if equations.count < step.equations.count { result.finding = "An equation this step is checked with is switched off." }
@@ -478,6 +500,7 @@ public enum Checker {
         // A name on the left that means nothing elsewhere is given its meaning here, as in "Z = ...".
         if result.verdict == .wrong, isName(step.left), !mentions(step.left, in: step.right), !context.contains(where: { mentions(step.left, in: $0.code) }) {
             result.verdict = .byDefinition
+            result.evidence = nil
             result.finding = "Quod found nothing else that says what \(result.readLeft.isEmpty ? step.left : "$\(result.readLeft)$") is, so it took this as the definition. Nothing was tested."
         }
         if result.verdict == .wrong {

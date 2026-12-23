@@ -404,6 +404,36 @@ final class RoadmapKernelTests: XCTestCase {
                                          context: context, missing: [], with: WolframRunner())
         XCTAssertEqual(rest.results.map(\.verdict), [.wrong, .verified])
         XCTAssertTrue(rest.results[1].statement.hasPrefix("With[{om = Sqrt[h*q]}, FullSimplify["), rest.results[1].statement)
+        // Where it does not hold, there is an expression to run that shows the two sides differ.
+        let run = try XCTUnwrap(rest.results[0].evidence?.first?.code)
+        XCTAssertTrue(run.hasPrefix("With[{om = Sqrt[h*q]}, N[{D[om, q], 0} /. {"), run)
+        XCTAssertNil(rest.results[1].evidence, "The statement as written settles it by itself")
+    }
+
+    /// Solving can give the formula letter for letter and it still fail where the equations don't fix the quantity.
+    func testASolutionMatchingTheFormulaStillSaysWhereItFails() async throws {
+        try XCTSkipIf(WolframRunner.kernels.isEmpty, "No Wolfram kernel")
+        var step = PlannedStep(id: 1, left: "h", right: "z")
+        step.equations = ["e"]
+        let equation = ContextItem(id: "e", kind: .relation, latex: "", wolfram: "y h == z y", grounding: .paper(page: 1))
+        let run = try await Checker.run(steps: [step], context: [equation], missing: [], with: WolframRunner())
+        let result = try XCTUnwrap(run.results.first)
+        XCTAssertEqual(result.verdict, .conditional, result.finding)
+        XCTAssertTrue(result.finding.contains("y\\neq 0"), result.finding)
+    }
+
+    /// A failing or conditional verdict comes with calls that show why.
+    func testVerdictsListTheCallsBehindThem() async throws {
+        try XCTSkipIf(WolframRunner.kernels.isEmpty, "No Wolfram kernel")
+        func given(_ code: String) -> ContextItem { ContextItem(id: code, kind: .domain, latex: "", wolfram: code, grounding: .paper(page: 1)) }
+        let wrong = try await Checker.run(steps: [PlannedStep(id: 1, left: "Abs[x - 30]", right: "30 - x")], context: [given("x > 0")],
+                                          missing: [], with: WolframRunner())
+        XCTAssertEqual(wrong.results.first?.evidence?.map(\.code), ["With[{x = 37}, N[{Abs[x - 30], 30 - x}]]"])
+        XCTAssertEqual(wrong.results.first?.evidence?.map(\.returned), ["{7., -7.}"])
+        let conditional = try await Checker.run(steps: [PlannedStep(id: 1, left: "Sqrt[x^2]", right: "x")], context: [given("Element[x, Reals]")],
+                                                missing: [], with: WolframRunner())
+        let calls = conditional.results.first?.evidence?.map(\.code) ?? []
+        XCTAssertTrue(calls.last?.contains("N[{Sqrt[x^2], x}]") == true, calls.joined(separator: "\n"))
     }
 }
 
