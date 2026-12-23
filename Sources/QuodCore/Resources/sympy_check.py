@@ -12,7 +12,1735 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import mpmath
 import sympy as sp
 
+try:
+    import numpy as np
+except Exception:  # pragma: no cover
+    np = None  # type: ignore[assignment]
+
 import wl_to_sympy as wl
+
+
+# === Matrix & Non-Commuting Operator Verification Helpers ===
+
+_MAT_PRED_MAP: Dict[str, str] = {
+    "HermitianMatrixQ": "hermitian",
+    "AntihermitianMatrixQ": "antihermitian",
+    "SymmetricMatrixQ": "symmetric",
+    "AntisymmetricMatrixQ": "antisymmetric",
+    "UnitaryMatrixQ": "unitary",
+    "OrthogonalMatrixQ": "orthogonal",
+    "PositiveDefiniteMatrixQ": "pd",
+    "PositiveSemidefiniteMatrixQ": "psd",
+    "DiagonalMatrixQ": "diagonal",
+    "NormalMatrixQ": "normal",
+    "InvertibleMatrixQ": "invertible",
+}
+
+_MAT_HEADS: Set[str] = {
+    "Dot", "Transpose", "ConjugateTranspose", "Inverse", "PseudoInverse",
+    "Tr", "Det", "MatrixExp", "MatrixLog", "MatrixPower", "KroneckerProduct",
+    "Eigenvalues", "IdentityMatrix", "DiagonalMatrix",
+}
+
+_NC_HEADS: Set[str] = {"NonCommutativeMultiply", "Commutator", "Anticommutator"}
+
+_ALL_MAT_OP_HEADS: Set[str] = _MAT_HEADS | _NC_HEADS | {"Matrices", "Vectors"} | set(_MAT_PRED_MAP.keys())
+
+
+def _np_expm(A: Any) -> Any:
+    """Higham (2005) scaling-and-squaring Pade(13) matrix exponential in pure NumPy."""
+    M = np.asarray(A, dtype=np.complex128)
+    n = M.shape[0]
+    if M.shape != (n, n):
+        raise ValueError("MatrixExp requires a square matrix")
+    if n == 0:
+        return M.copy()
+    norm1 = float(np.linalg.norm(M, 1))
+    if not math.isfinite(norm1):
+        raise ValueError("Non-finite matrix norm")
+    b = (
+        64764752532480000.0, 32382376266240000.0, 7771770303897600.0,
+        1187353796428800.0, 129060195264000.0, 10559470521600.0,
+        670442572800.0, 33522128640.0, 1323241920.0, 40840800.0,
+        960960.0, 16380.0, 182.0, 1.0,
+    )
+    theta_13 = 5.371920351148152
+    s = 0
+    if norm1 > theta_13:
+        s = max(0, int(math.ceil(math.log2(norm1 / theta_13))))
+        if s > 40:
+            raise ValueError("Matrix norm too large for expm")
+        M = M / float(1 << s)
+    I = np.eye(n, dtype=np.complex128)
+    A2 = M @ M
+    A4 = A2 @ A2
+    A6 = A4 @ A2
+    U = M @ (A6 @ (b[13] * A6 + b[11] * A4 + b[9] * A2) + b[7] * A6 + b[5] * A4 + b[3] * A2 + b[1] * I)
+    V = A6 @ (b[12] * A6 + b[10] * A4 + b[8] * A2) + b[6] * A6 + b[4] * A4 + b[2] * A2 + b[0] * I
+    R = np.linalg.solve(V - U, V + U)
+    for _ in range(s):
+        R = R @ R
+    return R
+
+
+def _ast_has_head(ast: Any, heads: Set[str]) -> bool:
+    if isinstance(ast, wl.Call):
+        if isinstance(ast.head, wl.Sym) and ast.head.name in heads:
+            return True
+        if _ast_has_head(ast.head, heads):
+            return True
+        return any(_ast_has_head(a, heads) for a in ast.args)
+    if isinstance(ast, wl.Lst):
+        return any(_ast_has_head(x, heads) for x in ast.items)
+    return False
+
+
+def _ast_declared_mat_vec_syms(asts: Sequence[Any]) -> Set[str]:
+    out: Set[str] = set()
+
+    def add_lhs(node: Any) -> None:
+        if isinstance(node, wl.Sym) and node.name not in wl.DOMAIN_NAMES:
+            out.add(node.name)
+        elif isinstance(node, wl.Lst):
+            for x in node.items:
+                add_lhs(x)
+        elif isinstance(node, wl.Call) and isinstance(node.head, wl.Sym) and node.head.name == "Alternatives":
+            for x in node.args:
+                add_lhs(x)
+
+    for a in asts:
+        if isinstance(a, wl.Call) and isinstance(a.head, wl.Sym):
+            if a.head.name == "Element" and len(a.args) == 2 and isinstance(a.args[1], wl.Call):
+                if isinstance(a.args[1].head, wl.Sym) and a.args[1].head.name in ("Matrices", "Vectors"):
+                    add_lhs(a.args[0])
+            elif a.head.name in _MAT_PRED_MAP and len(a.args) == 1:
+                add_lhs(a.args[0])
+    return out
+
+
+def _ast_is_mat_or_op(ast: Any, declared_syms: Set[str]) -> bool:
+    if _ast_has_head(ast, _ALL_MAT_OP_HEADS):
+        return True
+    if declared_syms:
+        def has_sym(n: Any) -> bool:
+            if isinstance(n, wl.Sym):
+                return n.name in declared_syms
+            if isinstance(n, wl.Call):
+                return has_sym(n.head) or any(has_sym(x) for x in n.args)
+            if isinstance(n, wl.Lst):
+                return any(has_sym(x) for x in n.items)
+            return False
+        return has_sym(ast)
+    return False
+
+
+def _check_mat_assum_clash(mat_asts: Sequence[Any]) -> bool:
+    props: Dict[str, Set[str]] = {}
+    det_zero: Set[str] = set()
+
+    def add_prop(sym: str, prop: str) -> None:
+        props.setdefault(sym, set()).add(prop)
+
+    def lhs_syms(node: Any) -> List[str]:
+        if isinstance(node, wl.Sym) and node.name not in wl.DOMAIN_NAMES:
+            return [node.name]
+        if isinstance(node, wl.Lst):
+            res: List[str] = []
+            for x in node.items:
+                res.extend(lhs_syms(x))
+            return res
+        if isinstance(node, wl.Call) and isinstance(node.head, wl.Sym) and node.head.name == "Alternatives":
+            res = []
+            for x in node.args:
+                res.extend(lhs_syms(x))
+            return res
+        return []
+
+    for a in mat_asts:
+        if not isinstance(a, wl.Call) or not isinstance(a.head, wl.Sym):
+            continue
+        h = a.head.name
+        if h in _MAT_PRED_MAP and len(a.args) == 1 and isinstance(a.args[0], wl.Sym):
+            add_prop(a.args[0].name, _MAT_PRED_MAP[h])
+        elif h == "Element" and len(a.args) == 2 and isinstance(a.args[1], wl.Call) and isinstance(a.args[1].head, wl.Sym) and a.args[1].head.name == "Matrices":
+            spec = a.args[1].args
+            syms = lhs_syms(a.args[0])
+            if len(spec) >= 3 and isinstance(spec[2], wl.Call) and isinstance(spec[2].head, wl.Sym):
+                tag = spec[2].head.name.lower()
+                if tag in ("symmetric", "antisymmetric", "hermitian"):
+                    for s in syms:
+                        add_prop(s, tag)
+        elif h == "Equal" and len(a.args) == 2:
+            l, r = a.args
+            if isinstance(l, wl.Call) and isinstance(l.head, wl.Sym) and l.head.name == "Det" and len(l.args) == 1 and isinstance(l.args[0], wl.Sym):
+                if isinstance(r, wl.Num) and r.raw in ("0", "0.0"):
+                    det_zero.add(l.args[0].name)
+            elif isinstance(l, wl.Call) and isinstance(l.head, wl.Sym) and l.head.name == "ConjugateTranspose" and len(l.args) == 1 and l.args[0] == r and isinstance(r, wl.Sym):
+                add_prop(r.name, "hermitian")
+            elif isinstance(l, wl.Call) and isinstance(l.head, wl.Sym) and l.head.name == "Transpose" and len(l.args) == 1 and l.args[0] == r and isinstance(r, wl.Sym):
+                add_prop(r.name, "symmetric")
+            elif isinstance(l, wl.Call) and isinstance(l.head, wl.Sym) and l.head.name == "ConjugateTranspose" and len(l.args) == 1 and isinstance(l.args[0], wl.Sym):
+                if isinstance(r, wl.Call) and isinstance(r.head, wl.Sym) and r.head.name == "Times" and len(r.args) == 2 and isinstance(r.args[0], wl.Num) and r.args[0].raw == "-1" and r.args[1] == l.args[0]:
+                    add_prop(l.args[0].name, "antihermitian")
+            elif isinstance(l, wl.Call) and isinstance(l.head, wl.Sym) and l.head.name == "Transpose" and len(l.args) == 1 and isinstance(l.args[0], wl.Sym):
+                if isinstance(r, wl.Call) and isinstance(r.head, wl.Sym) and r.head.name == "Times" and len(r.args) == 2 and isinstance(r.args[0], wl.Num) and r.args[0].raw == "-1" and r.args[1] == l.args[0]:
+                    add_prop(l.args[0].name, "antisymmetric")
+        elif h == "Unequal" and len(a.args) == 2:
+            l, r = a.args
+            if isinstance(l, wl.Call) and isinstance(l.head, wl.Sym) and l.head.name == "Det" and len(l.args) == 1 and isinstance(l.args[0], wl.Sym):
+                if isinstance(r, wl.Num) and r.raw in ("0", "0.0"):
+                    add_prop(l.args[0].name, "invertible")
+
+    non_sing = {"invertible", "pd", "unitary", "orthogonal"}
+    for s, ps in props.items():
+        if "pd" in ps and ("antihermitian" in ps or "antisymmetric" in ps):
+            return True
+        if "hermitian" in ps and "antihermitian" in ps and (ps & non_sing):
+            return True
+        if "symmetric" in ps and "antisymmetric" in ps and (ps & non_sing):
+            return True
+        if s in det_zero and (ps & non_sing):
+            return True
+    return False
+
+
+def _ast_has_abstract_matrix(ast: Any, declared_syms: Set[str]) -> bool:
+    if _ast_has_head(ast, set(_MAT_PRED_MAP.keys())):
+        return True
+    if declared_syms:
+        def mentions(n: Any) -> bool:
+            if isinstance(n, wl.Sym):
+                return n.name in declared_syms
+            if isinstance(n, wl.Call):
+                return mentions(n.head) or any(mentions(x) for x in n.args)
+            if isinstance(n, wl.Lst):
+                return any(mentions(x) for x in n.items)
+            return False
+        if mentions(ast):
+            return True
+
+    def scan(n: Any) -> bool:
+        if isinstance(n, wl.Call) and isinstance(n.head, wl.Sym):
+            h = n.head.name
+            if h == "IdentityMatrix" and len(n.args) == 1 and isinstance(n.args[0], wl.Sym) and n.args[0].name not in wl.DOMAIN_NAMES:
+                return True
+            if h in _MAT_HEADS:
+                for a in n.args:
+                    if isinstance(a, wl.Sym) and a.name not in wl.DOMAIN_NAMES:
+                        return True
+                    if isinstance(a, wl.Call) and isinstance(a.head, wl.Sym) and a.head.name in ("Plus", "Times") and _ast_has_head(a, {"Dot", "Transpose", "ConjugateTranspose", "Inverse", "MatrixExp"}):
+                        return True
+                    if scan(a):
+                        return True
+                return False
+            return any(scan(a) for a in n.args)
+        if isinstance(n, wl.Lst):
+            return any(scan(x) for x in n.items)
+        return False
+
+    return scan(ast)
+
+
+def _expand_cc_ast(ast: Any) -> Any:
+    """Recursively expand Commutator[a,b] -> a**b - b**a and Anticommutator[a,b] -> a**b + b**a."""
+    if isinstance(ast, wl.Call):
+        if isinstance(ast.head, wl.Sym) and ast.head.name == "Commutator" and len(ast.args) == 2:
+            a = _expand_cc_ast(ast.args[0])
+            b = _expand_cc_ast(ast.args[1])
+            return wl.Call(wl.Sym("Plus"), (
+                wl.Call(wl.Sym("NonCommutativeMultiply"), (a, b)),
+                wl.Call(wl.Sym("Times"), (wl.Num("-1"), wl.Call(wl.Sym("NonCommutativeMultiply"), (b, a)))),
+            ))
+        if isinstance(ast.head, wl.Sym) and ast.head.name == "Anticommutator" and len(ast.args) == 2:
+            a = _expand_cc_ast(ast.args[0])
+            b = _expand_cc_ast(ast.args[1])
+            return wl.Call(wl.Sym("Plus"), (
+                wl.Call(wl.Sym("NonCommutativeMultiply"), (a, b)),
+                wl.Call(wl.Sym("NonCommutativeMultiply"), (b, a)),
+            ))
+        return wl.Call(_expand_cc_ast(ast.head), tuple(_expand_cc_ast(a) for a in ast.args))
+    if isinstance(ast, wl.Lst):
+        return wl.Lst(tuple(_expand_cc_ast(x) for x in ast.items))
+    return ast
+
+
+def _check_noncommutative_step(
+    lhs_ast: Optional[Any],
+    rhs_ast: Optional[Any],
+    is_equation: bool,
+    mat_assum_asts: Sequence[Any],
+    scalar_assum_parts: Sequence[Any],
+    assump_map: Dict[str, Dict[str, Any]],
+    ctx: wl.WLContext,
+    rng: random.Random,
+    deadline: float,
+    assum_state: str,
+    make_answer: Any,
+) -> Dict[str, Any]:
+    """Engine A: Symbolic non-commuting operator algebra + truncated Fock-space check."""
+    if not is_equation or lhs_ast is None or rhs_ast is None:
+        return make_answer("INCONCLUSIVE")
+    if lhs_ast == rhs_ast:
+        return make_answer("SAME_TEXT")
+
+    lhs_raw = _expand_cc_ast(lhs_ast)
+    rhs_raw = _expand_cc_ast(rhs_ast)
+    assums_cc = [_expand_cc_ast(a) for a in mat_assum_asts]
+
+    scalar_names: Set[str] = set()
+    for p in scalar_assum_parts:
+        for s in getattr(p, "free_symbols", ()):
+            scalar_names.add(s.name)
+
+    def collect_conj_scalars(n: Any) -> None:
+        if isinstance(n, wl.Call):
+            if isinstance(n.head, wl.Sym) and n.head.name == "Conjugate" and len(n.args) == 1 and isinstance(n.args[0], wl.Sym):
+                scalar_names.add(n.args[0].name)
+            for a in n.args:
+                collect_conj_scalars(a)
+        elif isinstance(n, wl.Lst):
+            for x in n.items:
+                collect_conj_scalars(x)
+
+    for ast in [lhs_raw, rhs_raw] + assums_cc:
+        collect_conj_scalars(ast)
+
+    # Identify operator atoms
+    op_atoms: Set[str] = set()
+
+    def collect_ops(n: Any) -> None:
+        if isinstance(n, wl.Call) and isinstance(n.head, wl.Sym):
+            if n.head.name == "NonCommutativeMultiply":
+                for f in n.args:
+                    if isinstance(f, wl.Sym) and f.name not in wl.DOMAIN_NAMES and f.name not in scalar_names:
+                        op_atoms.add(f.name)
+                    elif isinstance(f, wl.Call) and isinstance(f.head, wl.Sym):
+                        if f.head.name == "Power" and len(f.args) == 2 and isinstance(f.args[0], wl.Sym) and f.args[0].name not in scalar_names:
+                            op_atoms.add(f.args[0].name)
+                        elif f.head.name in ("ConjugateTranspose", "Transpose") and len(f.args) == 1 and isinstance(f.args[0], wl.Sym):
+                            op_atoms.add(f.args[0].name)
+                        else:
+                            collect_ops(f)
+            elif n.head.name in ("ConjugateTranspose", "Transpose") and len(n.args) == 1 and isinstance(n.args[0], wl.Sym):
+                if n.args[0].name not in scalar_names:
+                    op_atoms.add(n.args[0].name)
+            else:
+                for a in n.args:
+                    collect_ops(a)
+        elif isinstance(n, wl.Lst):
+            for x in n.items:
+                collect_ops(x)
+
+    for ast in [lhs_raw, rhs_raw] + assums_cc:
+        collect_ops(ast)
+
+    # Capture single-symbol operators on RHS of Lie product rules (e.g. sx ** sy == I sz), NOT commutators like [x, p] == I hbar
+    for a in assums_cc:
+        if isinstance(a, wl.Call) and isinstance(a.head, wl.Sym) and a.head.name == "Equal" and len(a.args) == 2:
+            if isinstance(a.args[0], wl.Call) and isinstance(a.args[0].head, wl.Sym) and a.args[0].head.name == "NonCommutativeMultiply":
+                cands: List[str] = []
+                def find_cands(n: Any) -> None:
+                    if isinstance(n, wl.Sym) and n.name not in wl.DOMAIN_NAMES and n.name not in scalar_names and n.name not in ("I", "E", "Pi"):
+                        cands.append(n.name)
+                    elif isinstance(n, wl.Call):
+                        for x in n.args:
+                            find_cands(x)
+                find_cands(a.args[1])
+                if len(set(cands)) == 1:
+                    op_atoms.add(cands[0])
+
+    op_atoms -= scalar_names
+
+    # Operator atom tuple representation: (base_name, adj_tag) where adj_tag in ("", "H", "T")
+    OpAtom = Tuple[str, str]
+    Word = Tuple[OpAtom, ...]
+    NF = Dict[Word, sp.Expr]
+
+    def op_key(atom: OpAtom) -> Tuple[str, int]:
+        name, tag = atom
+        disp = _ident_display_name(name)
+        return (disp, 0 if tag in ("H", "T") else 1)
+
+    def op_less(a: OpAtom, b: OpAtom) -> bool:
+        return op_key(a) < op_key(b)
+
+    def is_op_ast(n: Any) -> bool:
+        if isinstance(n, wl.Sym):
+            return n.name in op_atoms
+        if isinstance(n, wl.Call) and isinstance(n.head, wl.Sym):
+            if n.head.name in ("NonCommutativeMultiply", "Commutator", "Anticommutator"):
+                return True
+            if n.head.name in ("ConjugateTranspose", "Transpose") and len(n.args) == 1:
+                return is_op_ast(n.args[0])
+            return any(is_op_ast(a) for a in n.args)
+        if isinstance(n, wl.Lst):
+            return any(is_op_ast(x) for x in n.items)
+        return False
+
+    def add_term(nf: NF, word: Word, coeff: Any) -> None:
+        c = sp.sympify(coeff)
+        if c == 0:
+            return
+        if word in nf:
+            s = nf[word] + c
+            if s == 0:
+                del nf[word]
+            else:
+                nf[word] = s
+        else:
+            nf[word] = c
+
+    def mul_nf(a: NF, b: NF) -> NF:
+        res: NF = {}
+        for wa, ca in a.items():
+            for wb, cb in b.items():
+                add_term(res, wa + wb, ca * cb)
+        return res
+
+    def pow_nf(a: NF, k: int) -> Optional[NF]:
+        if k == 0:
+            return {(): sp.Integer(1)}
+        if k == 1:
+            return dict(a)
+        if 0 <= k <= 12:
+            res = dict(a)
+            for _ in range(k - 1):
+                res = mul_nf(res, a)
+            return res
+        return None
+
+    adj_rules: Dict[OpAtom, Tuple[int, OpAtom]] = {}  # e.g. (H, "H") -> (1, (H, ""))
+
+    def apply_adj(word: Word, tag: str) -> Tuple[int, Word]:
+        sign = 1
+        out: List[OpAtom] = []
+        for name, cur_tag in reversed(word):
+            if cur_tag == tag:
+                atom = (name, "")
+            elif tag == "H" and cur_tag == "T":
+                atom = (name, "HT")
+            else:
+                atom = (name, tag)
+            if atom in adj_rules:
+                s_mul, repl = adj_rules[atom]
+                sign *= s_mul
+                out.append(repl)
+            else:
+                out.append(atom)
+        return sign, tuple(out)
+
+    def nc_expand(n: Any) -> Optional[NF]:
+        if isinstance(n, wl.Num):
+            val = ctx._parse_number(n)
+            return {} if val == 0 else {(): val}
+        if not is_op_ast(n):
+            try:
+                val = ctx.to_sympy(n, evaluate=True)
+                return {} if val == 0 else {(): val}
+            except Exception:
+                return None
+        if isinstance(n, wl.Sym) and n.name in op_atoms:
+            return {((n.name, ""),): sp.Integer(1)}
+        if isinstance(n, wl.Call) and isinstance(n.head, wl.Sym):
+            h = n.head.name
+            if h in ("ConjugateTranspose", "Transpose") and len(n.args) == 1:
+                inner = nc_expand(n.args[0])
+                if inner is None:
+                    return None
+                tag = "H" if h == "ConjugateTranspose" else "T"
+                res: NF = {}
+                for w, c in inner.items():
+                    s_mul, rw = apply_adj(w, tag)
+                    nc = sp.conjugate(c) if tag == "H" else c
+                    add_term(res, rw, s_mul * nc)
+                return res
+            if h == "Plus":
+                res = {}
+                for a in n.args:
+                    sub = nc_expand(a)
+                    if sub is None:
+                        return None
+                    for w, c in sub.items():
+                        add_term(res, w, c)
+                return res
+            if h == "Times":
+                scalars: List[Any] = []
+                ops: List[Any] = []
+                for f in n.args:
+                    if is_op_ast(f):
+                        ops.append(f)
+                    else:
+                        scalars.append(f)
+                sc = sp.Integer(1)
+                for s_ast in scalars:
+                    try:
+                        sc = sc * ctx.to_sympy(s_ast, evaluate=True)
+                    except Exception:
+                        return None
+                if not ops:
+                    return {} if sc == 0 else {(): sc}
+                res = nc_expand(ops[0])
+                if res is None:
+                    return None
+                for op in ops[1:]:
+                    sub = nc_expand(op)
+                    if sub is None:
+                        return None
+                    res = mul_nf(res, sub)
+                return {w: sc * c for w, c in res.items() if sc * c != 0}
+            if h == "Divide" and len(n.args) == 2 and not is_op_ast(n.args[1]):
+                num = nc_expand(n.args[0])
+                if num is None:
+                    return None
+                try:
+                    den = ctx.to_sympy(n.args[1], evaluate=True)
+                except Exception:
+                    return None
+                return {w: c / den for w, c in num.items()}
+            if h == "NonCommutativeMultiply":
+                res = {(): sp.Integer(1)}
+                for f in n.args:
+                    sub = nc_expand(f)
+                    if sub is None:
+                        return None
+                    res = mul_nf(res, sub)
+                return res
+            if h in ("Power", "MatrixPower") and len(n.args) == 2:
+                try:
+                    k_val = ctx.to_sympy(n.args[1], evaluate=True)
+                except Exception:
+                    return None
+                if getattr(k_val, "is_integer", False) and k_val.is_number:
+                    k_int = int(k_val)
+                    if 0 <= k_int <= 12:
+                        base = nc_expand(n.args[0])
+                        return None if base is None else pow_nf(base, k_int)
+                return None
+            if h == "IdentityMatrix":
+                return {(): sp.Integer(1)}
+        return None
+
+    # Check for MatrixExp / Exp with bosonic CCR -> truncated Fock-space check
+    has_exp_op = _ast_has_head(lhs_raw, {"MatrixExp"}) or _ast_has_head(rhs_raw, {"MatrixExp"})
+    if not has_exp_op:
+        def find_exp_op(n: Any) -> bool:
+            if isinstance(n, wl.Call) and isinstance(n.head, wl.Sym) and n.head.name == "Exp" and len(n.args) == 1:
+                return is_op_ast(n.args[0])
+            if isinstance(n, wl.Call):
+                return any(find_exp_op(a) for a in n.args)
+            return False
+        has_exp_op = find_exp_op(lhs_raw) or find_exp_op(rhs_raw)
+
+    bosonic_pair: Optional[Tuple[str, str]] = None
+    if has_exp_op and np is not None:
+        for a in assums_cc:
+            if isinstance(a, wl.Call) and isinstance(a.head, wl.Sym) and a.head.name == "Equal" and len(a.args) == 2:
+                l_nf = nc_expand(a.args[0])
+                r_nf = nc_expand(a.args[1])
+                if l_nf is None or r_nf is None:
+                    continue
+                d: NF = {}
+                for w, c in l_nf.items():
+                    add_term(d, w, c)
+                for w, c in r_nf.items():
+                    add_term(d, w, -c)
+                twos = [w for w in d if len(w) == 2]
+                const = d.get((), sp.Integer(0))
+                if len(twos) == 2 and twos[0] == tuple(reversed(twos[1])) and d[twos[0]] == -d[twos[1]] and const != 0:
+                    w0 = twos[0]
+                    if w0[0][0] == w0[1][0]:
+                        if w0[0][1] == "" and w0[1][1] == "H" and d[w0] == -const:
+                            bosonic_pair = (w0[0][0], w0[0][0])
+                        elif w0[0][1] == "H" and w0[1][1] == "" and d[w0] == const:
+                            bosonic_pair = (w0[0][0], w0[0][0])
+
+    if has_exp_op and bosonic_pair is not None and np is not None:
+        n_dim = 18
+        a_mat = np.zeros((n_dim, n_dim), dtype=np.complex128)
+        for i in range(n_dim - 1):
+            a_mat[i, i + 1] = math.sqrt(i + 1)
+        adag_mat = a_mat.conj().T
+        id_mat = np.eye(n_dim, dtype=np.complex128)
+        op_name = bosonic_pair[0]
+        s_vars = [s for s in _free_vars([ctx.to_sympy(lhs_raw, evaluate=False), ctx.to_sympy(rhs_raw, evaluate=False)]) if s.name not in op_atoms]
+
+        def eval_fock(n: Any, svals: Dict[str, complex]) -> Any:
+            if isinstance(n, wl.Num):
+                return float(ctx._parse_number(n)) * id_mat
+            if isinstance(n, wl.Sym):
+                if n.name == op_name:
+                    return a_mat
+                if n.name == "I":
+                    return 1j * id_mat
+                if n.name == "Pi":
+                    return math.pi * id_mat
+                if n.name == "E":
+                    return math.e * id_mat
+                if n.name in svals:
+                    return svals[n.name] * id_mat
+                return None
+            if isinstance(n, wl.Call) and isinstance(n.head, wl.Sym):
+                h = n.head.name
+                if h == "Conjugate" and len(n.args) == 1:
+                    if isinstance(n.args[0], wl.Sym) and n.args[0].name in svals:
+                        return complex(svals[n.args[0].name]).conjugate() * id_mat
+                if h == "ConjugateTranspose" and len(n.args) == 1:
+                    m = eval_fock(n.args[0], svals)
+                    return None if m is None else m.conj().T
+                if h == "Transpose" and len(n.args) == 1:
+                    m = eval_fock(n.args[0], svals)
+                    return None if m is None else m.T
+                if h == "Plus":
+                    acc = np.zeros((n_dim, n_dim), dtype=np.complex128)
+                    for a in n.args:
+                        m = eval_fock(a, svals)
+                        if m is None:
+                            return None
+                        acc = acc + m
+                    return acc
+                if h in ("Times", "NonCommutativeMultiply"):
+                    acc = id_mat.copy()
+                    for a in n.args:
+                        m = eval_fock(a, svals)
+                        if m is None:
+                            return None
+                        acc = acc @ m
+                    return acc
+                if h in ("MatrixExp", "Exp") and len(n.args) == 1:
+                    m = eval_fock(n.args[0], svals)
+                    return None if m is None else _np_expm(m)
+                if h in ("Power", "MatrixPower") and len(n.args) == 2:
+                    m = eval_fock(n.args[0], svals)
+                    if m is None:
+                        return None
+                    k_val = int(ctx.to_sympy(n.args[1], evaluate=True))
+                    return np.linalg.matrix_power(m, k_val)
+            return None
+
+        ok = 0
+        for _ in range(4):
+            svals: Dict[str, complex] = {}
+            for sv in s_vars:
+                r = rng.uniform(0.1, 0.35)
+                if assump_map.get(sv.name, {}).get("real"):
+                    svals[sv.name] = r * rng.choice([-1.0, 1.0])
+                else:
+                    th = rng.uniform(-math.pi, math.pi)
+                    svals[sv.name] = r * complex(math.cos(th), math.sin(th))
+            lv = eval_fock(lhs_raw, svals)
+            rv = eval_fock(rhs_raw, svals)
+            if lv is None or rv is None:
+                return make_answer("INCONCLUSIVE")
+            sub_l = lv[:4, :4]
+            sub_r = rv[:4, :4]
+            err = float(np.max(np.abs(sub_l - sub_r)))
+            scale = max(1.0, float(np.max(np.abs(sub_l))), float(np.max(np.abs(sub_r))))
+            if math.isfinite(err) and err <= 1e-8 * scale:
+                ok += 1
+            else:
+                return make_answer("COUNTEREXAMPLE", {
+                    "at": ", ".join(f"{k} = {v:.4g}" for k, v in svals.items()),
+                    "leftValue": str(np.round(sub_l[:2, :2], 5).tolist()),
+                    "rightValue": str(np.round(sub_r[:2, :2], 5).tolist()),
+                })
+        return make_answer("NUMERIC_OK", {"points": ok, "domainKind": "operators", "only": ""}) if ok > 0 else make_answer("INCONCLUSIVE")
+
+    # Extract adjoint rules
+    for a in assums_cc:
+        if not isinstance(a, wl.Call) or not isinstance(a.head, wl.Sym):
+            continue
+        h = a.head.name
+        if h in _MAT_PRED_MAP and len(a.args) == 1 and isinstance(a.args[0], wl.Sym):
+            prop = _MAT_PRED_MAP[h]
+            nm = a.args[0].name
+            if prop == "hermitian":
+                adj_rules[(nm, "H")] = (1, (nm, ""))
+            elif prop == "antihermitian":
+                adj_rules[(nm, "H")] = (-1, (nm, ""))
+            elif prop == "symmetric":
+                adj_rules[(nm, "T")] = (1, (nm, ""))
+            elif prop == "antisymmetric":
+                adj_rules[(nm, "T")] = (-1, (nm, ""))
+        elif h == "Equal" and len(a.args) == 2:
+            l, r = a.args
+            if isinstance(l, wl.Call) and isinstance(l.head, wl.Sym) and l.head.name in ("ConjugateTranspose", "Transpose") and len(l.args) == 1 and isinstance(l.args[0], wl.Sym):
+                tag = "H" if l.head.name == "ConjugateTranspose" else "T"
+                if r == l.args[0]:
+                    adj_rules[(l.args[0].name, tag)] = (1, (l.args[0].name, ""))
+            elif isinstance(r, wl.Call) and isinstance(r.head, wl.Sym) and r.head.name in ("ConjugateTranspose", "Transpose") and len(r.args) == 1 and isinstance(r.args[0], wl.Sym):
+                tag = "H" if r.head.name == "ConjugateTranspose" else "T"
+                if l == r.args[0]:
+                    adj_rules[(r.args[0].name, tag)] = (1, (r.args[0].name, ""))
+
+    # Extract oriented binary rewrite rules: quad, prod, bin-swap
+    quad_rules: List[Tuple[Word, NF]] = []
+    prod_rules: List[Tuple[Word, NF]] = []
+    bin_rules: List[Tuple[Word, NF]] = []
+    seen_lhs: Set[Word] = set()
+
+    for a in assums_cc:
+        if not isinstance(a, wl.Call) or not isinstance(a.head, wl.Sym) or a.head.name != "Equal" or len(a.args) != 2:
+            continue
+        l, r = a.args
+        if isinstance(l, wl.Call) and isinstance(l.head, wl.Sym) and l.head.name in ("ConjugateTranspose", "Transpose"):
+            continue
+        if isinstance(r, wl.Call) and isinstance(r.head, wl.Sym) and r.head.name in ("ConjugateTranspose", "Transpose"):
+            continue
+        l_nf = nc_expand(l)
+        r_nf = nc_expand(r)
+        if l_nf is None or r_nf is None:
+            continue
+        d: NF = {}
+        for w, c in l_nf.items():
+            add_term(d, w, c)
+        for w, c in r_nf.items():
+            add_term(d, w, -c)
+        twos = [w for w in d if len(w) == 2]
+        if len(twos) == 1 and all(len(w) <= 1 for w in d if w != twos[0]):
+            w = twos[0]
+            if w in seen_lhs:
+                continue
+            seen_lhs.add(w)
+            c = d[w]
+            rhs_r = {k: -v / c for k, v in d.items() if k != w}
+            if w[0] == w[1]:
+                quad_rules.append((w, rhs_r))
+            else:
+                prod_rules.append((w, rhs_r))
+        elif len(twos) == 2:
+            w1, w2 = twos
+            if w1 == tuple(reversed(w2)):
+                hi, lo = (w2, w1) if op_less(w1[0], w2[0]) else (w1, w2)
+                if hi in seen_lhs:
+                    continue
+                c_hi = d[hi]
+                c_lo = d[lo]
+                if c_hi.is_number and c_hi != 0:
+                    seen_lhs.add(hi)
+                    rhs_r: NF = {lo: -c_lo / c_hi}
+                    for k, v in d.items():
+                        if k != w1 and k != w2:
+                            rhs_r[k] = -v / c_hi
+                    bin_rules.append((hi, rhs_r))
+
+    all_rules = quad_rules + prod_rules + bin_rules
+
+    def normalize_nf(expr_nf: NF) -> Optional[NF]:
+        if not all_rules:
+            return dict(expr_nf)
+        cur = dict(expr_nf)
+        for _ in range(250):
+            if time.monotonic() > deadline:
+                return None
+            changed = False
+            nxt: NF = {}
+            for w, coeff in cur.items():
+                if coeff == 0:
+                    continue
+                matched = False
+                if len(w) >= 2:
+                    for lhs_w, rhs_r in all_rules:
+                        for idx in range(len(w) - len(lhs_w) + 1):
+                            if w[idx : idx + len(lhs_w)] == lhs_w:
+                                pref = w[:idx]
+                                suff = w[idx + len(lhs_w) :]
+                                for k, rc in rhs_r.items():
+                                    add_term(nxt, pref + k + suff, coeff * rc)
+                                matched = True
+                                changed = True
+                                break
+                        if matched:
+                            break
+                if not matched:
+                    add_term(nxt, w, coeff)
+            cleaned: NF = {}
+            for w, c in nxt.items():
+                sc = sp.simplify(c)
+                if sc != 0:
+                    cleaned[w] = sc
+            cur = cleaned
+            if not changed:
+                return cur
+            if len(cur) > 400:
+                return None
+        return cur
+
+    lhs_nf = nc_expand(lhs_raw)
+    rhs_nf = nc_expand(rhs_raw)
+    if lhs_nf is None or rhs_nf is None:
+        return make_answer("INCONCLUSIVE")
+    lhs_nf = normalize_nf(lhs_nf)
+    rhs_nf = normalize_nf(rhs_nf)
+    if lhs_nf is None or rhs_nf is None:
+        return make_answer("TIMEOUT")
+
+    diff: NF = {}
+    for w, c in lhs_nf.items():
+        add_term(diff, w, c)
+    for w, c in rhs_nf.items():
+        add_term(diff, w, -c)
+    final_diff: NF = {}
+    for w, c in diff.items():
+        sc = sp.simplify(c)
+        if sc != 0:
+            final_diff[w] = sc
+
+    if not final_diff:
+        return make_answer("VERIFIED" if assum_state == "fine" else "UNSURE_ASSUMPTIONS")
+
+    def format_word(w: Word) -> str:
+        if not w:
+            return "1"
+        parts = []
+        for nm, tag in w:
+            disp = _ident_display_name(nm)
+            if tag == "H":
+                parts.append(f"ConjugateTranspose[{disp}]")
+            elif tag == "T":
+                parts.append(f"Transpose[{disp}]")
+            else:
+                parts.append(disp)
+        return " ** ".join(parts)
+
+    def format_nf(nf: NF) -> str:
+        if not nf:
+            return "0"
+        items = []
+        for w in sorted(nf.keys(), key=lambda x: (len(x), [op_key(a) for a in x])):
+            c = nf[w]
+            ws = format_word(w)
+            if not w:
+                items.append(str(c))
+            elif c == 1:
+                items.append(ws)
+            elif c == -1:
+                items.append(f"-{ws}")
+            else:
+                items.append(f"({c})*{ws}")
+        return " + ".join(items)
+
+    extra: Dict[str, Any] = {
+        "usedLeft": format_nf(lhs_nf),
+        "usedRight": format_nf(rhs_nf),
+    }
+
+    # Constant ratio diagnosis (e.g. sign flip -1 or factor 3/2)
+    if rhs_nf and set(lhs_nf.keys()) == set(rhs_nf.keys()):
+        ratios = {sp.simplify(lhs_nf[k] / rhs_nf[k]) for k in lhs_nf}
+        if len(ratios) == 1:
+            r0 = next(iter(ratios))
+            if r0.is_number and r0 != 0 and r0 != 1:
+                extra["relation"] = "ratio"
+                extra["factor"] = ctx.format_display(r0)
+                extra["factorTeX"] = ctx.format_latex(r0)
+
+    # Free-algebra missing-commutativity check & 2x2 integer counterexample
+    free_alg = not all_rules
+    if free_alg and len(op_atoms) >= 2:
+        comm_diff: Dict[Tuple[OpAtom, ...], sp.Expr] = {}
+        for w, c in final_diff.items():
+            sw = tuple(sorted(w, key=op_key))
+            comm_diff[sw] = comm_diff.get(sw, sp.Integer(0)) + c
+        if all(sp.simplify(v) == 0 for v in comm_diff.values()):
+            p1, p2 = sorted(op_atoms)[:2]
+            d1, d2 = _ident_display_name(p1), _ident_display_name(p2)
+            l1, l2 = _ident_latex_name(p1), _ident_latex_name(p2)
+            extra["condition"] = f"{d1} ** {d2} == {d2} ** {d1}"
+            extra["conditionTeX"] = rf"{l1} \, {l2} = {l2} \, {l1}"
+            extra["conditionProved"] = True
+
+        if np is not None:
+            for _ in range(12):
+                mats = {nm: np.array([[rng.randint(-2, 2), rng.randint(-2, 2)], [rng.randint(-2, 2), rng.randint(-2, 2)]], dtype=np.complex128) for nm in sorted(op_atoms)}
+                def eval_nf_mat(nf: NF) -> Any:
+                    acc = np.zeros((2, 2), dtype=np.complex128)
+                    for w, c in nf.items():
+                        prod = np.eye(2, dtype=np.complex128)
+                        for nm, tag in w:
+                            m = mats[nm]
+                            if tag == "H":
+                                m = m.conj().T
+                            elif tag == "T":
+                                m = m.T
+                            prod = prod @ m
+                        acc = acc + complex(c.evalf()) * prod
+                    return acc
+                try:
+                    lm = eval_nf_mat(lhs_nf)
+                    rm = eval_nf_mat(rhs_nf)
+                    if not np.allclose(lm, rm):
+                        extra["at"] = ", ".join(f"{_ident_display_name(k)} = {v.real.astype(int).tolist()}" for k, v in list(mats.items())[:3])
+                        extra["leftValue"] = str(lm.real.astype(int).tolist())
+                        extra["rightValue"] = str(rm.real.astype(int).tolist())
+                        return make_answer("COUNTEREXAMPLE", extra)
+                except Exception:
+                    break
+
+    return make_answer("COUNTEREXAMPLE", extra)
+
+
+def _ident_display_name(name: str) -> str:
+    if name.startswith("WL_"):
+        return name[3:]
+    m = re.fullmatch(r"cap([A-Z])", name)
+    return m.group(1) if m else name
+
+
+def _ident_latex_name(name: str) -> str:
+    return wl._ident_to_latex(name)
+
+
+def _check_matrix_step(
+    lhs_ast: Optional[Any],
+    rhs_ast: Optional[Any],
+    claim_ast: Optional[Any],
+    is_equation: bool,
+    tolerance: Optional[float],
+    mat_assum_asts: Sequence[Any],
+    scalar_assum_parts: Sequence[Any],
+    assump_map: Dict[str, Dict[str, Any]],
+    ctx: wl.WLContext,
+    rng: random.Random,
+    deadline: float,
+    assum_state: str,
+    make_answer: Any,
+) -> Dict[str, Any]:
+    """Engine B: Symbolic matrix canonicalization + class-aware randomized NumPy testing."""
+    if np is None:
+        return make_answer("INCONCLUSIVE")
+
+    mat_syms: Set[str] = set()
+    vec_syms: Set[str] = set()
+    mat_props: Dict[str, Set[str]] = {}
+    mat_field: Dict[str, str] = {}
+    mat_dims: Dict[str, Tuple[Any, Any]] = {}
+    comm_pairs: List[Tuple[str, str]] = []
+    dsu: Dict[Any, Any] = {}
+
+    def find_r(x: Any) -> Any:
+        while x in dsu and dsu[x] != x:
+            x = dsu[x]
+        return x
+
+    def unify(a: Any, b: Any) -> bool:
+        ra, rb = find_r(a), find_r(b)
+        if ra == rb:
+            return True
+        if isinstance(ra, int) and isinstance(rb, int):
+            return False
+        if isinstance(ra, int):
+            dsu[rb] = ra
+        elif isinstance(rb, int):
+            dsu[ra] = rb
+        else:
+            dsu[ra] = rb
+        return True
+
+    def add_prop(s: str, p: str) -> None:
+        mat_props.setdefault(s, set()).add(p)
+
+    def add_field(s: str, f: str) -> None:
+        if s not in mat_field or mat_field[s] == "untyped":
+            mat_field[s] = f
+
+    def set_dim(s: str, r: Any, c: Any) -> bool:
+        if s not in mat_dims:
+            mat_dims[s] = (r, c)
+            return True
+        return unify(mat_dims[s][0], r) and unify(mat_dims[s][1], c)
+
+    def dim_atom(n: Any) -> Any:
+        if isinstance(n, wl.Num):
+            return int(float(n.raw))
+        if isinstance(n, wl.Sym):
+            return n.name
+        return str(n)
+
+    def lhs_names(node: Any) -> List[str]:
+        if isinstance(node, wl.Sym) and node.name not in wl.DOMAIN_NAMES:
+            return [node.name]
+        if isinstance(node, wl.Lst):
+            res: List[str] = []
+            for x in node.items:
+                res.extend(lhs_names(x))
+            return res
+        if isinstance(node, wl.Call) and isinstance(node.head, wl.Sym) and node.head.name == "Alternatives":
+            res = []
+            for x in node.args:
+                res.extend(lhs_names(x))
+            return res
+        return []
+
+    scalar_sym_names = {s.name for p in scalar_assum_parts for s in getattr(p, "free_symbols", ())}
+    shape_ok = True
+
+    for a in mat_assum_asts:
+        if not isinstance(a, wl.Call) or not isinstance(a.head, wl.Sym):
+            continue
+        h = a.head.name
+        if h == "Element" and len(a.args) == 2 and isinstance(a.args[1], wl.Call) and isinstance(a.args[1].head, wl.Sym):
+            spec_h = a.args[1].head.name
+            spec = a.args[1].args
+            syms = lhs_names(a.args[0])
+            if spec_h == "Matrices":
+                dims = spec[0] if spec else None
+                fld = "untyped"
+                if len(spec) >= 2 and isinstance(spec[1], wl.Sym):
+                    fld = "real" if spec[1].name == "Reals" else ("complex" if spec[1].name == "Complexes" else "untyped")
+                sym_tag = spec[2].head.name.lower() if len(spec) >= 3 and isinstance(spec[2], wl.Call) and isinstance(spec[2].head, wl.Sym) else None
+                for s in syms:
+                    mat_syms.add(s)
+                    add_field(s, fld)
+                    if sym_tag in ("symmetric", "antisymmetric", "hermitian"):
+                        add_prop(s, sym_tag)
+                    if isinstance(dims, wl.Lst) and len(dims.items) == 2:
+                        if not set_dim(s, dim_atom(dims.items[0]), dim_atom(dims.items[1])):
+                            shape_ok = False
+            elif spec_h == "Vectors":
+                dim = spec[0] if spec else None
+                fld = "untyped"
+                if len(spec) >= 2 and isinstance(spec[1], wl.Sym):
+                    fld = "real" if spec[1].name == "Reals" else ("complex" if spec[1].name == "Complexes" else "untyped")
+                for s in syms:
+                    vec_syms.add(s)
+                    add_field(s, fld)
+                    if dim is not None:
+                        if not set_dim(s, dim_atom(dim), 1):
+                            shape_ok = False
+        elif h in _MAT_PRED_MAP and len(a.args) == 1 and isinstance(a.args[0], wl.Sym):
+            mat_syms.add(a.args[0].name)
+            add_prop(a.args[0].name, _MAT_PRED_MAP[h])
+        elif h == "Equal" and len(a.args) == 2:
+            l, r = a.args
+            if isinstance(l, wl.Call) and isinstance(l.head, wl.Sym):
+                if l.head.name == "ConjugateTranspose" and len(l.args) == 1 and isinstance(l.args[0], wl.Sym) and r == l.args[0]:
+                    mat_syms.add(r.name); add_prop(r.name, "hermitian")
+                elif l.head.name == "Transpose" and len(l.args) == 1 and isinstance(l.args[0], wl.Sym) and r == l.args[0]:
+                    mat_syms.add(r.name); add_prop(r.name, "symmetric")
+                elif l.head.name == "Dot" and len(l.args) == 2 and isinstance(r, wl.Call) and isinstance(r.head, wl.Sym) and r.head.name == "IdentityMatrix":
+                    a0, a1 = l.args
+                    if isinstance(a0, wl.Call) and isinstance(a0.head, wl.Sym) and a0.head.name == "ConjugateTranspose" and a0.args == (a1,) and isinstance(a1, wl.Sym):
+                        mat_syms.add(a1.name); add_prop(a1.name, "unitary")
+                    elif isinstance(a0, wl.Call) and isinstance(a0.head, wl.Sym) and a0.head.name == "Transpose" and a0.args == (a1,) and isinstance(a1, wl.Sym):
+                        mat_syms.add(a1.name); add_prop(a1.name, "orthogonal")
+                    elif a0 == a1 and isinstance(a0, wl.Sym):
+                        mat_syms.add(a0.name); add_prop(a0.name, "involution")
+                elif l.head.name == "Dot" and len(l.args) == 2 and isinstance(l.args[0], wl.Sym) and isinstance(l.args[1], wl.Sym):
+                    if isinstance(r, wl.Call) and isinstance(r.head, wl.Sym) and r.head.name == "Dot" and r.args == (l.args[1], l.args[0]):
+                        comm_pairs.append((l.args[0].name, l.args[1].name))
+                        mat_syms.add(l.args[0].name); mat_syms.add(l.args[1].name)
+                    elif l.args[0] == l.args[1] and r == l.args[0]:
+                        mat_syms.add(l.args[0].name); add_prop(l.args[0].name, "projector")
+        elif h == "Unequal" and len(a.args) == 2:
+            l, r = a.args
+            if isinstance(l, wl.Call) and isinstance(l.head, wl.Sym) and l.head.name == "Det" and len(l.args) == 1 and isinstance(l.args[0], wl.Sym):
+                if isinstance(r, wl.Num) and r.raw in ("0", "0.0"):
+                    mat_syms.add(l.args[0].name); add_prop(l.args[0].name, "invertible")
+
+    all_asts = [x for x in ([lhs_ast, rhs_ast, claim_ast] + list(mat_assum_asts)) if x is not None]
+
+    # Collect undeclared matrix symbols used inside matrix heads
+    dim_syms: Set[str] = set()
+
+    def scan_dims(n: Any) -> None:
+        if isinstance(n, wl.Call) and isinstance(n.head, wl.Sym):
+            if n.head.name == "IdentityMatrix" and len(n.args) == 1 and isinstance(n.args[0], wl.Sym):
+                dim_syms.add(n.args[0].name)
+            elif n.head.name == "Matrices" and n.args and isinstance(n.args[0], wl.Lst):
+                for x in n.args[0].items:
+                    if isinstance(x, wl.Sym):
+                        dim_syms.add(x.name)
+            elif n.head.name == "Vectors" and n.args and isinstance(n.args[0], wl.Sym):
+                dim_syms.add(n.args[0].name)
+            for a in n.args:
+                scan_dims(a)
+        elif isinstance(n, wl.Lst):
+            for x in n.items:
+                scan_dims(x)
+
+    def scan_mats(n: Any) -> None:
+        if isinstance(n, wl.Call) and isinstance(n.head, wl.Sym):
+            h = n.head.name
+            if h in _MAT_HEADS - {"MatrixPower", "IdentityMatrix"}:
+                for a in n.args:
+                    if isinstance(a, wl.Sym) and a.name not in wl.DOMAIN_NAMES and a.name not in vec_syms and a.name not in scalar_sym_names:
+                        mat_syms.add(a.name)
+                    scan_mats(a)
+            elif h == "MatrixPower" and n.args:
+                if isinstance(n.args[0], wl.Sym) and n.args[0].name not in wl.DOMAIN_NAMES and n.args[0].name not in vec_syms:
+                    mat_syms.add(n.args[0].name)
+                scan_mats(n.args[0])
+            elif h in _MAT_PRED_MAP and len(n.args) == 1:
+                if isinstance(n.args[0], wl.Sym) and n.args[0].name not in vec_syms:
+                    mat_syms.add(n.args[0].name)
+                scan_mats(n.args[0])
+            elif h in ("Plus", "Times", "Equal", "Unequal", "Less", "LessEqual", "Greater", "GreaterEqual", "And", "Or", "Not", "Power"):
+                for a in n.args:
+                    scan_mats(a)
+        elif isinstance(n, wl.Lst):
+            for x in n.items:
+                scan_mats(x)
+
+    for ast in all_asts:
+        scan_dims(ast)
+        scan_mats(ast)
+
+    mat_syms -= vec_syms
+    mat_syms -= dim_syms
+
+    default_dim = "__quod_n__"
+    for s in mat_syms:
+        if s not in mat_dims:
+            mat_dims[s] = (default_dim, default_dim)
+        add_field(s, "untyped")
+    for v in vec_syms:
+        if v not in mat_dims:
+            mat_dims[v] = (default_dim, 1)
+        add_field(v, "untyped")
+
+    sq_props = {"symmetric", "antisymmetric", "hermitian", "antihermitian", "unitary", "orthogonal", "pd", "psd", "diagonal", "normal", "invertible", "projector", "involution"}
+    for s in mat_syms:
+        if mat_props.get(s, set()) & sq_props:
+            if not unify(mat_dims[s][0], mat_dims[s][1]):
+                shape_ok = False
+
+    def expr_shape(n: Any) -> Optional[Tuple[Any, Any]]:
+        nonlocal shape_ok
+        if isinstance(n, wl.Sym):
+            return mat_dims.get(n.name)
+        if isinstance(n, wl.Num):
+            return None
+        if isinstance(n, wl.Call) and isinstance(n.head, wl.Sym):
+            h = n.head.name
+            if h == "IdentityMatrix" and len(n.args) == 1:
+                d = dim_atom(n.args[0])
+                return (d, d)
+            if h in ("Transpose", "ConjugateTranspose", "PseudoInverse") and len(n.args) == 1:
+                sh = expr_shape(n.args[0])
+                return (sh[1], sh[0]) if sh else None
+            if h in ("Inverse", "MatrixExp", "MatrixLog") and len(n.args) == 1:
+                sh = expr_shape(n.args[0])
+                if sh and not unify(sh[0], sh[1]):
+                    shape_ok = False
+                return sh
+            if h == "MatrixPower" and len(n.args) == 2:
+                sh = expr_shape(n.args[0])
+                if sh and not unify(sh[0], sh[1]):
+                    shape_ok = False
+                return sh
+            if h in ("Tr", "Det") and len(n.args) == 1:
+                sh = expr_shape(n.args[0])
+                if sh and not unify(sh[0], sh[1]):
+                    shape_ok = False
+                return None
+            if h == "Dot":
+                cur = expr_shape(n.args[0]) if n.args else None
+                for a in n.args[1:]:
+                    nxt = expr_shape(a)
+                    if cur is None:
+                        cur = nxt
+                    elif nxt is not None:
+                        if not unify(cur[1], nxt[0]):
+                            shape_ok = False
+                        cur = (cur[0], nxt[1])
+                return cur
+            if h == "Plus":
+                cur = None
+                for a in n.args:
+                    nxt = expr_shape(a)
+                    if nxt is not None:
+                        if cur is None:
+                            cur = nxt
+                        else:
+                            if not unify(cur[0], nxt[0]) or not unify(cur[1], nxt[1]):
+                                shape_ok = False
+                return cur
+            if h in ("Times", "Divide"):
+                cur = None
+                for a in n.args:
+                    nxt = expr_shape(a)
+                    if nxt is not None and nxt != (1, 1):
+                        cur = nxt
+                return cur
+            if h == "Power" and n.args:
+                return expr_shape(n.args[0])
+            if h in ("Greater", "GreaterEqual", "Less", "LessEqual", "Equal", "Unequal", "And", "Or", "Not"):
+                for a in n.args:
+                    expr_shape(a)
+                return None
+        return None
+
+    if is_equation and lhs_ast is not None and rhs_ast is not None:
+        sa = expr_shape(lhs_ast)
+        sb = expr_shape(rhs_ast)
+        if sa and sb and sa != (1, 1) and sb != (1, 1):
+            if not unify(sa[0], sb[0]) or not unify(sa[1], sb[1]):
+                shape_ok = False
+    for ast in all_asts:
+        if isinstance(ast, wl.Call) and isinstance(ast.head, wl.Sym) and ast.head.name in ("Equal", "Unequal") and len(ast.args) == 2:
+            sa = expr_shape(ast.args[0])
+            sb = expr_shape(ast.args[1])
+            if sa and sb and sa != (1, 1) and sb != (1, 1):
+                if not unify(sa[0], sb[0]) or not unify(sa[1], sb[1]):
+                    shape_ok = False
+        elif isinstance(ast, wl.Call) and isinstance(ast.head, wl.Sym) and ast.head.name in _MAT_PRED_MAP and len(ast.args) == 1:
+            sa = expr_shape(ast.args[0])
+            if sa and not unify(sa[0], sa[1]):
+                shape_ok = False
+        else:
+            expr_shape(ast)
+
+    if not shape_ok:
+        return make_answer("SHAPES")
+    if not mat_syms and not vec_syms and not dim_syms:
+        return make_answer("INCONCLUSIVE")
+
+    # Symbolic canonicalization pass (for equations without tolerance)
+    def sym_norm(n: Any) -> Any:
+        if isinstance(n, wl.Call) and isinstance(n.head, wl.Sym):
+            h = n.head.name
+            args = tuple(sym_norm(a) for a in n.args)
+            if h in ("Transpose", "ConjugateTranspose") and len(args) == 1:
+                x = args[0]
+                if isinstance(x, wl.Sym):
+                    ps = mat_props.get(x.name, set())
+                    if h == "ConjugateTranspose" and "hermitian" in ps:
+                        return x
+                    if h == "ConjugateTranspose" and "antihermitian" in ps:
+                        return wl.Call(wl.Sym("Times"), (wl.Num("-1"), x))
+                    if h == "Transpose" and "symmetric" in ps:
+                        return x
+                    if h == "Transpose" and "antisymmetric" in ps:
+                        return wl.Call(wl.Sym("Times"), (wl.Num("-1"), x))
+                if isinstance(x, wl.Call) and isinstance(x.head, wl.Sym):
+                    if x.head.name == h and len(x.args) == 1:
+                        return x.args[0]
+                    if x.head.name == "Dot":
+                        rev = tuple(sym_norm(wl.Call(wl.Sym(h), (t,))) for t in reversed(x.args))
+                        return wl.Call(wl.Sym("Dot"), rev)
+                    if x.head.name == "Plus":
+                        return wl.Call(wl.Sym("Plus"), tuple(sym_norm(wl.Call(wl.Sym(h), (t,))) for t in x.args))
+                    if x.head.name == "IdentityMatrix":
+                        return x
+                return wl.Call(wl.Sym(h), args)
+            if h == "Tr" and len(args) == 1:
+                x = args[0]
+                if isinstance(x, wl.Call) and isinstance(x.head, wl.Sym):
+                    if x.head.name == "Transpose" and len(x.args) == 1:
+                        return sym_norm(wl.Call(wl.Sym("Tr"), x.args))
+                    if x.head.name == "Plus":
+                        return wl.Call(wl.Sym("Plus"), tuple(sym_norm(wl.Call(wl.Sym("Tr"), (t,))) for t in x.args))
+                    if x.head.name == "Dot" and len(x.args) >= 2:
+                        rots = [x.args[k:] + x.args[:k] for k in range(len(x.args))]
+                        best = min(rots, key=repr)
+                        return wl.Call(wl.Sym("Tr"), (wl.Call(wl.Sym("Dot"), best),))
+                return wl.Call(wl.Sym("Tr"), args)
+            if h == "Det" and len(args) == 1:
+                x = args[0]
+                if isinstance(x, wl.Call) and isinstance(x.head, wl.Sym) and x.head.name == "Transpose" and len(x.args) == 1:
+                    return sym_norm(wl.Call(wl.Sym("Det"), x.args))
+            if h == "Inverse" and len(args) == 1:
+                x = args[0]
+                if isinstance(x, wl.Call) and isinstance(x.head, wl.Sym):
+                    if x.head.name == "Inverse" and len(x.args) == 1:
+                        return x.args[0]
+                    if x.head.name == "IdentityMatrix":
+                        return x
+            if h == "Dot":
+                flat: List[Any] = []
+                for a in args:
+                    if isinstance(a, wl.Call) and isinstance(a.head, wl.Sym) and a.head.name == "IdentityMatrix":
+                        continue
+                    flat.append(a)
+                if not flat:
+                    return args[0]
+                return flat[0] if len(flat) == 1 else wl.Call(wl.Sym("Dot"), tuple(flat))
+            return wl.Call(wl.Sym(h), args)
+        return n
+
+    if is_equation and tolerance is None and lhs_ast is not None and rhs_ast is not None:
+        if sym_norm(lhs_ast) == sym_norm(rhs_ast):
+            return make_answer("VERIFIED" if assum_state == "fine" else "UNSURE_ASSUMPTIONS")
+
+    # === Randomized Concrete Matrix Sampling ===
+    all_dim_keys = sorted({find_r(d) for sh in mat_dims.values() for d in sh if not isinstance(find_r(d), int)})
+    has_rect = len(all_dim_keys) > 1
+    scalar_vars = [
+        s for s in _free_vars([ctx.to_sympy(a, evaluate=False) for a in ([lhs_ast, rhs_ast, claim_ast] if is_equation else [claim_ast]) if a is not None])
+        if s.name not in mat_syms and s.name not in vec_syms and s.name not in dim_syms
+    ]
+    uses_inv = any(_ast_has_head(a, {"Inverse", "MatrixLog"}) for a in all_asts)
+
+    def choose_sizes() -> List[Dict[Any, int]]:
+        if not all_dim_keys:
+            return [{} for _ in range(7)]
+        if not has_rect:
+            d = all_dim_keys[0]
+            return [{d: n} for n in (2, 2, 3, 3, 3, 4, 4)]
+        pool = [(2, 3, 4), (3, 2, 4), (4, 2, 3), (2, 4, 3), (3, 4, 2), (4, 3, 2), (2, 3, 4)]
+        return [{dk: pool[i][j % 3] for j, dk in enumerate(all_dim_keys)} for i in range(7)]
+
+    def draw_raw(r: int, c: int, fld: str, int_mode: bool = False) -> Any:
+        if int_mode:
+            re_m = np.array([[rng.randint(-3, 3) for _ in range(c)] for _ in range(r)], dtype=np.complex128)
+            if fld == "real":
+                return re_m
+            im_m = np.array([[rng.randint(-2, 2) for _ in range(c)] for _ in range(r)], dtype=np.complex128)
+            return re_m + 1j * im_m
+        re_m = np.array([[rng.uniform(-1.5, 1.5) for _ in range(c)] for _ in range(r)], dtype=np.complex128)
+        if fld == "real":
+            return re_m
+        im_m = np.array([[rng.uniform(-1.5, 1.5) for _ in range(c)] for _ in range(r)], dtype=np.complex128)
+        return re_m + 1j * im_m
+
+    def draw_matrix(r: int, c: int, fld_in: str, props: Set[str], trial_idx: int, int_mode: bool = False) -> Any:
+        fld = "real" if fld_in == "real" else "complex"
+        if r != c:
+            return draw_raw(r, c, fld, int_mode)
+        id_m = np.eye(r, dtype=np.complex128)
+        if "pd" in props:
+            g = draw_raw(r, r, fld, False)
+            return (g.T @ g if fld == "real" else g.conj().T @ g) + 0.5 * id_m
+        if "psd" in props:
+            if trial_idx % 2 == 0 and r >= 2:
+                g = draw_raw(r - 1, r, fld, False)
+                return g.T @ g if fld == "real" else g.conj().T @ g
+            g = draw_raw(r, r, fld, False)
+            return (g.T @ g if fld == "real" else g.conj().T @ g) + 0.3 * id_m
+        if "unitary" in props:
+            g = draw_raw(r, r, "complex", False)
+            h = 0.5 * (g + g.conj().T)
+            return _np_expm(1j * h)
+        if "orthogonal" in props:
+            g = draw_raw(r, r, "real", False)
+            h = 0.5 * (g - g.T)
+            u = _np_expm(h).real.astype(np.complex128)
+            if trial_idx % 2 == 1:
+                u[0, :] = -u[0, :]
+            return u
+        if "hermitian" in props:
+            g = draw_raw(r, r, fld, int_mode)
+            return 0.5 * (g + (g.T if fld == "real" else g.conj().T))
+        if "antihermitian" in props:
+            g = draw_raw(r, r, fld, int_mode)
+            return 0.5 * (g - (g.T if fld == "real" else g.conj().T))
+        if "symmetric" in props:
+            g = draw_raw(r, r, fld, int_mode)
+            return 0.5 * (g + g.T)
+        if "antisymmetric" in props:
+            g = draw_raw(r, r, fld, int_mode)
+            return 0.5 * (g - g.T)
+        if "diagonal" in props:
+            vals = [rng.uniform(-2, 2) if fld == "real" else rng.uniform(-2, 2) + 1j * rng.uniform(-2, 2) for _ in range(r)]
+            return np.diag(np.array(vals, dtype=np.complex128))
+        if "normal" in props:
+            g = draw_raw(r, r, fld, False)
+            u = _np_expm(0.5 * (g - g.T) if fld == "real" else 0.5j * (g + g.conj().T))
+            vals = [rng.uniform(-2, 2) if fld == "real" else rng.uniform(-2, 2) + 1j * rng.uniform(-2, 2) for _ in range(r)]
+            return u @ np.diag(np.array(vals, dtype=np.complex128)) @ u.conj().T
+        if "projector" in props:
+            g = draw_raw(r, r, fld, False)
+            u = _np_expm(0.5 * (g - g.T) if fld == "real" else 0.5j * (g + g.conj().T))
+            vals = [rng.choice([0.0, 1.0]) for _ in range(r)]
+            return u @ np.diag(np.array(vals, dtype=np.complex128)) @ u.conj().T
+        if "involution" in props:
+            g = draw_raw(r, r, fld, False)
+            u = _np_expm(0.5 * (g - g.T) if fld == "real" else 0.5j * (g + g.conj().T))
+            vals = [rng.choice([-1.0, 1.0]) for _ in range(r)]
+            return u @ np.diag(np.array(vals, dtype=np.complex128)) @ u.conj().T
+        if "invertible" in props or uses_inv:
+            for _ in range(12):
+                m = draw_raw(r, r, fld, int_mode)
+                if abs(np.linalg.det(m)) > 1e-3:
+                    return m
+            return draw_raw(r, r, fld, False) + 2.0 * id_m
+        for _ in range(6):
+            m = draw_raw(r, r, fld, int_mode)
+            if not int_mode or abs(np.linalg.det(m)) > 0.5:
+                return m
+        return m
+
+    def draw_values(dmap: Dict[Any, int], trial_idx: int, field_override: Optional[str] = None, extra_prop: Optional[str] = None, force_commute: bool = False, int_mode: bool = False) -> Dict[str, Any]:
+        vals: Dict[str, Any] = {}
+        for dk, dv in dmap.items():
+            if isinstance(dk, str):
+                vals[dk] = dv
+        for sv in scalar_vars:
+            p = assump_map.get(sv.name, {})
+            if int_mode:
+                vals[sv.name] = float(rng.randint(1, 4))
+            elif p.get("integer"):
+                vals[sv.name] = float(rng.randint(1, 5))
+            elif p.get("positive"):
+                vals[sv.name] = rng.uniform(0.4, 2.5)
+            elif p.get("negative"):
+                vals[sv.name] = -rng.uniform(0.4, 2.5)
+            elif p.get("real"):
+                vals[sv.name] = rng.uniform(0.4, 2.5) * rng.choice([-1.0, 1.0])
+            else:
+                th = rng.uniform(-math.pi, math.pi)
+                vals[sv.name] = rng.uniform(0.4, 2.5) * complex(math.cos(th), math.sin(th))
+        dim_of = lambda x: dmap.get(find_r(x), find_r(x)) if not isinstance(find_r(x), int) else find_r(x)
+        for ds in dim_syms:
+            dv = dim_of(ds)
+            if isinstance(dv, int):
+                vals[ds] = dv
+        # Build commuting cliques per compatible square dimension so X.Y == Y.X works alongside rectangular matrices
+        clique_map: Dict[str, int] = {}
+        clique_u: Dict[int, Any] = {}
+        if force_commute or comm_pairs:
+            if force_commute:
+                sq_all = [s for s in sorted(mat_syms) if dim_of(mat_dims[s][0]) == dim_of(mat_dims[s][1])]
+                edges = [(s1, s2) for i, s1 in enumerate(sq_all) for s2 in sq_all[i + 1 :] if dim_of(mat_dims[s1][0]) == dim_of(mat_dims[s2][0])]
+            else:
+                edges = list(comm_pairs)
+            nodes = sorted({s for pair in edges for s in pair})
+            visited: Set[str] = set()
+            cid = 0
+            for seed in nodes:
+                if seed in visited:
+                    continue
+                comp: List[str] = []
+                stack = [seed]
+                while stack:
+                    cur = stack.pop()
+                    if cur in visited:
+                        continue
+                    visited.add(cur)
+                    comp.append(cur)
+                    for e1, e2 in edges:
+                        if e1 == cur and e2 not in visited:
+                            stack.append(e2)
+                        elif e2 == cur and e1 not in visited:
+                            stack.append(e1)
+                if len(comp) >= 2:
+                    dim_n = int(dim_of(mat_dims[comp[0]][0]))
+                    if all(int(dim_of(mat_dims[m][0])) == dim_n and int(dim_of(mat_dims[m][1])) == dim_n for m in comp):
+                        cid += 1
+                        fld_c = "real" if field_override == "real" else "complex"
+                        gc = draw_raw(dim_n, dim_n, fld_c, False)
+                        clique_u[cid] = _np_expm(0.5 * (gc - gc.T) if fld_c == "real" else 0.5j * (gc + gc.conj().T))
+                        for m in comp:
+                            clique_map[m] = cid
+        for s in sorted(mat_syms):
+            r = int(dim_of(mat_dims[s][0]))
+            c = int(dim_of(mat_dims[s][1]))
+            fld = field_override if field_override is not None else mat_field.get(s, "untyped")
+            ps = set(mat_props.get(s, set()))
+            if extra_prop:
+                ps.add(extra_prop)
+            if s in clique_map:
+                u_mat = clique_u[clique_map[s]]
+                is_real_spec = (fld == "real") or bool(ps & {"hermitian", "symmetric", "pd", "psd"})
+                spec = [rng.uniform(0.5, 2.5) if "pd" in ps else (rng.uniform(-2, 2) if is_real_spec else rng.uniform(-2, 2) + 1j * rng.uniform(-2, 2)) for _ in range(r)]
+                vals[s] = u_mat @ np.diag(np.array(spec, dtype=np.complex128)) @ u_mat.conj().T
+            else:
+                vals[s] = draw_matrix(r, c, fld, ps, trial_idx, int_mode)
+        for v in sorted(vec_syms):
+            r = int(dim_of(mat_dims[v][0]))
+            fld = field_override if field_override is not None else mat_field.get(v, "untyped")
+            vals[v] = draw_raw(r, 1, "real" if fld == "real" else "complex", int_mode)
+        return vals
+
+    def squeeze1(x: Any) -> Any:
+        if isinstance(x, np.ndarray) and x.shape == (1, 1):
+            return complex(x[0, 0])
+        return x
+
+    def mat_prop_num(prop: str, m: Any) -> bool:
+        if not isinstance(m, np.ndarray) or m.ndim != 2 or m.shape[0] != m.shape[1]:
+            return False
+        n = m.shape[0]
+        id_m = np.eye(n, dtype=np.complex128)
+        scale = max(1.0, float(np.max(np.abs(m))))
+        tol_p = 1e-7
+        if prop == "hermitian":
+            return float(np.max(np.abs(m - m.conj().T))) <= tol_p * scale
+        if prop == "antihermitian":
+            return float(np.max(np.abs(m + m.conj().T))) <= tol_p * scale
+        if prop == "symmetric":
+            return float(np.max(np.abs(m - m.T))) <= tol_p * scale
+        if prop == "antisymmetric":
+            return float(np.max(np.abs(m + m.T))) <= tol_p * scale
+        if prop == "unitary":
+            return float(np.max(np.abs(m.conj().T @ m - id_m))) <= tol_p * scale
+        if prop == "orthogonal":
+            return float(np.max(np.abs(m.imag))) <= tol_p * scale and float(np.max(np.abs(m.T @ m - id_m))) <= tol_p * scale
+        if prop == "pd":
+            if float(np.max(np.abs(m - m.conj().T))) > tol_p * scale:
+                return False
+            eigs = np.linalg.eigvalsh(0.5 * (m + m.conj().T))
+            return float(np.min(eigs)) > 1e-9
+        if prop == "psd":
+            if float(np.max(np.abs(m - m.conj().T))) > tol_p * scale:
+                return False
+            eigs = np.linalg.eigvalsh(0.5 * (m + m.conj().T))
+            return float(np.min(eigs)) > -1e-7 * scale
+        if prop == "diagonal":
+            return float(np.max(np.abs(m - np.diag(np.diag(m))))) <= tol_p * scale
+        if prop == "normal":
+            return float(np.max(np.abs(m @ m.conj().T - m.conj().T @ m))) <= tol_p * scale * scale
+        if prop == "invertible":
+            return abs(np.linalg.det(m)) > 1e-10
+        return False
+
+    def eval_mat(n: Any, vals: Dict[str, Any]) -> Any:
+        if isinstance(n, wl.Num):
+            return float(ctx._parse_number(n))
+        if isinstance(n, wl.Sym):
+            if n.name == "I":
+                return 1j
+            if n.name == "Pi":
+                return math.pi
+            if n.name == "E":
+                return math.e
+            if n.name in vals:
+                return vals[n.name]
+            return None
+        if isinstance(n, wl.Call) and isinstance(n.head, wl.Sym):
+            h = n.head.name
+            if h in _MAT_PRED_MAP and len(n.args) == 1:
+                m = eval_mat(n.args[0], vals)
+                return None if m is None else mat_prop_num(_MAT_PRED_MAP[h], m)
+            if h == "IdentityMatrix" and len(n.args) == 1:
+                k = eval_mat(n.args[0], vals)
+                return None if k is None else np.eye(int(round(complex(k).real)), dtype=np.complex128)
+            if h == "Transpose" and len(n.args) == 1:
+                m = eval_mat(n.args[0], vals)
+                return None if m is None else (m.T if isinstance(m, np.ndarray) else m)
+            if h == "ConjugateTranspose" and len(n.args) == 1:
+                m = eval_mat(n.args[0], vals)
+                return None if m is None else (m.conj().T if isinstance(m, np.ndarray) else complex(m).conjugate())
+            if h == "Inverse" and len(n.args) == 1:
+                m = eval_mat(n.args[0], vals)
+                return None if not isinstance(m, np.ndarray) else np.linalg.inv(m)
+            if h == "PseudoInverse" and len(n.args) == 1:
+                m = eval_mat(n.args[0], vals)
+                return None if not isinstance(m, np.ndarray) else np.linalg.pinv(m)
+            if h == "MatrixExp" and len(n.args) == 1:
+                m = eval_mat(n.args[0], vals)
+                return None if not isinstance(m, np.ndarray) else _np_expm(m)
+            if h == "MatrixPower" and len(n.args) == 2:
+                m = eval_mat(n.args[0], vals)
+                k = eval_mat(n.args[1], vals)
+                if not isinstance(m, np.ndarray) or k is None:
+                    return None
+                return np.linalg.matrix_power(m, int(round(complex(k).real)))
+            if h == "Tr" and len(n.args) == 1:
+                m = eval_mat(n.args[0], vals)
+                return None if not isinstance(m, np.ndarray) else complex(np.trace(m))
+            if h == "Det" and len(n.args) == 1:
+                m = eval_mat(n.args[0], vals)
+                return None if not isinstance(m, np.ndarray) else complex(np.linalg.det(m))
+            if h == "KroneckerProduct" and len(n.args) == 2:
+                a = eval_mat(n.args[0], vals)
+                b = eval_mat(n.args[1], vals)
+                return None if (not isinstance(a, np.ndarray) or not isinstance(b, np.ndarray)) else np.kron(a, b)
+            if h == "Dot":
+                acc = eval_mat(n.args[0], vals)
+                for a in n.args[1:]:
+                    nxt = eval_mat(a, vals)
+                    if acc is None or nxt is None:
+                        return None
+                    if isinstance(acc, np.ndarray) and isinstance(nxt, np.ndarray):
+                        acc = acc @ nxt
+                    else:
+                        acc = squeeze1(acc) * squeeze1(nxt)
+                return acc
+            if h == "Plus":
+                items = [eval_mat(a, vals) for a in n.args]
+                if any(x is None for x in items):
+                    return None
+                if any(isinstance(x, np.ndarray) and x.shape != (1, 1) for x in items):
+                    acc = items[0]
+                    for x in items[1:]:
+                        acc = acc + squeeze1(x)
+                    return acc
+                return sum(squeeze1(x) for x in items)
+            if h == "Times":
+                items = [eval_mat(a, vals) for a in n.args]
+                if any(x is None for x in items):
+                    return None
+                acc = squeeze1(items[0])
+                for x in items[1:]:
+                    acc = acc * squeeze1(x)
+                return acc
+            if h == "Divide" and len(n.args) == 2:
+                a = eval_mat(n.args[0], vals)
+                b = eval_mat(n.args[1], vals)
+                if a is None or b is None:
+                    return None
+                return squeeze1(a) / squeeze1(b)
+            if h == "Power" and len(n.args) == 2:
+                a = eval_mat(n.args[0], vals)
+                b = eval_mat(n.args[1], vals)
+                if a is None or b is None:
+                    return None
+                return squeeze1(a) ** squeeze1(b)
+            if h == "Conjugate" and len(n.args) == 1:
+                a = eval_mat(n.args[0], vals)
+                return None if a is None else np.conjugate(a)
+            if h in ("Greater", "GreaterEqual", "Less", "LessEqual", "Equal", "Unequal") and len(n.args) == 2:
+                l = squeeze1(eval_mat(n.args[0], vals))
+                r = squeeze1(eval_mat(n.args[1], vals))
+                if l is None or r is None:
+                    return None
+                lc, rc = complex(l), complex(r)
+                if h == "Greater":
+                    return lc.real > rc.real + 1e-9 * max(1.0, abs(rc.real)) and abs(lc.imag) < 1e-7
+                if h == "GreaterEqual":
+                    return lc.real >= rc.real - 1e-9 * max(1.0, abs(rc.real)) and abs(lc.imag) < 1e-7
+                if h == "Less":
+                    return lc.real < rc.real - 1e-9 * max(1.0, abs(rc.real)) and abs(lc.imag) < 1e-7
+                if h == "LessEqual":
+                    return lc.real <= rc.real + 1e-9 * max(1.0, abs(rc.real)) and abs(lc.imag) < 1e-7
+                if h == "Equal":
+                    return abs(lc - rc) <= 1e-7 * max(1.0, abs(lc), abs(rc))
+                if h == "Unequal":
+                    return abs(lc - rc) > 1e-7 * max(1.0, abs(lc), abs(rc))
+        return None
+
+    def run_trials(field_override: Optional[str] = None, extra_prop: Optional[str] = None, force_commute: bool = False, max_trials: int = 7, int_mode: bool = False) -> Tuple[int, Optional[Tuple[Any, Any, Any]], List[Dict[Any, int]]]:
+        sizes_list = choose_sizes()
+        ok = 0
+        used: List[Dict[Any, int]] = []
+        tol_eff = 1e-7 if tolerance is None else tolerance
+        for i in range(max_trials):
+            dmap = sizes_list[i % len(sizes_list)]
+            vals = draw_values(dmap, i, field_override, extra_prop, force_commute, int_mode)
+            try:
+                if is_equation and lhs_ast is not None and rhs_ast is not None:
+                    lv = squeeze1(eval_mat(lhs_ast, vals))
+                    rv = squeeze1(eval_mat(rhs_ast, vals))
+                    if lv is None or rv is None:
+                        continue
+                    if isinstance(lv, np.ndarray) and isinstance(rv, np.ndarray) and lv.shape != rv.shape:
+                        return 0, ("shapes", lv, rv), used
+                    err = float(np.max(np.abs(np.asarray(lv) - np.asarray(rv))))
+                    scale = max(1.0, float(np.max(np.abs(np.asarray(lv)))), float(np.max(np.abs(np.asarray(rv)))))
+                    if not math.isfinite(err):
+                        continue
+                    if err <= tol_eff * scale:
+                        ok += 1
+                        used.append(dmap)
+                    else:
+                        return ok, (vals, lv, rv), used
+                elif claim_ast is not None:
+                    cv = eval_mat(claim_ast, vals)
+                    if cv is True:
+                        ok += 1
+                        used.append(dmap)
+                    elif cv is False:
+                        return ok, (vals, False, True), used
+            except (np.linalg.LinAlgError, ValueError, ZeroDivisionError):
+                continue
+        return ok, None, used
+
+    ok, bad, used_sizes = run_trials(None, None, bool(comm_pairs), 7, False)
+    if bad is not None and bad[0] == "shapes":
+        return make_answer("SHAPES")
+    if bad is None:
+        if not all_dim_keys:
+            sizes_label = ""
+        elif not has_rect and used_sizes:
+            ns = sorted({v for dm in used_sizes for v in dm.values()})
+            sizes_label = f"{ns[0]}×{ns[0]}" if len(ns) == 1 else f"{ns[0]}×{ns[0]}–{ns[-1]}×{ns[-1]}"
+        else:
+            sizes_label = "mixed rectangular"
+        return make_answer("NUMERIC_OK", {"points": ok, "domainKind": "matrices", "sizes": sizes_label, "only": ""}) if ok > 0 else make_answer("INCONCLUSIVE")
+
+    # Try small integer 2x2 counterexample when polynomial/rational
+    if is_equation and not has_rect and not any(_ast_has_head(a, {"MatrixExp", "MatrixLog"}) for a in all_asts):
+        _, bad_int, _ = run_trials(None, None, bool(comm_pairs), 6, True)
+        if bad_int is not None and bad_int[0] != "shapes":
+            bad = bad_int
+
+    def fmt_val(v: Any) -> str:
+        if isinstance(v, np.ndarray):
+            arr = np.round(v.real, 5).tolist() if np.max(np.abs(v.imag)) < 1e-9 else np.round(v, 5).tolist()
+            return str(arr)
+        if isinstance(v, complex):
+            return f"{v.real:.5g}" if abs(v.imag) < 1e-9 else f"{v.real:.5g} + {v.imag:.5g}*I"
+        return str(v)
+
+    extra: Dict[str, Any] = {
+        "at": ", ".join(f"{_ident_display_name(k)} = {fmt_val(bad[0][k])}" for k in sorted(mat_syms | vec_syms)[:3] if k in bad[0]),
+        "leftValue": fmt_val(bad[1]),
+        "rightValue": fmt_val(bad[2]),
+    }
+
+    # Matrix-aware constant ratio diagnosis
+    if is_equation and not isinstance(bad[1], bool):
+        a_flat = np.asarray(bad[1], dtype=np.complex128).ravel()
+        b_flat = np.asarray(bad[2], dtype=np.complex128).ravel()
+        nz = np.abs(b_flat) > 1e-7
+        if np.any(nz):
+            idx0 = int(np.argmax(nz))
+            r0 = a_flat[idx0] / b_flat[idx0]
+            if float(np.max(np.abs(a_flat - r0 * b_flat))) <= 1e-6 * max(1.0, float(np.max(np.abs(a_flat))), float(np.max(np.abs(b_flat)))):
+                cands = [
+                    (-1, sp.Integer(-1)), (2, sp.Integer(2)), (-2, sp.Integer(-2)),
+                    (0.5, sp.Rational(1, 2)), (-0.5, sp.Rational(-1, 2)),
+                    (4, sp.Integer(4)), (0.25, sp.Rational(1, 4)),
+                    (1j, sp.I), (-1j, -sp.I),
+                ]
+                for cv, csym in cands:
+                    if abs(r0 - cv) <= 1e-6 * max(1.0, abs(cv)):
+                        extra_ok = 0
+                        dmap0 = choose_sizes()[0]
+                        for k in range(2):
+                            vals2 = draw_values(dmap0, k + 10, None, None, bool(comm_pairs), False)
+                            try:
+                                l2 = np.asarray(squeeze1(eval_mat(lhs_ast, vals2)), dtype=np.complex128)
+                                r2 = np.asarray(squeeze1(eval_mat(rhs_ast, vals2)), dtype=np.complex128)
+                                if l2.shape == r2.shape and float(np.max(np.abs(l2 - cv * r2))) <= 1e-6 * max(1.0, float(np.max(np.abs(l2))), float(np.max(np.abs(r2)))):
+                                    extra_ok += 1
+                            except Exception:
+                                pass
+                        if extra_ok >= 2:
+                            extra["relation"] = "ratio"
+                            extra["factor"] = ctx.format_display(csym)
+                            extra["factorTeX"] = ctx.format_latex(csym)
+                        break
+
+    # Probe missing assumptions
+    is_cond = False
+    untyped = [s for s in sorted(mat_syms | vec_syms) if mat_field.get(s, "untyped") == "untyped"]
+    sq_mats = [s for s in sorted(mat_syms) if find_r(mat_dims[s][0]) == find_r(mat_dims[s][1])]
+    if untyped:
+        ok_r, bad_r, _ = run_trials("real", None, bool(comm_pairs), 4, False)
+        if ok_r >= 3 and bad_r is None:
+            is_cond = True
+            s0 = untyped[0]
+            d0 = mat_dims[s0]
+            d0_s = f"{{{_ident_display_name(str(d0[0]))}, {_ident_display_name(str(d0[1]))}}}"
+            extra["condition"] = f"Element[{_ident_display_name(s0)}, Matrices[{d0_s}, Reals]]"
+            extra["conditionTeX"] = rf"{_ident_latex_name(s0)} \in \mathbb{{R}}^{{{_ident_display_name(str(d0[0]))}\times {_ident_display_name(str(d0[1]))}}}"
+            extra["conditionProved"] = False
+    if not is_cond and len(sq_mats) >= 2 and not comm_pairs:
+        ok_c, bad_c, _ = run_trials(None, None, True, 4, False)
+        if ok_c >= 3 and bad_c is None:
+            p1, p2 = sq_mats[0], sq_mats[1]
+            extra["condition"] = f"{_ident_display_name(p1)} . {_ident_display_name(p2)} == {_ident_display_name(p2)} . {_ident_display_name(p1)}"
+            extra["conditionTeX"] = rf"{_ident_latex_name(p1)} \cdot {_ident_latex_name(p2)} = {_ident_latex_name(p2)} \cdot {_ident_latex_name(p1)}"
+            extra["conditionProved"] = False
+    if not is_cond and "condition" not in extra and sq_mats and not any(mat_props.get(s, set()) & {"hermitian", "symmetric"} for s in sq_mats):
+        ok_h, bad_h, _ = run_trials(None, "hermitian", False, 4, False)
+        if ok_h >= 3 and bad_h is None:
+            p1 = sq_mats[0]
+            extra["condition"] = f"ConjugateTranspose[{_ident_display_name(p1)}] == {_ident_display_name(p1)}"
+            extra["conditionTeX"] = rf"{_ident_latex_name(p1)}^{{\dagger}} = {_ident_latex_name(p1)}"
+            extra["conditionProved"] = False
+    if not is_cond and "condition" not in extra and sq_mats and not any(mat_props.get(s, set()) & {"unitary", "orthogonal"} for s in sq_mats):
+        ok_u, bad_u, _ = run_trials(None, "unitary", False, 4, False)
+        if ok_u >= 3 and bad_u is None:
+            p1 = sq_mats[0]
+            d1 = _ident_display_name(str(find_r(mat_dims[p1][0])))
+            extra["condition"] = f"ConjugateTranspose[{_ident_display_name(p1)}] . {_ident_display_name(p1)} == IdentityMatrix[{d1}]"
+            extra["conditionTeX"] = rf"{_ident_latex_name(p1)}^{{\dagger}} \cdot {_ident_latex_name(p1)} = I_{{{d1}}}"
+            extra["conditionProved"] = False
+
+    return make_answer("CONDITIONAL" if is_cond else "COUNTEREXAMPLE", extra)
 
 
 class _StepTimeout(TimeoutError):
@@ -854,24 +2582,33 @@ def _run_single_pass(
 
     # Extract domain assumptions for Symbol creation
     assump_map = _extract_symbol_assumptions(assum_asts, ctx)
-    direct_clash = _symbol_assumptions_clash(assump_map)
-    if direct_clash:
+    # Partition assumptions into scalar vs matrix/operator so consistency checks don't choke on Matrices[...] or *MatrixQ
+    declared_mat_vec = _ast_declared_mat_vec_syms(norm_assums)
+    mat_assum_asts = [wl.substitute_ast(a, all_rules) for a in norm_assums if _ast_is_mat_or_op(a, declared_mat_vec)]
+    scalar_assum_asts = [a for a in norm_assums if not _ast_is_mat_or_op(a, declared_mat_vec)]
+    # Exclude matrix/vector/operator assumption symbols from scalar assumption map
+    scalar_assump_map = {k: v for k, v in assump_map.items() if k not in declared_mat_vec}
+
+    # Extract domain assumptions for Symbol creation
+    direct_clash = _symbol_assumptions_clash(scalar_assump_map)
+    mat_clash = _check_mat_assum_clash(mat_assum_asts)
+    if direct_clash or mat_clash:
         ctx.rebuild_symbols_with_assumptions({})
         assum_parts = []
         assum_state, trusted_parts = "clash", []
     else:
-        ctx.rebuild_symbols_with_assumptions(assump_map)
-        # Build SymPy assumption list (with definitions substituted)
+        ctx.rebuild_symbols_with_assumptions(scalar_assump_map)
+        # Build SymPy scalar assumption list (with definitions substituted)
         assum_parts = []
         if not circular:
-            for a in norm_assums:
+            for a in scalar_assum_asts:
                 sub_a = wl.substitute_ast(a, all_rules)
                 try:
                     sp_a = ctx.to_sympy(sub_a, evaluate=True)
                     assum_parts.extend(_flatten_and(sp_a))
                 except Exception:
                     continue
-        assum_state, trusted_parts = _check_assumptions_consistency(assum_parts, rng, assump_map) if (not circular and assum_parts) else ("fine", [])
+        assum_state, trusted_parts = _check_assumptions_consistency(assum_parts, rng, scalar_assump_map) if (not circular and assum_parts) else ("fine", [])
 
     # Build defsTeX & assumTeX using raw (unsubstituted) ASTs
     defs_tex: List[str] = []
@@ -1249,6 +2986,48 @@ def _run_single_pass(
             return make_answer("CONTRADICTORY")
         if time.monotonic() > deadline:
             return make_answer("OUT_OF_TIME")
+
+        # Route non-commuting operator algebra to Engine A and abstract matrix/vector steps to Engine B.
+        # Also handle LLM plans that list commutator/anticommutator or matrix-property relations inside step.equations.
+        sub_left = wl.substitute_ast(st["left"], all_rules) if "left" in st else None
+        sub_right = wl.substitute_ast(st["right"], all_rules) if "right" in st else None
+        sub_claim = wl.substitute_ast(st["claim"], all_rules) if is_claim else None
+        sub_eq_asts = [wl.substitute_ast(ea, all_rules) for ea in eq_asts]
+        local_mat_assums = list(mat_assum_asts) + [ea for ea in sub_eq_asts if _ast_is_mat_or_op(ea, declared_mat_vec)]
+        step_asts_list = [x for x in (sub_left, sub_right, sub_claim) if x is not None]
+        if step_asts_list:
+            nc_assums = [a for a in local_mat_assums if _ast_has_head(a, _NC_HEADS)]
+            nc_syms: Set[str] = set()
+            def _collect_nc_syms(node: Any) -> None:
+                if isinstance(node, wl.Call) and isinstance(node.head, wl.Sym) and node.head.name in _NC_HEADS:
+                    for arg in node.args:
+                        nc_syms.update(wl._collect_ast_symbols(arg, ctx, set()))
+                elif isinstance(node, wl.Call):
+                    for arg in node.args:
+                        _collect_nc_syms(arg)
+                elif isinstance(node, wl.Lst):
+                    for item in node.items:
+                        _collect_nc_syms(item)
+            for na in nc_assums:
+                _collect_nc_syms(na)
+            step_syms: Set[str] = set()
+            for sx in step_asts_list:
+                step_syms.update(wl._collect_ast_symbols(sx, ctx, set()))
+            has_nc = any(_ast_has_head(x, _NC_HEADS) for x in step_asts_list) or bool(step_syms & nc_syms)
+            if has_nc:
+                return _check_noncommutative_step(
+                    sub_left, sub_right, is_equation,
+                    local_mat_assums, assum_parts, assump_map,
+                    ctx, rng, deadline, assum_state, make_answer,
+                )
+            if not eq_asts or any(_ast_is_mat_or_op(ea, declared_mat_vec) for ea in sub_eq_asts):
+                has_mat = any(_ast_has_abstract_matrix(x, declared_mat_vec) for x in step_asts_list)
+                if has_mat and not any(_ast_has_head(x, {"Integrate", "Sum", "Product", "Limit", "Series"}) for x in step_asts_list):
+                    return _check_matrix_step(
+                        sub_left, sub_right, sub_claim, is_equation, tol,
+                        local_mat_assums, assum_parts, assump_map,
+                        ctx, rng, deadline, assum_state, make_answer,
+                    )
 
         # Handle equation-solving / governing-equation checks
         if eq_asts:

@@ -8,9 +8,29 @@
                   comes out instead.
    Random draws are seeded, so a repeat gives the same answer. *)
 quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
-  {defs, given, steps, subs, loose, running, atoms, named, isIndexed, indexedHeads, exact, isName, rules, eqRules, substitute, circular, assumParts, assum, varsOf, symHead, dummy, domainNames, hidden = {}, stopAt, within, unknownQ, holdTogether, assumState, trusted, oneOf,
+  {defs, given, steps, subs, loose, running, atoms, named, isIndexed, indexedHeads, exact, isName, rules, eqRules, substitute, circular, assumParts, scalarAssumParts, matAssumParts, assum, scalarAssum, varsOf, symHead, dummy, domainNames, hidden = {}, stopAt, within, unknownQ, holdTogether, assumState, trusted, oneOf,
+   matPredMap, matPredRules, matPredBack, quodMatProp, ncProd, matHeads, opHeads, ncHeads, matrixHeadsAll,
+   isMatOrOpAssumQ, checkMatAssumClash, extractMatSpecs, checkNonCommutative, checkMatrix,
    inert, areaOf, sumOf, productOf, apart, atPoint, sizeOf, tex, text, checkOne, shownDef, results, solveFor, decide, asWritten, shownText},
   symHead = Head[Unevaluated[dummy]];
+  (* Intercept *MatrixQ predicates while still inside Hold so WL doesn't evaluate HermitianMatrixQ[A] to False. *)
+  matPredMap = {
+    HermitianMatrixQ -> "hermitian",
+    AntihermitianMatrixQ -> "antihermitian",
+    SymmetricMatrixQ -> "symmetric",
+    AntisymmetricMatrixQ -> "antisymmetric",
+    UnitaryMatrixQ -> "unitary",
+    OrthogonalMatrixQ -> "orthogonal",
+    PositiveDefiniteMatrixQ -> "pd",
+    PositiveSemidefiniteMatrixQ -> "psd",
+    DiagonalMatrixQ -> "diagonal",
+    NormalMatrixQ -> "normal",
+    InvertibleMatrixQ -> "invertible"};
+  matPredRules = Map[With[{head = First[#], tag = Last[#]}, HoldPattern[head[arg_]] :> quodMatProp[tag, arg]] &, matPredMap];
+  matPredBack = Map[With[{head = First[#], tag = Last[#]}, quodMatProp[tag, arg_] :> head[arg]] &, matPredMap];
+  matHeads = {Dot, Transpose, ConjugateTranspose, Inverse, PseudoInverse, Tr, Det, MatrixExp, MatrixLog, MatrixPower, KroneckerProduct, Eigenvalues, IdentityMatrix, DiagonalMatrix};
+  ncHeads = {NonCommutativeMultiply, Commutator, Anticommutator};
+  matrixHeadsAll = Join[matHeads, {Matrices, Vectors, quodMatProp}, ncHeads];
   (* A subscripted name such as Subscript[w, 0] is a name of its own: putting in a value for w, or differentiating by w, must not
      touch it. So each gets a fresh symbol here, and its own name back when shown. One with a running index, as in a sum, keeps it. *)
   subs = DeleteDuplicates@Cases[{defsIn, givenIn, stepsIn}, _Subscript, {0, Infinity}, Heads -> True];
@@ -20,7 +40,9 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
     Map[With[{sub = #, fresh = Module[{s}, s]}, sub -> fresh] &, Select[subs, ! MemberQ[running, First[#]] &]],
     Map[With[{base = #, fresh = Module[{s}, s]}, Subscript[base, label__] :> fresh[label]] &, running]];
   {defs, given, steps} = {defsIn, givenIn, stepsIn} /. atoms;
-  named[e_] := e //. (atoms /. {(a_ -> b_) :> (b -> a), (Verbatim[RuleDelayed][Subscript[base_, __], fresh_[__]]) :> (fresh[l__] :> Subscript[base, l])});
+  given = given /. matPredRules;
+  steps = steps /. matPredRules;
+  named[e_] := (e /. matPredBack) //. (atoms /. {(a_ -> b_) :> (b -> a), (Verbatim[RuleDelayed][Subscript[base_, __], fresh_[__]]) :> (fresh[l__] :> Subscript[base, l])});
   tex[h_] := Quiet@Check[StringTake[ToString[TeXForm[named[h]]], UpTo[6000]], ""];
   text[e_] := StringTake[StringReplace[ToString[named[e] /. {areaOf -> "Integrate", sumOf -> "Sum", productOf -> "Product"}, InputForm],
       {"\"Integrate\"[" -> "Integrate[", "\"Sum\"[" -> "Sum[", "\"Product\"[" -> "Product["}], UpTo[3000]];
@@ -42,21 +64,70 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
   circular = rules =!= {} && AnyTrue[rules[[All, 1]], ! FreeQ[substitute[Hold @@ {#}], #] &];
   domainNames = {True, False, None, Null, Infinity, Indeterminate, Reals, Integers, Rationals, Complexes, Algebraics, Primes, Booleans,
     PositiveReals, NegativeReals, NonNegativeReals, NonPositiveReals, PositiveIntegers, NegativeIntegers, NonNegativeIntegers,
-    NonPositiveIntegers, PositiveRationals, NegativeRationals, NonNegativeRationals, NonPositiveRationals};
+    NonPositiveIntegers, PositiveRationals, NegativeRationals, NonNegativeRationals, NonPositiveRationals,
+    Matrices, Vectors, Symmetric, Antisymmetric, Hermitian, Commutator, Anticommutator, InvertibleMatrixQ};
   varsOf[expr_] := Join[
     DeleteDuplicates@Cases[{expr}, e_ /; isIndexed[e], {0, Infinity}],
     DeleteDuplicates@Cases[{expr} /. e_ /; isIndexed[e] :> 1,
       s_ /; Head[Unevaluated[s]] === symHead && ! NumericQ[s] && ! MemberQ[domainNames, s] && ! MemberQ[hidden, s], {0, Infinity}]];
   assumParts = If[circular, {}, DeleteCases[List @@ substitute[exact[given]], True]];
   assumParts = Flatten[If[Head[#] === And, List @@ #, {#}] & /@ assumParts];
+  (* Partition assumptions into scalar vs matrix/operator so FindInstance doesn't choke on Matrices[...] or *MatrixQ. *)
+  isMatOrOpAssumQ[p_] := ! FreeQ[p, Alternatives @@ matrixHeadsAll] ||
+    MatchQ[p, HoldPattern[Element[_, _Matrices | _Vectors]]];
+  scalarAssumParts = Select[assumParts, ! isMatOrOpAssumQ[#] &];
+  matAssumParts = Select[assumParts, isMatOrOpAssumQ];
+  (* Known matrix/vector/operator symbols from assumptions must also be excluded from scalar consistency checks if referenced bare. *)
+  Module[{matSyms},
+    matSyms = DeleteDuplicates@Join[
+      Cases[matAssumParts, HoldPattern[Element[lhs_, _Matrices | _Vectors]] :> Cases[If[Head[lhs] === Alternatives || Head[lhs] === List, List @@ lhs, {lhs}], s_ /; isName[s]], {0, Infinity}] // Flatten,
+      Cases[matAssumParts, quodMatProp[_, s_ /; isName[s]] :> s, {0, Infinity}]];
+    If[matSyms =!= {},
+      matAssumParts = Join[matAssumParts, Select[scalarAssumParts, ! FreeQ[#, Alternatives @@ matSyms] &]];
+      scalarAssumParts = Select[scalarAssumParts, FreeQ[#, Alternatives @@ matSyms] &]]];
   assum = If[assumParts === {}, True, And @@ assumParts];
+  scalarAssum = If[scalarAssumParts === {}, True, And @@ scalarAssumParts];
   (* Quod stops a script at 90 seconds, so everything here ends before that. *)
   stopAt = AbsoluteTime[] + 75;
   within = Function[{work, seconds, otherwise}, TimeConstrained[work, Max[0.05, Min[seconds, stopAt - AbsoluteTime[]]], otherwise], HoldAll];
+  (* Check obvious structural contradictions in matrix assumptions. *)
+  checkMatAssumClash[parts_] := Module[{props = <||>, addProp, detZero = {}, clash = False, p, s},
+    addProp[sym_, p_] := (props[sym] = DeleteDuplicates@Append[Lookup[props, sym, {}], p]);
+    Do[
+      Replace[p, {
+        quodMatProp[prop_, s_ /; isName[s]] :> addProp[s, prop],
+        HoldPattern[Element[lhs_, spec_Matrices]] :>
+          With[{syms = Cases[If[Head[lhs] === Alternatives || Head[lhs] === List, List @@ lhs, {lhs}], s_ /; isName[s]]},
+            If[Length[spec] >= 2,
+              Switch[spec[[2]], Reals, addProp[#, "real"] & /@ syms, _, Null]];
+            If[Length[spec] >= 3,
+              Switch[spec[[3]],
+                _Symmetric, addProp[#, "symmetric"] & /@ syms,
+                _Antisymmetric, addProp[#, "antisymmetric"] & /@ syms,
+                _Hermitian, addProp[#, "hermitian"] & /@ syms,
+                _, Null]]],
+        HoldPattern[Equal[Det[s_ /; isName[s]], 0]] :> AppendTo[detZero, s],
+        HoldPattern[Unequal[Det[s_ /; isName[s]], 0]] :> addProp[s, "invertible"],
+        HoldPattern[Equal[ConjugateTranspose[s_ /; isName[s]], s_]] :> addProp[s, "hermitian"],
+        HoldPattern[Equal[ConjugateTranspose[s_ /; isName[s]], -s_]] :> addProp[s, "antihermitian"],
+        HoldPattern[Equal[Transpose[s_ /; isName[s]], s_]] :> addProp[s, "symmetric"],
+        HoldPattern[Equal[Transpose[s_ /; isName[s]], -s_]] :> addProp[s, "antisymmetric"],
+        _ :> Null}],
+      {p, parts}];
+    Do[
+      With[{ps = props[s]},
+        If[(MemberQ[ps, "pd"] && (MemberQ[ps, "antihermitian"] || MemberQ[ps, "antisymmetric"])) ||
+           (MemberQ[ps, "hermitian"] && MemberQ[ps, "antihermitian"] && (MemberQ[ps, "invertible"] || MemberQ[ps, "pd"] || MemberQ[ps, "unitary"] || MemberQ[ps, "orthogonal"])) ||
+           (MemberQ[ps, "symmetric"] && MemberQ[ps, "antisymmetric"] && (MemberQ[ps, "invertible"] || MemberQ[ps, "pd"] || MemberQ[ps, "unitary"] || MemberQ[ps, "orthogonal"])) ||
+           (MemberQ[detZero, s] && (MemberQ[ps, "invertible"] || MemberQ[ps, "pd"] || MemberQ[ps, "unitary"] || MemberQ[ps, "orthogonal"])),
+          clash = True]],
+      {s, Keys[props]}];
+    clash];
   (* Can the assumptions hold together at all? If not, everything would follow from them. Each value of an unknown function, such as
      f[x], stands as a symbol of its own, with f[x] == f[y] wherever x == y, so "clash" is certain. "unknown" when Wolfram can't tell. *)
   unknownQ[e_] := ! AtomQ[e] && ! isIndexed[e] && With[{h = Head[e]}, If[Head[h] === symHead, ! NameQ["System`" <> ToString[h]], Head[h] =!= Function]];
   holdTogether[parts_] := Module[{values, names, plain, links, all, vs, found},
+    If[parts === {}, Return["fine", Module]];
     values = DeleteDuplicates@Cases[parts, _?unknownQ, {0, Infinity}];
     names = Table[Module[{value}, value], {Length[values]}];
     plain[e_] := e /. Thread[values -> names];
@@ -68,12 +139,16 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
       vs = varsOf[all];
       found = If[vs === {}, None, Quiet[FindInstance[all, vs]]];
       Which[found === {}, "clash", MatchQ[found, {{__Rule}}], "fine", True, "unknown"]]];
-  assumState = If[circular || assumParts === {}, "fine", within[holdTogether[assumParts], 2, "unknown"]];
-  If[assumState === "unknown" && TrueQ[within[AnyTrue[Subsets[assumParts, {1, 3}], holdTogether[#] === "clash" &], 3, False]], assumState = "clash"];
+  assumState = Which[
+    circular || assumParts === {}, "fine",
+    checkMatAssumClash[matAssumParts], "clash",
+    scalarAssumParts === {}, "fine",
+    True, within[holdTogether[scalarAssumParts], 2, "unknown"]];
+  If[assumState === "unknown" && TrueQ[within[AnyTrue[Subsets[scalarAssumParts, {1, 3}], holdTogether[#] === "clash" &], 3, False]], assumState = "clash"];
   (* Where that stays unknown, a proof may rest only on the assumptions that Wolfram can confirm together. *)
   trusted = {};
   If[assumState === "unknown", within[
-    Do[If[within[holdTogether[Append[trusted, oneOf]], 1, "unknown"] === "fine", AppendTo[trusted, oneOf]], {oneOf, assumParts}], 3, Null]];
+    Do[If[within[holdTogether[Append[trusted, oneOf]], 1, "unknown"] === "fine", AppendTo[trusted, oneOf]], {oneOf, scalarAssumParts}], 3, Null]];
 
   (* Integrals, sums and products that Wolfram leaves as they are. They stay inert until every free symbol has its value, with a name
      of its own for each variable they run over, so that no value is put in for it. *)
@@ -161,6 +236,1009 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
     {StringReplace[StringTake[Replace[body, Hold[x_] :> ToString[Unevaluated[x], InputForm]], UpTo[6000]],
       Reverse@SortBy[names, StringLength[First[#]] &]], body}];
   shownText[held_Hold] := StringTake[Replace[named[held], Hold[x_] :> ToString[Unevaluated[x], InputForm]], UpTo[6000]];
+
+  (* === Engine A: Symbolic Non-Commuting Operator Algebra & Truncated Fock-Space Check === *)
+  checkNonCommutative[full_Hold, isEquation_, tolerance_, plainAnswer_, proved_, refuted_, start_, ownLabel_] := Module[
+    {ncRaw, lhsRaw, rhsRaw, expandCC, opAtoms = {}, collectOps, isOpExprQ, opKey, opLessQ,
+     addTerm, mulNF, powNF, adjNF, formatWord, formatNF,
+     ncExpand, canonAdjoint, adjRules = {}, binRules = {}, quadRules = {}, prodRules = {},
+     extractRules, rewriteOne, toNormalForm, nf, lhsNF, rhsNF, isZeroNF, formatNFTeX,
+     scalarVars, scalarOKQ, scalarDraw, checkFreeCE, checkCommutes, hasExpOp, bosonicPair, fockCheck,
+     nfDiff, nonZeroCoeff, ratioCheck, freeAlgQ, diag = <||>, cond = <||>,
+     a, b, f, k, ka, kb, op, term, trial, attempt, w, r, x, p},
+    expandCC[e_] := e //. {
+      HoldPattern[Commutator[a_, b_]] :> a ** b - b ** a,
+      HoldPattern[Anticommutator[a_, b_]] :> a ** b + b ** a};
+    ncRaw = expandCC[full];
+    (* Identify operator atoms appearing directly inside NonCommutativeMultiply or as adjoints in NC context. *)
+    collectOps[e_] := Module[{acc = {}},
+      Scan[
+        Function[prod,
+          Scan[
+            Function[fac,
+              Replace[fac, {
+                _Plus :> Null,
+                _Times :> Null,
+                HoldPattern[Power[base_, _Integer?NonNegative]] :>
+                  If[isName[base] && ! MemberQ[varsOf[scalarAssumParts], base], AppendTo[acc, base]],
+                HoldPattern[ConjugateTranspose[base_] | Transpose[base_]] :>
+                  If[isName[base], AppendTo[acc, base]],
+                f_ /; isName[f] :>
+                  If[! MemberQ[domainNames, f], AppendTo[acc, f]],
+                _ :> Null}]],
+            List @@ prod]],
+        Cases[{e}, _NonCommutativeMultiply, {0, Infinity}]];
+      Scan[
+        Function[adj,
+          With[{base = First[adj]},
+            If[isName[base] && ! MemberQ[varsOf[scalarAssumParts], base], AppendTo[acc, base]]]],
+        Cases[{e}, _ConjugateTranspose | _Transpose, {0, Infinity}]];
+      DeleteDuplicates[acc]];
+    opAtoms = DeleteDuplicates@Join[collectOps[ncRaw], collectOps[expandCC[matAssumParts]]];
+    (* Also capture single-symbol operators on RHS of Lie product rules like sx ** sy == I sz (never commutators like [x,p]==I hbar). *)
+    Do[
+      With[{eq = expandCC[a]},
+        If[MatchQ[eq, HoldPattern[Equal[_, _]]] && MatchQ[First[eq], _NonCommutativeMultiply] && FreeQ[First[eq], Plus],
+          With[{rhsA = Last[eq]},
+            Module[{cand},
+              cand = Cases[{rhsA}, sym_ /; isName[sym] && ! MemberQ[domainNames, sym] && ! MemberQ[varsOf[scalarAssumParts], sym] && FreeQ[rhsA, Conjugate[sym]], {0, Infinity}];
+              If[Length[cand] == 1 && ! MemberQ[opAtoms, First[cand]], AppendTo[opAtoms, First[cand]]]]]]],
+      {a, matAssumParts}];
+    (* Exclude symbols explicitly declared as scalars or used inside scalar Conjugate[s]. *)
+    Module[{explicitScalars},
+      explicitScalars = DeleteDuplicates@Join[
+        varsOf[scalarAssumParts],
+        Cases[{ncRaw, matAssumParts}, Conjugate[s_ /; isName[s]] :> s, {0, Infinity}]];
+      opAtoms = Select[opAtoms, ! MemberQ[explicitScalars, #] &]];
+    isOpExprQ[e_] := ! FreeQ[e, ncProd | NonCommutativeMultiply | Commutator | Anticommutator] ||
+      (opAtoms =!= {} && ! FreeQ[e, Alternatives @@ opAtoms]);
+    opKey[ConjugateTranspose[x_]] := {ToString[named[x]], 0};
+    opKey[Transpose[x_]] := {ToString[named[x]], 0};
+    opKey[x_] := {ToString[named[x]], 1};
+    opLessQ[a_, b_] := Order[opKey[a], opKey[b]] === 1;
+    canonAdjoint[e_] := e //. adjRules;
+    (* Expand an expression into an Association mapping word (ncProd[...]) -> scalar coefficient.
+       Wrapping words in ncProd avoids WL's KeyDrop/Lookup treating a List key as a list of keys. *)
+    addTerm[assoc_, word_ncProd, coeff_] := Module[{c = coeff, res = assoc},
+      If[c === 0 || c === 0., Return[res, Module]];
+      If[KeyExistsQ[res, word],
+        With[{sum = res[word] + c}, If[sum === 0 || sum === 0., KeyDropFrom[res, word], res[word] = sum]],
+        res[word] = c];
+      res];
+    mulNF[a_Association, b_Association] := Module[{res = <||>},
+      Do[
+        Do[
+          res = addTerm[res, Join[ka, kb], a[ka] * b[kb]],
+          {kb, Keys[b]}],
+        {ka, Keys[a]}];
+      res];
+    powNF[a_Association, k_Integer] := Which[
+      k == 0, <|ncProd[] -> 1|>,
+      k == 1, a,
+      k <= 12, Nest[mulNF[#, a] &, a, k - 1],
+      True, $Failed];
+    adjNF[head_, a_Association] := Module[{res = <||>},
+      Do[
+        With[{coeff = If[head === ConjugateTranspose, Conjugate[a[w]], a[w]],
+              rev = ncProd @@ Reverse[Map[
+                Which[
+                  MatchQ[#, head[x_]], First[#],
+                  MatchQ[#, (ConjugateTranspose | Transpose)[x_]] && head === ConjugateTranspose, #,
+                  True, head[#]] &,
+                List @@ w]]},
+          res = addTerm[res, rev /. adjRules, coeff]],
+        {w, Keys[a]}];
+      res];
+    ncExpand[e_] := Which[
+      e === 0 || e === 0., <||>,
+      NumericQ[e] || ! isOpExprQ[e], <|ncProd[] -> e|>,
+      isName[e] && MemberQ[opAtoms, e], <|ncProd[e] -> 1|>,
+      Head[e] === ConjugateTranspose && Length[e] == 1,
+        With[{inner = ncExpand[First[e]]}, If[AssociationQ[inner], adjNF[ConjugateTranspose, inner], $Failed]],
+      Head[e] === Transpose && Length[e] == 1,
+        With[{inner = ncExpand[First[e]]}, If[AssociationQ[inner], adjNF[Transpose, inner], $Failed]],
+      Head[e] === Plus,
+        Module[{res = <||>, sub},
+          Do[
+            sub = ncExpand[term];
+            If[! AssociationQ[sub], Return[$Failed, Module]];
+            Do[res = addTerm[res, k, sub[k]], {k, Keys[sub]}],
+            {term, List @@ e}];
+          res],
+      Head[e] === Times,
+        Module[{scalars = {}, ops = {}, res, sub},
+          Do[If[isOpExprQ[f], AppendTo[ops, f], AppendTo[scalars, f]], {f, List @@ e}];
+          If[Length[ops] == 0, <|ncProd[] -> (Times @@ scalars)|>,
+            res = ncExpand[First[ops]];
+            If[! AssociationQ[res], Return[$Failed, Module]];
+            Do[
+              sub = ncExpand[op];
+              If[! AssociationQ[sub], Return[$Failed, Module]];
+              res = mulNF[res, sub],
+              {op, Rest[ops]}];
+            With[{sc = Times @@ scalars},
+              Map[sc * # &, res]]]],
+      Head[e] === NonCommutativeMultiply,
+        Module[{res = <|ncProd[] -> 1|>, sub},
+          Do[
+            sub = ncExpand[f];
+            If[! AssociationQ[sub], Return[$Failed, Module]];
+            res = mulNF[res, sub],
+            {f, List @@ e}];
+          res],
+      Head[e] === Power && Length[e] == 2 && IntegerQ[e[[2]]] && e[[2]] >= 0 && e[[2]] <= 12,
+        With[{base = ncExpand[e[[1]]]}, If[AssociationQ[base], powNF[base, e[[2]]], $Failed]],
+      Head[e] === MatrixPower && Length[e] == 2 && IntegerQ[e[[2]]] && e[[2]] >= 0 && e[[2]] <= 12,
+        With[{base = ncExpand[e[[1]]]}, If[AssociationQ[base], powNF[base, e[[2]]], $Failed]],
+      Head[e] === IdentityMatrix, <|ncProd[] -> 1|>,
+      True, $Failed];
+    (* Extract adjoint, commutator, anticommutator, commuting, quadratic, and product rewrite rules. *)
+    extractRules[] := Module[{lhs, rhs, d, words, keys, w1, w2, c1, c2, rhsNF, r},
+      Do[
+        With[{p = expandCC[a]},
+          Replace[p, {
+            quodMatProp["hermitian", s_ /; isName[s]] :> AppendTo[adjRules, ConjugateTranspose[s] -> s],
+            quodMatProp["antihermitian", s_ /; isName[s]] :> AppendTo[adjRules, ConjugateTranspose[s] -> -s],
+            quodMatProp["symmetric", s_ /; isName[s]] :> AppendTo[adjRules, Transpose[s] -> s],
+            quodMatProp["antisymmetric", s_ /; isName[s]] :> AppendTo[adjRules, Transpose[s] -> -s],
+            HoldPattern[Equal[ConjugateTranspose[s_ /; isName[s]], s_]] :> AppendTo[adjRules, ConjugateTranspose[s] -> s],
+            HoldPattern[Equal[s_ /; isName[s], ConjugateTranspose[s_]]] :> AppendTo[adjRules, ConjugateTranspose[s] -> s],
+            HoldPattern[Equal[Transpose[s_ /; isName[s]], s_]] :> AppendTo[adjRules, Transpose[s] -> s],
+            HoldPattern[Equal[s_ /; isName[s], Transpose[s_]]] :> AppendTo[adjRules, Transpose[s] -> s],
+            _ :> Null}]],
+        {a, matAssumParts}];
+      adjRules = DeleteDuplicates[adjRules];
+      Do[
+        With[{p = expandCC[a]},
+          If[MatchQ[p, HoldPattern[Equal[_, _]]] && ! MatchQ[p, HoldPattern[Equal[(ConjugateTranspose | Transpose)[_], _]]] &&
+             ! MatchQ[p, HoldPattern[Equal[_, (ConjugateTranspose | Transpose)[_]]]],
+            lhs = ncExpand[p[[1]]];
+            rhs = ncExpand[p[[2]]];
+            If[AssociationQ[lhs] && AssociationQ[rhs],
+              d = Merge[{lhs, Map[-# &, rhs]}, Total];
+              d = Select[d, # =!= 0 && # =!= 0. &];
+              keys = Keys[d];
+              Which[
+                (* Quadratic relation: op^2 == lower degree *)
+                Length[Select[keys, Length[#] == 2 &]] == 1 && AllTrue[Select[keys, Length[#] != 2 &], Length[#] <= 1 &],
+                  With[{w = First@Select[keys, Length[#] == 2 &]},
+                    With[{c = d[w]},
+                      rhsNF = Map[-# / c &, KeyDrop[d, w]];
+                      If[w[[1]] === w[[2]],
+                        AppendTo[quadRules, w -> rhsNF],
+                        AppendTo[prodRules, w -> rhsNF]]]],
+                (* Commutator / Anticommutator / Commuting: c1*(a,b) + c2*(b,a) == lower degree *)
+                Length[Select[keys, Length[#] == 2 &]] == 2,
+                  With[{twos = Select[keys, Length[#] == 2 &]},
+                    {w1, w2} = twos;
+                    If[Length[w1] == 2 && Length[w2] == 2 && w1 === Reverse[w2],
+                      {c1, c2} = {d[w1], d[w2]};
+                      With[{hi = If[opLessQ[w1[[1]], w2[[1]]], w2, w1],
+                            lo = If[opLessQ[w1[[1]], w2[[1]]], w1, w2]},
+                        With[{chi = d[hi], clo = d[lo]},
+                          If[NumericQ[chi] && chi != 0,
+                            rhsNF = Join[<|lo -> -clo / chi|>, Map[-# / chi &, KeyDrop[d, twos]]];
+                            AppendTo[binRules, hi -> rhsNF]]]]]],
+                True, Null]]]],
+        {a, matAssumParts}];
+      (* Keep unique rule per LHS word, preferring simpler (shorter) RHS rules. *)
+      quadRules = DeleteDuplicatesBy[quadRules, First];
+      prodRules = DeleteDuplicatesBy[prodRules, First];
+      binRules = DeleteDuplicatesBy[binRules, First]];
+    (* Apply normal-ordering rewrite rules until convergence or iteration/size limit. *)
+    toNormalForm[expr_Association] := Module[{cur = expr, allRules, iter = 0, changed = True, next, w, coeff, matched, pos, lhsW, rhsNF, pref, suff, newW, k, leafTotal},
+      allRules = Join[quadRules, prodRules, binRules];
+      If[allRules === {}, Return[cur, Module]];
+      within[
+        While[changed && iter < 250,
+          iter++;
+          changed = False;
+          next = <||>;
+          leafTotal = 0;
+          Do[
+            coeff = cur[w];
+            If[coeff === 0 || coeff === 0., Continue[]];
+            matched = False;
+            If[Length[w] >= 2,
+              Do[
+                lhsW = First[r];
+                pos = SequencePosition[List @@ w, List @@ lhsW, 1];
+                If[pos =!= {},
+                  {pref, suff} = {Take[w, pos[[1, 1]] - 1], Drop[w, pos[[1, 2]]]};
+                  rhsNF = Last[r];
+                  If[rhsNF === <||>,
+                    Null,
+                    Do[
+                      newW = Join[pref, k, suff];
+                      next = addTerm[next, newW, coeff * rhsNF[k]],
+                      {k, Keys[rhsNF]}]];
+                  matched = True;
+                  changed = True;
+                  Break[]],
+                {r, allRules}]];
+            If[! matched, next = addTerm[next, w, coeff]],
+            {w, Keys[cur]}];
+          (* Simplify scalar coefficients periodically to cancel zeros early. *)
+          cur = Select[Map[Quiet@Simplify[#, scalarAssum] &, next], # =!= 0 && # =!= 0. &];
+          If[Length[cur] > 400, Return[$Aborted, Module]]];
+        cur, 5, $Aborted]];
+    formatWord[ncProd[]] := 1;
+    formatWord[ncProd[x_]] := x;
+    formatWord[w_ncProd] := NonCommutativeMultiply @@ w;
+    formatNF[assoc_Association] := If[assoc === <||>, 0,
+      Total[Table[assoc[w] * formatWord[w], {w, SortBy[Keys[assoc], {Length, opKey /@ (List @@ #) &}]}]]];
+    (* Check if bosonic CCR + MatrixExp -> run truncated Fock-space numerical test. *)
+    hasExpOp = ! FreeQ[ncRaw, MatrixExp] || (! FreeQ[ncRaw, Exp] && AnyTrue[Cases[ncRaw, Exp[arg_] :> arg, {0, Infinity}], isOpExprQ]);
+    bosonicPair = None;
+    If[hasExpOp,
+      Do[
+        With[{p = expandCC[a]},
+          If[MatchQ[p, HoldPattern[Equal[_, _]]],
+            With[{l = ncExpand[p[[1]]], r = ncExpand[p[[2]]]},
+              If[AssociationQ[l] && AssociationQ[r],
+                With[{d = Select[Merge[{l, Map[-# &, r]}, Total], # =!= 0 &]},
+                  With[{twos = Select[Keys[d], Length[#] == 2 &], const = Lookup[d, ncProd[], 0]},
+                    If[Length[twos] == 2 && twos[[1]] === Reverse[twos[[2]]] && d[twos[[1]]] === -d[twos[[2]]] && const =!= 0,
+                      With[{wA = twos[[1]]},
+                        (* Identify {a, adag} with a*adag - adag*a == c *)
+                        If[MatchQ[wA, ncProd[x_, ConjugateTranspose[x_]]] && d[wA] == -const, bosonicPair = {wA[[1]], wA[[2]], 1},
+                        If[MatchQ[wA, ncProd[ConjugateTranspose[x_], x_]] && d[wA] == const, bosonicPair = {wA[[2]], wA[[1]], 1}]]]]]]]]]],
+        {a, matAssumParts}]];
+    fockCheck[] := Module[{nDim = 18, aMat, adagMat, idMat, sVars, ok = 0, badCE = None, evalFock, pt, lv, rv, err, size, subL, subR},
+      aMat = Table[If[j == i + 1, Sqrt[N[i]], 0.], {i, nDim}, {j, nDim}];
+      adagMat = ConjugateTranspose[aMat];
+      idMat = IdentityMatrix[nDim];
+      sVars = Complement[varsOf[{ncRaw, scalarAssumParts}], opAtoms];
+      evalFock[e_, sRules_] := Which[
+        e === bosonicPair[[1]], aMat,
+        e === bosonicPair[[2]], adagMat,
+        NumericQ[e], N[e] * idMat,
+        isName[e] && MemberQ[sVars, e], N[e /. sRules] * idMat,
+        Head[e] === Conjugate, N[e /. sRules] * idMat,
+        Head[e] === ConjugateTranspose && Length[e] == 1, ConjugateTranspose[evalFock[First[e], sRules]],
+        Head[e] === Transpose && Length[e] == 1, Transpose[evalFock[First[e], sRules]],
+        Head[e] === Plus, Total[evalFock[#, sRules] & /@ List @@ e],
+        Head[e] === Times,
+          Module[{res = idMat, f},
+            Do[
+              f = evalFock[term, sRules];
+              If[! MatrixQ[f], Return[$Failed, Module]];
+              res = res . f,
+              {term, List @@ e}];
+            res],
+        Head[e] === NonCommutativeMultiply,
+          Module[{res = idMat, f},
+            Do[
+              f = evalFock[term, sRules];
+              If[! MatrixQ[f], Return[$Failed, Module]];
+              res = res . f,
+              {term, List @@ e}];
+            res],
+        Head[e] === MatrixExp || Head[e] === Exp,
+          With[{arg = evalFock[First[e], sRules]}, If[MatrixQ[arg], Quiet@MatrixExp[arg], $Failed]],
+        Head[e] === Power && Length[e] == 2 && IntegerQ[e[[2]]] && e[[2]] >= 0,
+          With[{arg = evalFock[e[[1]], sRules]}, If[MatrixQ[arg], MatrixPower[arg, e[[2]]], $Failed]],
+        True, $Failed];
+      within[
+        Do[
+          pt = (# -> With[{r = RandomReal[{0.1, 0.35}], th = RandomReal[{-Pi, Pi}]},
+            If[TrueQ[Quiet@Simplify[Element[#, Reals], scalarAssum]], r * RandomChoice[{-1, 1}], r * Exp[I th]]]) & /@ sVars;
+          If[Quiet[scalarAssum /. pt] === False, Continue[]];
+          lv = evalFock[ncRaw[[1]], pt];
+          rv = evalFock[ncRaw[[2]], pt];
+          If[! MatrixQ[lv] || ! MatrixQ[rv], Return[plainAnswer["INCONCLUSIVE", <||>], Module]];
+          subL = lv[[1 ;; 4, 1 ;; 4]];
+          subR = rv[[1 ;; 4, 1 ;; 4]];
+          err = Max[Abs[Flatten[subL - subR]]];
+          size = Max[1., Max[Abs[Flatten[subL]]], Max[Abs[Flatten[subR]]]];
+          If[NumericQ[err] && err <= 10^-8 * size,
+            ok++,
+            badCE = <|"at" -> StringRiffle[text /@ pt, ", "],
+                      "leftValue" -> text[Round[subL[[1 ;; 2, 1 ;; 2]], 10^-6]],
+                      "rightValue" -> text[Round[subR[[1 ;; 2, 1 ;; 2]], 10^-6]]|>;
+            Break[]],
+          {trial, 4}],
+        8, Null];
+      Which[
+        badCE =!= None, plainAnswer["COUNTEREXAMPLE", badCE],
+        ok > 0, plainAnswer["NUMERIC_OK", <|"points" -> ok, "domainKind" -> "operators", "only" -> ""|>],
+        True, plainAnswer["INCONCLUSIVE", <||>]]];
+
+    If[isEquation && hasExpOp && bosonicPair =!= None,
+      Return[fockCheck[], Module]];
+    If[! isEquation, Return[plainAnswer["INCONCLUSIVE", <||>], Module]];
+    If[full[[{1}]] === full[[{2}]], Return[plainAnswer["SAME_TEXT", <||>], Module]];
+
+    extractRules[];
+    lhsNF = ncExpand[ncRaw[[1]]];
+    rhsNF = ncExpand[ncRaw[[2]]];
+    If[! AssociationQ[lhsNF] || ! AssociationQ[rhsNF], Return[plainAnswer["INCONCLUSIVE", <||>], Module]];
+    lhsNF = toNormalForm[lhsNF];
+    rhsNF = toNormalForm[rhsNF];
+    If[lhsNF === $Aborted || rhsNF === $Aborted, Return[plainAnswer["TIMEOUT", <||>], Module]];
+    nfDiff = Select[Merge[{lhsNF, Map[-# &, rhsNF]}, Total], # =!= 0 && # =!= 0. &];
+    nfDiff = Select[Map[Quiet@within[FullSimplify[#, scalarAssum], 2, #] &, nfDiff], # =!= 0 && # =!= 0. &];
+    If[nfDiff === <||>, Return[proved[], Module]];
+
+    (* Check if lhsNF == c * rhsNF for a constant scalar ratio (e.g. sign flip -1 or factor 2). *)
+    If[rhsNF =!= <||> && Keys[lhsNF] === Keys[rhsNF],
+      With[{ratios = DeleteDuplicates@Table[Quiet@within[FullSimplify[lhsNF[k]/rhsNF[k], scalarAssum], 1, $Aborted], {k, Keys[lhsNF]}]},
+        If[Length[ratios] == 1 && ratios[[1]] =!= $Aborted && NumericQ[ratios[[1]]] && ratios[[1]] != 0 && ratios[[1]] != 1,
+          diag = <|"relation" -> "ratio", "factor" -> text[ratios[[1]]], "factorTeX" -> tex[ratios[[1]]]|>]]];
+
+    (* Free-algebra counterexample & commutativity check when no operator relations were given. *)
+    freeAlgQ = quadRules === {} && prodRules === {} && binRules === {};
+    If[freeAlgQ && Length[opAtoms] >= 2,
+      (* Check if treating all operators as commuting scalars makes the identity hold. *)
+      With[{commDiff = Quiet@within[FullSimplify[(ncRaw[[1]] - ncRaw[[2]]) /. NonCommutativeMultiply -> Times, scalarAssum], 2, $Aborted]},
+        If[TrueQ[commDiff === 0],
+          With[{pair = Take[opAtoms, 2]},
+            cond = <|"condition" -> text[pair[[1]] ** pair[[2]] == pair[[2]] ** pair[[1]]],
+                     "conditionTeX" -> tex[pair[[1]] ** pair[[2]] == pair[[2]] ** pair[[1]]],
+                     "conditionProved" -> True|>]]];
+      (* Try small integer 2x2 matrices to produce a concrete counterexample. *)
+      With[{ceHit = Module[{mRules, sVars, sRules, evalM, lv, rv, foundCE = None},
+        sVars = Complement[varsOf[{ncRaw, scalarAssumParts}], opAtoms];
+        evalM[e_] := e /. {
+          NonCommutativeMultiply -> Dot,
+          IdentityMatrix -> IdentityMatrix,
+          ConjugateTranspose -> ConjugateTranspose,
+          Transpose -> Transpose} /. mRules /. sRules;
+        sRules = (# -> RandomInteger[{1, 4}]) & /@ sVars;
+        Do[
+          mRules = (# -> RandomInteger[{-2, 2}, {2, 2}]) & /@ opAtoms;
+          lv = Quiet[evalM[ncRaw[[1]]]];
+          rv = Quiet[evalM[ncRaw[[2]]]];
+          If[MatrixQ[lv] && MatrixQ[rv] && lv =!= rv,
+            foundCE = plainAnswer["COUNTEREXAMPLE", Join[<|
+              "at" -> StringRiffle[text /@ mRules, ", "],
+              "leftValue" -> text[lv],
+              "rightValue" -> text[rv],
+              "usedLeft" -> text[formatNF[lhsNF]],
+              "usedRight" -> text[formatNF[rhsNF]]|>, diag, cond]];
+            Break[]],
+          {attempt, 12}];
+        foundCE]},
+        If[ceHit =!= None, Return[ceHit, Module]]]];
+
+    (* Non-zero normal form under CCR/CAR/Lie rules: confirm at least one coefficient isn't identically zero. *)
+    scalarVars = Complement[varsOf[Values[nfDiff]], opAtoms];
+    nonZeroCoeff = AnyTrue[Values[nfDiff],
+      Function[c,
+        If[NumericQ[c], c != 0,
+          With[{v = Quiet[N[c /. ((# -> RandomReal[{0.4, 2.3}]) & /@ scalarVars)]]},
+            NumericQ[v] && Abs[v] > 10^-8]]]];
+    If[nonZeroCoeff,
+      plainAnswer["COUNTEREXAMPLE", Join[<|
+        "at" -> "",
+        "leftValue" -> text[formatNF[lhsNF]],
+        "rightValue" -> text[formatNF[rhsNF]],
+        "usedLeft" -> text[formatNF[lhsNF]],
+        "usedRight" -> text[formatNF[rhsNF]]|>, diag, cond]],
+      plainAnswer["INCONCLUSIVE", <||>]]];
+
+  (* === Engine B: Symbolic Matrix Simplification & Class-Aware Randomized Matrix Testing === *)
+  checkMatrix[full_Hold, isEquation_, tolerance_, plainAnswer_, proved_, refuted_, start_] := Module[
+    {matSyms = {}, vecSyms = {}, colVecSyms = {}, matProps = <||>, matField = <||>, matDims = <||>,
+     dimSyms = {}, dimRules = {}, addProp, addField, setDim, unify, findRoot, dsuParent = <||>,
+     commPairs = {}, allExprs, inferSpecs, symNorm, tensorAssum, symPass,
+     extractDimConstraints, dimAssumParts, chooseSizes, drawRaw, drawMatrix, drawVector, drawTrialValues,
+     evalMat, squeeze1, matPropNumericQ, evalClaimMat, compareMat, runTrials,
+     diagnoseMat, probeMissing, trialCount, sizesLabel, badInfo = None,
+     allDimKeys, hasRect = False, symCheck, lhsRaw, rhsRaw, rhsNorm, lhsNorm, trDiff,
+     scalarVars, scalarOKQ, drawScalar,
+     p, s, v, e, arg, i, j, k, n},
+    addProp[s_, p_] := (matProps[s] = DeleteDuplicates@Append[Lookup[matProps, s, {}], p]);
+    addField[s_, f_] := If[! KeyExistsQ[matField, s] || matField[s] === "untyped", matField[s] = f];
+    findRoot[x_] := Module[{r = x}, While[KeyExistsQ[dsuParent, r] && dsuParent[r] =!= r, r = dsuParent[r]]; r];
+    unify[a_, b_] := Module[{ra = findRoot[a], rb = findRoot[b]},
+      If[ra === rb, Return[True, Module]];
+      If[IntegerQ[ra] && IntegerQ[rb], Return[False, Module]];
+      Which[
+        IntegerQ[ra], dsuParent[rb] = ra,
+        IntegerQ[rb], dsuParent[ra] = rb,
+        True, dsuParent[ra] = rb];
+      True];
+    setDim[s_, r_, c_] := Module[{ok = True},
+      If[! KeyExistsQ[matDims, s],
+        matDims[s] = {r, c},
+        ok = unify[matDims[s][[1]], r] && unify[matDims[s][[2]], c]];
+      ok];
+    allExprs = Join[List @@ full, matAssumParts];
+    (* Extract explicit Matrix/Vector declarations and properties. *)
+    inferSpecs[] := Module[{shapeOk = True, exprShape, freshDim, nFresh = 0, usedAsCol = {}},
+      freshDim[] := (nFresh++; Module[{dm}, dm]);
+      (* First pass: explicit declarations in assumptions *)
+      Do[
+        Replace[p, {
+          HoldPattern[Element[lhs_, spec_Matrices]] :>
+            With[{syms = Cases[If[Head[lhs] === Alternatives || Head[lhs] === List, List @@ lhs, {lhs}], s_ /; isName[s]]},
+              With[{dims = First[spec],
+                    fld = If[Length[spec] >= 2, Switch[spec[[2]], Reals, "real", Complexes, "complex", _, "untyped"], "untyped"],
+                    symTag = If[Length[spec] >= 3, spec[[3]], None]},
+                Do[
+                  AppendTo[matSyms, s];
+                  If[ListQ[dims] && Length[dims] == 2,
+                    If[! setDim[s, dims[[1]], dims[[2]]], shapeOk = False]];
+                  addField[s, fld];
+                  Switch[symTag,
+                    _Symmetric, addProp[s, "symmetric"],
+                    _Antisymmetric, addProp[s, "antisymmetric"],
+                    _Hermitian, addProp[s, "hermitian"],
+                    _, Null],
+                  {s, syms}]]],
+          HoldPattern[Element[lhs_, spec_Vectors]] :>
+            With[{syms = Cases[If[Head[lhs] === Alternatives || Head[lhs] === List, List @@ lhs, {lhs}], s_ /; isName[s]]},
+              With[{dim = First[spec],
+                    fld = If[Length[spec] >= 2, Switch[spec[[2]], Reals, "real", Complexes, "complex", _, "untyped"], "untyped"]},
+                Do[
+                  AppendTo[vecSyms, s];
+                  If[! setDim[s, dim, 1], shapeOk = False];
+                  addField[s, fld],
+                  {s, syms}]]],
+          quodMatProp[prop_, s_ /; isName[s]] :> (
+            AppendTo[matSyms, s]; addProp[s, prop];
+            addField[s, "untyped"]),
+          HoldPattern[Equal[ConjugateTranspose[s_ /; isName[s]], s_]] :> (AppendTo[matSyms, s]; addProp[s, "hermitian"]),
+          HoldPattern[Equal[s_ /; isName[s], ConjugateTranspose[s_]]] :> (AppendTo[matSyms, s]; addProp[s, "hermitian"]),
+          HoldPattern[Equal[ConjugateTranspose[s_ /; isName[s]], -s_]] :> (AppendTo[matSyms, s]; addProp[s, "antihermitian"]),
+          HoldPattern[Equal[Transpose[s_ /; isName[s]], s_]] :> (AppendTo[matSyms, s]; addProp[s, "symmetric"]),
+          HoldPattern[Equal[s_ /; isName[s], Transpose[s_]]] :> (AppendTo[matSyms, s]; addProp[s, "symmetric"]),
+          HoldPattern[Equal[Transpose[s_ /; isName[s]], -s_]] :> (AppendTo[matSyms, s]; addProp[s, "antisymmetric"]),
+          HoldPattern[Equal[Dot[ConjugateTranspose[s_ /; isName[s]], s_], IdentityMatrix[_]]] :> (AppendTo[matSyms, s]; addProp[s, "unitary"]),
+          HoldPattern[Equal[Dot[s_ /; isName[s], ConjugateTranspose[s_]], IdentityMatrix[_]]] :> (AppendTo[matSyms, s]; addProp[s, "unitary"]),
+          HoldPattern[Equal[Dot[Transpose[s_ /; isName[s]], s_], IdentityMatrix[_]]] :> (AppendTo[matSyms, s]; addProp[s, "orthogonal"]),
+          HoldPattern[Equal[Dot[s_ /; isName[s], Transpose[s_]], IdentityMatrix[_]]] :> (AppendTo[matSyms, s]; addProp[s, "orthogonal"]),
+          HoldPattern[Equal[Dot[s_ /; isName[s], s_], s_]] :> (AppendTo[matSyms, s]; addProp[s, "projector"]),
+          HoldPattern[Equal[Dot[s_ /; isName[s], s_], IdentityMatrix[_]]] :> (AppendTo[matSyms, s]; addProp[s, "involution"]),
+          HoldPattern[Unequal[Det[s_ /; isName[s]], 0]] :> (AppendTo[matSyms, s]; addProp[s, "invertible"]),
+          HoldPattern[Equal[Dot[a_ /; isName[a], b_ /; isName[b]], Dot[b_, a_]]] :> (AppendTo[commPairs, {a, b}]; AppendTo[matSyms, a]; AppendTo[matSyms, b]),
+          _ :> Null}],
+        {p, matAssumParts}];
+      (* Detect vectors used with Transpose[v] or ConjugateTranspose[v] -> always column vectors {n, 1}. *)
+      usedAsCol = Cases[allExprs, (Transpose | ConjugateTranspose)[s_ /; isName[s]] /; MemberQ[vecSyms, s] :> s, {0, Infinity}];
+      colVecSyms = DeleteDuplicates@Join[vecSyms, usedAsCol];
+      (* Capture undeclared symbols used directly inside matrix heads (except scalars in Times/Det/Tr). *)
+      Module[{scanMat, matHeadOp = {Dot, Transpose, ConjugateTranspose, Inverse, PseudoInverse, MatrixExp, MatrixLog, MatrixPower, KroneckerProduct, Eigenvalues, Tr, Det, quodMatProp}},
+        scanMat[e_] := Replace[e, {
+          (Dot | Transpose | ConjugateTranspose | Inverse | PseudoInverse | MatrixExp | MatrixLog | KroneckerProduct | Eigenvalues | Tr | Det)[args___] :>
+            Scan[Function[arg, If[isName[arg] && ! MemberQ[domainNames, arg] && ! MemberQ[vecSyms, arg] && ! MemberQ[varsOf[scalarAssumParts], arg], AppendTo[matSyms, arg]]; scanMat[arg]], {args}],
+          MatrixPower[base_, _] :> (
+            If[isName[base] && ! MemberQ[domainNames, base] && ! MemberQ[vecSyms, base], AppendTo[matSyms, base]]; scanMat[base]),
+          quodMatProp[_, arg_] :> (
+            If[isName[arg] && ! MemberQ[vecSyms, arg], AppendTo[matSyms, arg]]; scanMat[arg]),
+          (Plus | Times | Equal | Unequal | Less | LessEqual | Greater | GreaterEqual | And | Or | Not)[args___] :>
+            Scan[scanMat, {args}],
+          Power[base_, _] :> scanMat[base],
+          _ :> Null}];
+        Scan[scanMat, allExprs]];
+      matSyms = DeleteDuplicates@Select[matSyms, ! MemberQ[vecSyms, #] &];
+      (* Exclude dimension symbols referenced inside Matrices[{r, c}] or IdentityMatrix[n]. *)
+      dimSyms = DeleteDuplicates@Join[
+        Cases[matAssumParts, HoldPattern[Element[_, Matrices[{r_, c_}, ___]]] :> Select[{r, c}, isName], {0, Infinity}] // Flatten,
+        Cases[matAssumParts, HoldPattern[Element[_, Vectors[d_, ___]]] :> Select[{d}, isName], {0, Infinity}] // Flatten,
+        Cases[allExprs, IdentityMatrix[d_ /; isName[d]] :> d, {0, Infinity}]];
+      matSyms = Complement[matSyms, dimSyms];
+      (* Unify shapes recursively across expressions. *)
+      Module[{defaultDim = freshDim[]},
+        Do[
+          If[! KeyExistsQ[matDims, s], matDims[s] = {defaultDim, defaultDim}],
+          {s, matSyms}];
+        Do[
+          If[! KeyExistsQ[matDims, v], matDims[v] = {defaultDim, 1}],
+          {v, vecSyms}];
+        (* Properties requiring squareness *)
+        Do[
+          If[AnyTrue[{"symmetric", "antisymmetric", "hermitian", "antihermitian", "unitary", "orthogonal", "pd", "psd", "diagonal", "normal", "invertible", "projector", "involution"}, MemberQ[Lookup[matProps, s, {}], #] &],
+            If[! unify[matDims[s][[1]], matDims[s][[2]]], shapeOk = False]],
+          {s, matSyms}];
+        exprShape[e_] := Which[
+          NumericQ[e], {},
+          isName[e] && KeyExistsQ[matDims, e], matDims[e],
+          isName[e], {},
+          Head[e] === IdentityMatrix && Length[e] == 1, {First[e], First[e]},
+          Head[e] === Transpose || Head[e] === ConjugateTranspose,
+            With[{sh = exprShape[First[e]]}, If[Length[sh] == 2, Reverse[sh], sh]],
+          Head[e] === Inverse || Head[e] === MatrixExp || Head[e] === MatrixLog,
+            With[{sh = exprShape[First[e]]},
+              If[Length[sh] == 2 && ! unify[sh[[1]], sh[[2]]], shapeOk = False];
+              sh],
+          Head[e] === MatrixPower && Length[e] == 2,
+            With[{sh = exprShape[First[e]]},
+              If[Length[sh] == 2 && ! unify[sh[[1]], sh[[2]]], shapeOk = False];
+              sh],
+          Head[e] === PseudoInverse,
+            With[{sh = exprShape[First[e]]}, If[Length[sh] == 2, Reverse[sh], sh]],
+          Head[e] === Tr || Head[e] === Det,
+            With[{sh = exprShape[First[e]]},
+              If[Length[sh] == 2 && ! unify[sh[[1]], sh[[2]]], shapeOk = False];
+              {}],
+          Head[e] === KroneckerProduct && Length[e] == 2,
+            With[{s1 = exprShape[e[[1]]], s2 = exprShape[e[[2]]]},
+              If[Length[s1] == 2 && Length[s2] == 2, {s1[[1]] * s2[[1]], s1[[2]] * s2[[2]]}, {}]],
+          Head[e] === Dot,
+            Module[{cur = exprShape[First[e]], nxt},
+              Do[
+                nxt = exprShape[arg];
+                Which[
+                  cur === {}, cur = nxt,
+                  nxt === {}, Null,
+                  Length[cur] == 2 && Length[nxt] == 2,
+                    If[! unify[cur[[2]], nxt[[1]]], shapeOk = False];
+                    cur = {cur[[1]], nxt[[2]]},
+                  True, cur = {}],
+                {arg, Rest[List @@ e]}];
+              cur],
+          Head[e] === Plus,
+            Module[{cur = {}, nxt},
+              Do[
+                nxt = exprShape[arg];
+                Which[
+                  nxt === {}, Null,
+                  cur === {}, cur = nxt,
+                  Length[cur] == 2 && Length[nxt] == 2,
+                    If[! unify[cur[[1]], nxt[[1]]] || ! unify[cur[[2]], nxt[[2]]], shapeOk = False],
+                  True, Null],
+                {arg, List @@ e}];
+              cur],
+          Head[e] === Times,
+            Module[{cur = {}, nxt},
+              Do[
+                nxt = exprShape[arg];
+                If[Length[nxt] == 2, cur = nxt],
+                {arg, List @@ e}];
+              cur],
+          Head[e] === Power && Length[e] == 2, exprShape[e[[1]]],
+          MemberQ[{Greater, GreaterEqual, Less, LessEqual, Equal, Unequal, And, Or, Not}, Head[e]],
+            Scan[exprShape, List @@ e]; {},
+          True, {}];
+        If[isEquation,
+          With[{sa = exprShape[full[[1]]], sb = exprShape[full[[2]]]},
+            If[Length[sa] == 2 && Length[sb] == 2 && ! (sa === {1, 1} || sb === {1, 1}),
+              If[! unify[sa[[1]], sb[[1]]] || ! unify[sa[[2]], sb[[2]]], shapeOk = False]]]];
+        Do[
+          Replace[e, {
+            HoldPattern[Equal[a_, b_] | Unequal[a_, b_]] :>
+              With[{sa = exprShape[a], sb = exprShape[b]},
+                If[Length[sa] == 2 && Length[sb] == 2 && ! (sa === {1, 1} || sb === {1, 1}),
+                  If[! unify[sa[[1]], sb[[1]]] || ! unify[sa[[2]], sb[[2]]], shapeOk = False]]],
+            quodMatProp[_, a_] :>
+              With[{sa = exprShape[a]},
+                If[Length[sa] == 2 && ! unify[sa[[1]], sa[[2]]], shapeOk = False]],
+            p_ :> exprShape[p]}],
+          {e, allExprs}]];
+      (* Check explicit scalar equality constraints like n == 2 *)
+      dimAssumParts = Select[scalarAssumParts, ! FreeQ[#, Alternatives @@ dimSyms] &];
+      (* Default field if untyped *)
+      Do[addField[s, "untyped"], {s, Join[matSyms, vecSyms]}];
+      shapeOk];
+
+    If[! inferSpecs[], Return[plainAnswer["SHAPES", <||>], Module]];
+    If[matSyms === {} && vecSyms === {} && dimSyms === {}, Return[plainAnswer["INCONCLUSIVE", <||>], Module]];
+
+    (* Canonicalize unconditionally-valid matrix identities for the symbolic pass. *)
+    symNorm[expr_] := Module[{selfAdj = {}, res},
+      Do[
+        With[{ps = Lookup[matProps, s, {}]},
+          If[MemberQ[ps, "hermitian"], AppendTo[selfAdj, ConjugateTranspose[s] -> s]];
+          If[MemberQ[ps, "antihermitian"], AppendTo[selfAdj, ConjugateTranspose[s] -> -s]];
+          If[MemberQ[ps, "symmetric"], AppendTo[selfAdj, Transpose[s] -> s]];
+          If[MemberQ[ps, "antisymmetric"], AppendTo[selfAdj, Transpose[s] -> -s]]],
+        {s, matSyms}];
+      res = expr //. {
+        Transpose[Transpose[x_]] :> x,
+        ConjugateTranspose[ConjugateTranspose[x_]] :> x,
+        Transpose[a_ + b_] :> Transpose[a] + Transpose[b],
+        ConjugateTranspose[a_ + b_] :> ConjugateTranspose[a] + ConjugateTranspose[b],
+        Transpose[c_?NumericQ * a_] :> c * Transpose[a],
+        ConjugateTranspose[c_?NumericQ * a_] :> Conjugate[c] * ConjugateTranspose[a],
+        Transpose[Dot[a_, b__]] :> Dot @@ Reverse[Transpose /@ {a, b}],
+        ConjugateTranspose[Dot[a_, b__]] :> Dot @@ Reverse[ConjugateTranspose /@ {a, b}],
+        Tr[a_ + b_] :> Tr[a] + Tr[b],
+        Tr[c_?NumericQ * a_] :> c * Tr[a],
+        Tr[Dot[a_, b__]] :> With[{rot = First[SortBy[Table[RotateLeft[{a, b}, k], {k, 0, Length[{a, b}] - 1}], ToString[#, InputForm] &]]},
+          Tr[Dot @@ rot] /; rot =!= {a, b}],
+        Tr[Transpose[a_]] :> Tr[a],
+        Tr[ConjugateTranspose[a_]] :> Conjugate[Tr[a]],
+        Det[Transpose[a_]] :> Det[a],
+        Det[ConjugateTranspose[a_]] :> Conjugate[Det[a]],
+        Inverse[Inverse[a_]] :> a,
+        Inverse[Transpose[a_]] :> Transpose[Inverse[a]],
+        Inverse[ConjugateTranspose[a_]] :> ConjugateTranspose[Inverse[a]],
+        Inverse[IdentityMatrix[n_]] :> IdentityMatrix[n],
+        Transpose[IdentityMatrix[n_]] :> IdentityMatrix[n],
+        ConjugateTranspose[IdentityMatrix[n_]] :> IdentityMatrix[n],
+        Dot[a___, IdentityMatrix[_], b___] :> If[Length[{a, b}] == 1, First[{a, b}], Dot[a, b]] /; Length[{a, b}] >= 1,
+        Dot[a_] :> a
+        } //. selfAdj;
+      res];
+
+    If[isEquation && tolerance === None,
+      lhsRaw = full[[1]]; rhsRaw = full[[2]];
+      lhsNorm = symNorm[lhsRaw];
+      rhsNorm = symNorm[rhsRaw];
+      If[lhsNorm === rhsNorm, Return[proved[], Module]];
+      trDiff = Quiet@within[
+        With[{tAssum = And @@ Join[
+          Table[With[{r = findRoot[matDims[s][[1]]], c = findRoot[matDims[s][[2]]],
+                      dom = If[matField[s] === "real", Reals, Complexes]},
+            Element[s, Matrices[{r, c}, dom]]], {s, matSyms}],
+          scalarAssumParts]},
+          TensorReduce[lhsNorm - rhsNorm, Assumptions -> tAssum]],
+        3, $Aborted];
+      If[trDiff === 0 || MatchQ[trDiff, _ConstantArray] && First[trDiff] === 0,
+        Return[proved[], Module]]];
+
+    (* === Randomized Concrete Matrix Sampling === *)
+    allDimKeys = DeleteDuplicates[findRoot /@ Flatten[Values[matDims]]];
+    allDimKeys = Select[allDimKeys, ! IntegerQ[#] &];
+    hasRect = Length[allDimKeys] > 1;
+    scalarVars = Complement[varsOf[{full, scalarAssumParts}], Join[matSyms, vecSyms, dimSyms]];
+    drawScalar[v_] := With[{
+      isInt = TrueQ[Quiet@Simplify[Element[v, Integers], scalarAssum]],
+      isReal = TrueQ[Quiet@Simplify[Element[v, Reals], scalarAssum]],
+      isNeg = Quiet@Simplify[v > 0, scalarAssum] === False,
+      isPos = Quiet@Simplify[v < 0, scalarAssum] === False},
+      Which[
+        isInt, RandomInteger[{1, 5}],
+        isNeg, -RandomReal[{0.4, 2.5}],
+        isPos, RandomReal[{0.4, 2.5}],
+        isReal, RandomReal[{0.4, 2.5}] * RandomChoice[{-1, 1}],
+        True, RandomReal[{0.4, 2.5}] * Exp[I RandomReal[{-Pi, Pi}]]]];
+
+    chooseSizes[] := Module[{pool, valid},
+      If[allDimKeys === {},
+        Return[ConstantArray[<||>, 7], Module]];
+      If[! hasRect,
+        With[{d = First[allDimKeys]},
+          valid = Select[{2, 3, 4, 5}, Function[n, Quiet[And @@ (dimAssumParts /. d -> n)] =!= False]];
+          If[valid === {}, valid = {2, 3, 4}];
+          Return[Flatten[Table[d -> n, {n, Take[valid, UpTo[3]]}, {k, If[n == 3, 3, 2]}]] /. (a_ -> b_) :> <|a -> b|>, Module]]];
+      pool = {{2, 3, 4}, {3, 2, 4}, {4, 2, 3}, {2, 4, 3}, {3, 4, 2}, {4, 3, 2}};
+      Table[
+        With[{vals = pool[[Mod[i - 1, Length[pool]] + 1]]},
+          AssociationThread[allDimKeys -> Table[vals[[Mod[j - 1, Length[vals]] + 1]], {j, Length[allDimKeys]}]]],
+        {i, 7}]];
+
+    drawRaw[r_, c_, fld_, intMode_: False] := Which[
+      intMode && fld === "real", RandomInteger[{-3, 3}, {r, c}],
+      intMode, RandomInteger[{-2, 2}, {r, c}] + I RandomInteger[{-2, 2}, {r, c}],
+      fld === "real", RandomReal[{-1.5, 1.5}, {r, c}],
+      True, RandomReal[{-1.5, 1.5}, {r, c}] + I RandomReal[{-1.5, 1.5}, {r, c}]];
+
+    drawMatrix[r_, c_, fldIn_, props_List, trialIdx_, intMode_: False] := Module[{fld = If[fldIn === "real", "real", "complex"], m, g, h, u, d, attempts = 0},
+      If[r =!= c,
+        Return[drawRaw[r, c, fld, intMode], Module]];
+      Which[
+        MemberQ[props, "pd"],
+          g = drawRaw[r, r, fld, False];
+          If[fld === "real", 0.5 (g + Transpose[g]); Transpose[g] . g + 0.5 IdentityMatrix[r],
+            ConjugateTranspose[g] . g + 0.5 IdentityMatrix[r]],
+        MemberQ[props, "psd"],
+          If[EvenQ[trialIdx] && r >= 2,
+            g = drawRaw[r - 1, r, fld, False];
+            If[fld === "real", Transpose[g] . g, ConjugateTranspose[g] . g],
+            g = drawRaw[r, r, fld, False];
+            If[fld === "real", Transpose[g] . g + 0.3 IdentityMatrix[r], ConjugateTranspose[g] . g + 0.3 IdentityMatrix[r]]],
+        MemberQ[props, "unitary"],
+          g = drawRaw[r, r, "complex", False];
+          h = 0.5 (g + ConjugateTranspose[g]);
+          Quiet@MatrixExp[I * h],
+        MemberQ[props, "orthogonal"],
+          g = drawRaw[r, r, "real", False];
+          h = 0.5 (g - Transpose[g]);
+          u = Quiet@MatrixExp[h];
+          If[OddQ[trialIdx], u = ReplacePart[u, 1 -> -u[[1]]]];
+          u,
+        MemberQ[props, "hermitian"],
+          g = drawRaw[r, r, fld, intMode];
+          If[fld === "real", (g + Transpose[g]) / 2, (g + ConjugateTranspose[g]) / 2],
+        MemberQ[props, "antihermitian"],
+          g = drawRaw[r, r, fld, intMode];
+          If[fld === "real", (g - Transpose[g]) / 2, (g - ConjugateTranspose[g]) / 2],
+        MemberQ[props, "symmetric"],
+          g = drawRaw[r, r, fld, intMode];
+          (g + Transpose[g]) / 2,
+        MemberQ[props, "antisymmetric"],
+          g = drawRaw[r, r, fld, intMode];
+          (g - Transpose[g]) / 2,
+        MemberQ[props, "diagonal"],
+          DiagonalMatrix[If[fld === "real", RandomReal[{-2, 2}, r], RandomReal[{-2, 2}, r] + I RandomReal[{-2, 2}, r]]],
+        MemberQ[props, "normal"],
+          g = drawRaw[r, r, fld, False];
+          h = If[fld === "real", 0.5 (g - Transpose[g]), I * 0.5 (g + ConjugateTranspose[g])];
+          u = Quiet@MatrixExp[h];
+          d = DiagonalMatrix[If[fld === "real", RandomReal[{-2, 2}, r], RandomReal[{-2, 2}, r] + I RandomReal[{-2, 2}, r]]];
+          u . d . ConjugateTranspose[u],
+        MemberQ[props, "projector"],
+          g = drawRaw[r, r, fld, False];
+          h = If[fld === "real", 0.5 (g - Transpose[g]), I * 0.5 (g + ConjugateTranspose[g])];
+          u = Quiet@MatrixExp[h];
+          d = DiagonalMatrix[Table[RandomChoice[{0, 1}], {r}]];
+          u . d . ConjugateTranspose[u],
+        MemberQ[props, "involution"],
+          g = drawRaw[r, r, fld, False];
+          h = If[fld === "real", 0.5 (g - Transpose[g]), I * 0.5 (g + ConjugateTranspose[g])];
+          u = Quiet@MatrixExp[h];
+          d = DiagonalMatrix[Table[RandomChoice[{-1, 1}], {r}]];
+          u . d . ConjugateTranspose[u],
+        MemberQ[props, "invertible"] || ! FreeQ[full, Inverse | MatrixLog],
+          While[attempts < 12,
+            attempts++;
+            m = drawRaw[r, r, fld, intMode];
+            If[NumericQ[Quiet@Det[m]] && Abs[N[Quiet@Det[m]]] > 10^-3, Return[m, Module]]];
+          drawRaw[r, r, fld, False] + 2.0 IdentityMatrix[r],
+        True,
+          While[attempts < 6,
+            attempts++;
+            m = drawRaw[r, r, fld, intMode];
+            If[! intMode || (NumericQ[Quiet@Det[m]] && Abs[Det[m]] > 0), Return[m, Module]]];
+          m]];
+
+    drawTrialValues[dMap_Association, trialIdx_, fieldOverride_: None, extraProp_: None, forceCommute_: False, intMode_: False] := Module[
+      {mRules = {}, sRules = {}, dRules = Normal[dMap], dimOf, cliqueMap = <||>, cliqueU = <||>, buildCliques},
+      dimOf[expr_] := Replace[findRoot[expr], dMap];
+      dRules = DeleteDuplicatesBy[Join[Normal[dMap], (# -> dimOf[#]) & /@ dimSyms], First];
+      sRules = (# -> If[intMode, RandomInteger[{1, 4}], drawScalar[#]]) & /@ scalarVars;
+      (* Build commuting cliques per compatible square dimension so X.Y == Y.X works alongside rectangular matrices. *)
+      buildCliques[] := Module[{edges, cid = 0, sqAll, bfs, visited = {}, queue, cur, nbrs, comp, dimN, fldC, gc, seed, m, s1},
+        edges = If[forceCommute,
+          With[{sq = Select[matSyms, dimOf[matDims[#][[1]]] === dimOf[matDims[#][[2]]] &]},
+            Flatten[Table[With[{dimI = dimOf[matDims[s1][[1]]]},
+              Select[sq, # =!= s1 && dimOf[matDims[#][[1]]] === dimI &] /. s2_ :> {s1, s2}], {s1, sq}], 1]],
+          commPairs];
+        sqAll = DeleteDuplicates@Flatten[edges];
+        Do[
+          If[! MemberQ[visited, seed],
+            comp = {}; queue = {seed};
+            While[queue =!= {},
+              cur = First[queue]; queue = Rest[queue];
+              If[! MemberQ[visited, cur],
+                AppendTo[visited, cur]; AppendTo[comp, cur];
+                nbrs = DeleteDuplicates@Flatten@Select[edges, MemberQ[#, cur] &];
+                queue = Join[queue, Complement[nbrs, visited]]]];
+            If[Length[comp] >= 2,
+              dimN = dimOf[matDims[First[comp]][[1]]];
+              If[AllTrue[comp, dimOf[matDims[#][[1]]] === dimN && dimOf[matDims[#][[2]]] === dimN &],
+                cid++;
+                fldC = If[fieldOverride === "real", "real", "complex"];
+                gc = drawRaw[dimN, dimN, fldC, False];
+                cliqueU[cid] = Quiet@MatrixExp[If[fldC === "real", 0.5 (gc - Transpose[gc]), I * 0.5 (gc + ConjugateTranspose[gc])]];
+                Do[cliqueMap[m] = cid, {m, comp}]]]],
+          {seed, sqAll}]];
+      If[forceCommute || commPairs =!= {}, buildCliques[]];
+      Do[
+        With[{r = dimOf[matDims[s][[1]]], c = dimOf[matDims[s][[2]]],
+              fld = If[fieldOverride =!= None, fieldOverride, matField[s]],
+              ps = DeleteDuplicates@Join[Lookup[matProps, s, {}], If[extraProp =!= None, {extraProp}, {}]]},
+          If[KeyExistsQ[cliqueMap, s],
+            With[{uMat = cliqueU[cliqueMap[s]],
+                  spec = Table[If[fld === "real" || MemberQ[ps, "hermitian"] || MemberQ[ps, "symmetric"] || MemberQ[ps, "pd"] || MemberQ[ps, "psd"],
+                    If[MemberQ[ps, "pd"], RandomReal[{0.5, 2.5}], RandomReal[{-2, 2}]],
+                    RandomReal[{-2, 2}] + I RandomReal[{-2, 2}]], {r}]},
+              AppendTo[mRules, s -> (uMat . DiagonalMatrix[spec] . ConjugateTranspose[uMat])]],
+            AppendTo[mRules, s -> drawMatrix[r, c, fld, ps, trialIdx, intMode]]]],
+        {s, matSyms}];
+      Do[
+        With[{r = dimOf[matDims[v][[1]]],
+              fld = If[fieldOverride =!= None, fieldOverride, matField[v]]},
+          AppendTo[mRules, v -> If[fld === "real", RandomReal[{-1.5, 1.5}, {r, 1}], RandomReal[{-1.5, 1.5}, {r, 1}] + I RandomReal[{-1.5, 1.5}, {r, 1}]]]],
+        {v, vecSyms}];
+      Join[mRules, dRules, sRules]];
+
+    squeeze1[{{x_}}] := x;
+    squeeze1[e_] := e;
+
+    matPropNumericQ[prop_, m_] := If[! MatrixQ[m, NumericQ] || Length[m] =!= Length[First[m]], False,
+      Module[{nm = N[m], n = Length[m], id, tol = 10^-7, scale},
+        id = IdentityMatrix[n];
+        scale = Max[1., Max[Abs[Flatten[nm]]]];
+        Switch[prop,
+          "hermitian", Max[Abs[Flatten[nm - ConjugateTranspose[nm]]]] <= tol * scale,
+          "antihermitian", Max[Abs[Flatten[nm + ConjugateTranspose[nm]]]] <= tol * scale,
+          "symmetric", Max[Abs[Flatten[nm - Transpose[nm]]]] <= tol * scale,
+          "antisymmetric", Max[Abs[Flatten[nm + Transpose[nm]]]] <= tol * scale,
+          "unitary", Max[Abs[Flatten[ConjugateTranspose[nm] . nm - id]]] <= tol * scale,
+          "orthogonal", Max[Abs[Flatten[Im[nm]]]] <= tol * scale && Max[Abs[Flatten[Transpose[nm] . nm - id]]] <= tol * scale,
+          "pd", Max[Abs[Flatten[nm - ConjugateTranspose[nm]]]] <= tol * scale && Min[Re[Quiet@Eigenvalues[nm]]] > 10^-9,
+          "psd", Max[Abs[Flatten[nm - ConjugateTranspose[nm]]]] <= tol * scale && Min[Re[Quiet@Eigenvalues[nm]]] > -10^-7 * scale,
+          "diagonal", Max[Abs[Flatten[nm - DiagonalMatrix[Diagonal[nm]]]]] <= tol * scale,
+          "normal", Max[Abs[Flatten[nm . ConjugateTranspose[nm] - ConjugateTranspose[nm] . nm]]] <= tol * scale * scale,
+          "invertible", Abs[Quiet@Det[nm]] > 10^-10,
+          _, False]]];
+
+    evalMat[expr_, vals_] := Module[{rec},
+      rec[e_] := Which[
+        NumericQ[e], N[e],
+        isName[e], Replace[e, vals],
+        Head[e] === quodMatProp, matPropNumericQ[First[e], rec[e[[2]]]],
+        Head[e] === IdentityMatrix && Length[e] == 1, IdentityMatrix[Round[Re[rec[First[e]]]]],
+        Head[e] === Transpose && Length[e] == 1, Transpose[rec[First[e]]],
+        Head[e] === ConjugateTranspose && Length[e] == 1, ConjugateTranspose[rec[First[e]]],
+        Head[e] === Inverse && Length[e] == 1,
+          With[{m = rec[First[e]]}, If[MatrixQ[m, NumericQ], Quiet@Check[Inverse[m], $Failed], $Failed]],
+        Head[e] === PseudoInverse && Length[e] == 1,
+          With[{m = rec[First[e]]}, If[MatrixQ[m, NumericQ], Quiet@Check[PseudoInverse[m], $Failed], $Failed]],
+        Head[e] === MatrixExp && Length[e] == 1,
+          With[{m = rec[First[e]]}, If[MatrixQ[m, NumericQ], Quiet@Check[MatrixExp[m], $Failed], $Failed]],
+        Head[e] === MatrixLog && Length[e] == 1,
+          With[{m = rec[First[e]]}, If[MatrixQ[m, NumericQ], Quiet@Check[MatrixLog[m], $Failed], $Failed]],
+        Head[e] === MatrixPower && Length[e] == 2,
+          With[{m = rec[e[[1]]], k = rec[e[[2]]]}, If[MatrixQ[m, NumericQ] && NumericQ[k], Quiet@Check[MatrixPower[m, Round[Re[k]]], $Failed], $Failed]],
+        Head[e] === Tr && Length[e] == 1,
+          With[{m = rec[First[e]]}, If[MatrixQ[m, NumericQ], Tr[m], $Failed]],
+        Head[e] === Det && Length[e] == 1,
+          With[{m = rec[First[e]]}, If[MatrixQ[m, NumericQ], Det[m], $Failed]],
+        Head[e] === KroneckerProduct && Length[e] == 2,
+          KroneckerProduct[rec[e[[1]]], rec[e[[2]]]],
+        Head[e] === Dot,
+          Module[{acc = rec[First[e]], nxt},
+            Do[
+              nxt = rec[arg];
+              If[acc === $Failed || nxt === $Failed, Return[$Failed, Module]];
+              acc = If[MatrixQ[acc] && MatrixQ[nxt], acc . nxt, squeeze1[acc] * squeeze1[nxt]],
+              {arg, Rest[List @@ e]}];
+            acc],
+        Head[e] === Plus,
+          Module[{items = rec /@ List @@ e},
+            If[MemberQ[items, $Failed], $Failed,
+              If[AnyTrue[items, MatrixQ] && AnyTrue[items, NumericQ],
+                Total[squeeze1 /@ items],
+                Total[items]]]],
+        Head[e] === Times,
+          Module[{items = rec /@ List @@ e},
+            If[MemberQ[items, $Failed], $Failed,
+              Times @@ (squeeze1 /@ items)]],
+        Head[e] === Power && Length[e] == 2,
+          With[{b = squeeze1[rec[e[[1]]]], p = squeeze1[rec[e[[2]]]]},
+            If[b === $Failed || p === $Failed, $Failed, Quiet@Check[b^p, $Failed]]],
+        MemberQ[{Greater, GreaterEqual, Less, LessEqual, Equal, Unequal}, Head[e]] && Length[e] == 2,
+          With[{l = squeeze1[rec[e[[1]]]], r = squeeze1[rec[e[[2]]]]},
+            If[l === $Failed || r === $Failed, $Failed,
+              If[NumericQ[l] && NumericQ[r],
+                Switch[Head[e],
+                  Greater, Re[l] > Re[r] + 10^-9 Max[1., Abs[Re[r]]] && Abs[Im[l]] < 10^-7,
+                  GreaterEqual, Re[l] >= Re[r] - 10^-9 Max[1., Abs[Re[r]]] && Abs[Im[l]] < 10^-7,
+                  Less, Re[l] < Re[r] - 10^-9 Max[1., Abs[Re[r]]] && Abs[Im[l]] < 10^-7,
+                  LessEqual, Re[l] <= Re[r] + 10^-9 Max[1., Abs[Re[r]]] && Abs[Im[l]] < 10^-7,
+                  Equal, Abs[l - r] <= 10^-7 Max[1., Abs[l], Abs[r]],
+                  Unequal, Abs[l - r] > 10^-7 Max[1., Abs[l], Abs[r]],
+                  _, False],
+                Head[e][l, r]]]],
+        True, Quiet@Check[N[e /. vals], $Failed]];
+      rec[expr]];
+
+    compareMat[lv_, rv_] := Module[{a = squeeze1[lv], b = squeeze1[rv], err, size, tol = If[tolerance === None, 10^-7, tolerance]},
+      If[a === $Failed || b === $Failed, Return[None, Module]];
+      If[MatrixQ[a] && MatrixQ[b] && Dimensions[a] =!= Dimensions[b], Return[{"shapes", a, b}, Module]];
+      If[! AllTrue[Flatten[{a, b}], NumericQ], Return[None, Module]];
+      err = Max[Abs[Flatten[{a - b}]]];
+      size = Max[1., Max[Abs[Flatten[{a}]]], Max[Abs[Flatten[{b}]]]];
+      If[! NumericQ[err], Return[None, Module]];
+      {TrueQ[err <= tol * size], a, b}];
+
+    runTrials[fieldOverride_: None, extraProp_: None, forceCommute_: False, maxTrials_: 7, intMode_: False] := Module[
+      {sizesList = chooseSizes[], ok = 0, bad = None, vals, lv, rv, cmp, cv, diagSizes = {}},
+      Do[
+        If[i > maxTrials, Break[]];
+        vals = drawTrialValues[sizesList[[Mod[i - 1, Length[sizesList]] + 1]], i, fieldOverride, extraProp, forceCommute, intMode];
+        If[Quiet[scalarAssum /. vals] === False, Continue[]];
+        If[isEquation,
+          lv = Quiet@evalMat[full[[1]], vals];
+          rv = Quiet@evalMat[full[[2]], vals];
+          cmp = compareMat[lv, rv];
+          Which[
+            cmp === None, Null,
+            cmp[[1]] === "shapes", Return[{0, {"shapes", vals, lv, rv}, {}}, Module],
+            TrueQ[cmp[[1]]], ok++; AppendTo[diagSizes, sizesList[[Mod[i - 1, Length[sizesList]] + 1]]],
+            True, bad = {vals, cmp[[2]], cmp[[3]]}; Break[]],
+          (* Claim check: *MatrixQ or scalar inequality *)
+          cv = Quiet@evalMat[full[[1]], vals];
+          Which[
+            cv === True, ok++,
+            cv === False, bad = {vals, False, True}; Break[],
+            MatchQ[cv, (_Greater | _GreaterEqual | _Less | _LessEqual | _Equal | _Unequal)],
+              With[{l = squeeze1[Quiet@evalMat[cv[[1]], vals]], r = squeeze1[Quiet@evalMat[cv[[2]], vals]]},
+                If[NumericQ[l] && NumericQ[r],
+                  With[{okI = Switch[Head[cv],
+                    Greater, Re[l] > Re[r] - 10^-9 && Abs[Im[l]] < 10^-7,
+                    GreaterEqual, Re[l] >= Re[r] - 10^-9 && Abs[Im[l]] < 10^-7,
+                    Less, Re[l] < Re[r] + 10^-9 && Abs[Im[l]] < 10^-7,
+                    LessEqual, Re[l] <= Re[r] + 10^-9 && Abs[Im[l]] < 10^-7,
+                    Equal, Abs[l - r] <= 10^-7 Max[1., Abs[l], Abs[r]],
+                    Unequal, Abs[l - r] > 10^-7 Max[1., Abs[l], Abs[r]],
+                    _, None]},
+                    Which[okI === True, ok++, okI === False, bad = {vals, l, r}; Break[], True, Null]]]],
+            True, Null]],
+        {i, maxTrials}];
+      {ok, bad, diagSizes}];
+
+    (* Main matrix trial run *)
+    With[{finalOut = Module[{ok, bad, usedSizes, diag = <||>, cond = <||>, isCond = False, fmtVal},
+      {ok, bad, usedSizes} = runTrials[None, None, commPairs =!= {}, 7, False];
+      If[bad =!= None && bad[[1]] === "shapes", Return[plainAnswer["SHAPES", <||>], Module]];
+      If[bad === None,
+        sizesLabel = Which[
+          allDimKeys === {}, "",
+          ! hasRect && usedSizes =!= {},
+            With[{ns = Sort@DeleteDuplicates@Flatten[Values /@ usedSizes]},
+              If[Length[ns] == 1, ToString[ns[[1]]] <> "×" <> ToString[ns[[1]]],
+                ToString[First[ns]] <> "×" <> ToString[First[ns]] <> "–" <> ToString[Last[ns]] <> "×" <> ToString[Last[ns]]]],
+          True, "mixed rectangular"];
+        Return[If[ok > 0, plainAnswer["NUMERIC_OK", <|"points" -> ok, "domainKind" -> "matrices", "sizes" -> sizesLabel, "only" -> ""|>],
+          plainAnswer["INCONCLUSIVE", <||>]], Module]];
+
+      (* Try finding a clean small integer 2x2 counterexample for readability when polynomial/rational. *)
+      If[isEquation && ! hasRect && FreeQ[full, MatrixExp | MatrixLog],
+        With[{r2 = runTrials[None, None, commPairs =!= {}, 6, True]},
+          If[r2[[2]] =!= None && r2[[2]][[1]] =!= "shapes", bad = r2[[2]]]]];
+
+      fmtVal[v_] := If[MatrixQ[v, NumericQ], text[Map[If[Abs[Im[#]] < 10^-9, Round[Re[#], 10^-5], Round[#, 10^-5]] &, v, {2}]],
+        If[NumericQ[v], text[If[Abs[Im[v]] < 10^-9, Round[Re[v], 10^-5], Round[v, 10^-5]]], text[v]]];
+
+      (* Matrix-aware ratio diagnosis (e.g. sign flip -1 or constant factor). *)
+      If[isEquation && AllTrue[Flatten[{bad[[2]], bad[[3]]}], NumericQ],
+        Module[{a = Flatten[{bad[[2]]}], b = Flatten[{bad[[3]]}], nz, r0, candidates, hit, extraOk = 0},
+          nz = Select[Transpose[{a, b}], Abs[#[[2]]] > 10^-7 &];
+          If[nz =!= {},
+            r0 = nz[[1, 1]] / nz[[1, 2]];
+            If[Max[Abs[a - r0 * b]] <= 10^-6 Max[1., Max[Abs[a]], Max[Abs[b]]],
+              candidates = {-1, 2, -2, 1/2, -1/2, 4, 1/4, Pi, -Pi, 1/Pi, 2 Pi, -2 Pi, I, -I};
+              hit = SelectFirst[candidates, Abs[r0 - N[#]] <= 10^-6 Max[1., Abs[N[#]]] &, None];
+              If[hit =!= None,
+                Do[
+                  With[{vals2 = drawTrialValues[First[chooseSizes[]], k + 10, None, None, commPairs =!= {}, False]},
+                    With[{l2 = Quiet@evalMat[full[[1]], vals2], r2 = Quiet@evalMat[full[[2]], vals2]},
+                      If[AllTrue[Flatten[{l2, r2}], NumericQ] && Dimensions[l2] === Dimensions[r2] &&
+                         Max[Abs[Flatten[{l2 - N[hit] * r2}]]] <= 10^-6 Max[1., Max[Abs[Flatten[{l2}]]], Max[Abs[Flatten[{r2}]]]],
+                        extraOk++]]],
+                  {k, 2}];
+                If[extraOk >= 2, diag = <|"relation" -> "ratio", "factor" -> text[hit], "factorTeX" -> tex[hit]|>]]]]]];
+
+      (* Probe missing assumptions (capped quickly). *)
+      within[
+        Module[{untyped = Select[Join[matSyms, vecSyms], matField[#] === "untyped" &], sqMats},
+          sqMats = Select[matSyms, findRoot[matDims[#][[1]]] === findRoot[matDims[#][[2]]] &];
+          (* 1. Real-only check when field was not declared *)
+          If[untyped =!= {},
+            With[{rReal = runTrials["real", None, commPairs =!= {}, 4, False]},
+              If[rReal[[1]] >= 3 && rReal[[2]] === None,
+                isCond = True;
+                With[{s = First[untyped], d = matDims[First[untyped]]},
+                  cond = <|"condition" -> text[Element[s, Matrices[d, Reals]]],
+                           "conditionTeX" -> tex[Element[s, Matrices[d, Reals]]],
+                           "conditionProved" -> False|>]]]];
+          (* 2. Commutativity check *)
+          If[! isCond && Length[sqMats] >= 2 && commPairs === {},
+            With[{rComm = runTrials[None, None, True, 4, False]},
+              If[rComm[[1]] >= 3 && rComm[[2]] === None,
+                With[{p1 = sqMats[[1]], p2 = sqMats[[2]]},
+                  cond = <|"condition" -> text[p1 . p2 == p2 . p1],
+                           "conditionTeX" -> tex[p1 . p2 == p2 . p1],
+                           "conditionProved" -> False|>]]]];
+          (* 3. Hermitian check *)
+          If[! isCond && cond === <||> && Length[sqMats] >= 1 && ! AnyTrue[sqMats, MemberQ[Lookup[matProps, #, {}], "hermitian" | "symmetric"] &],
+            With[{rHerm = runTrials[None, "hermitian", False, 4, False]},
+              If[rHerm[[1]] >= 3 && rHerm[[2]] === None,
+                With[{p1 = First[sqMats]},
+                  cond = <|"condition" -> text[ConjugateTranspose[p1] == p1],
+                           "conditionTeX" -> tex[ConjugateTranspose[p1] == p1],
+                           "conditionProved" -> False|>]]]];
+          (* 4. Unitary check *)
+          If[! isCond && cond === <||> && Length[sqMats] >= 1 && ! AnyTrue[sqMats, MemberQ[Lookup[matProps, #, {}], "unitary" | "orthogonal"] &],
+            With[{rUni = runTrials[None, "unitary", False, 4, False]},
+              If[rUni[[1]] >= 3 && rUni[[2]] === None,
+                With[{p1 = First[sqMats]},
+                  cond = <|"condition" -> text[ConjugateTranspose[p1] . p1 == IdentityMatrix[findRoot[matDims[p1][[1]]]]],
+                           "conditionTeX" -> tex[ConjugateTranspose[p1] . p1 == IdentityMatrix[findRoot[matDims[p1][[1]]]]],
+                           "conditionProved" -> False|>]]]]],
+        2, Null];
+
+      With[{atStr = StringRiffle[Table[text[k] <> " = " <> fmtVal[k /. bad[[1]]], {k, Take[Join[matSyms, vecSyms], UpTo[3]]}], ", "]},
+        plainAnswer[If[isCond, "CONDITIONAL", "COUNTEREXAMPLE"],
+          Join[<|"at" -> atStr, "leftValue" -> fmtVal[bad[[2]]], "rightValue" -> fmtVal[bad[[3]]]|>, diag, cond]]]]},
+      finalOut]];
+
   checkOne[held_Hold, tolerance_, equationIn_Hold : Hold[]] := Module[
     {solved = None, worked = None, name, found, solving, goal, told = None, written, verdict, statement = "", decided = "", evalExpr = "", evalOut = "", asked = False, eliminated = {}, plainAnswer, failsAt, proved, refuted, safely, side, numL, numR, rough, counted, answer, isEquation, full, start = AbsoluteTime[], sides, lhs, rhs, diff, zero, simp, own, vars, implied, reals, ints, negOnly, posOnly,
       signed, open, draw, compare, sample, allowedQ, point, diagnose, under, bad = None, okPos = 0, okSigned = 0, okReal = 0, okComplex = 0, claim, result},
@@ -195,6 +1273,35 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
     If[circular, Return[answer["CIRCULAR"], Module]];
     If[assumState === "clash", Return[answer["CONTRADICTORY"], Module]];
     If[AbsoluteTime[] > stopAt, Return[answer["OUT_OF_TIME"], Module]];
+    (* Route abstract non-commuting operator algebra to Engine A and abstract matrix/vector steps to Engine B.
+       Also handle LLM plans that list commutator/anticommutator or matrix-property relations inside step.equations. *)
+    With[{routed = Module[{eqExtra, origMatAssums = matAssumParts, localMatAssums, ncAssums, ncSyms, hasNC, declaredMatVec, hasAbstractMatrix, out = None},
+      eqExtra = If[equationIn === Hold[], {},
+        Flatten[If[Head[#] === And, List @@ #, {#}] & /@ (List @@ substitute[exact[equationIn]])]];
+      localMatAssums = Join[origMatAssums, Select[eqExtra, isMatOrOpAssumQ]];
+      ncAssums = Select[localMatAssums, ! FreeQ[#, Alternatives @@ ncHeads] &];
+      ncSyms = DeleteDuplicates@Flatten@Cases[ncAssums, (NonCommutativeMultiply | Commutator | Anticommutator)[args___] :> Cases[{args}, sym_ /; isName[sym] && ! MemberQ[domainNames, sym], {0, Infinity}], {0, Infinity}];
+      hasNC = ! FreeQ[full, Alternatives @@ ncHeads] || (ncSyms =!= {} && ! FreeQ[full, Alternatives @@ ncSyms]);
+      If[hasNC,
+        matAssumParts = localMatAssums;
+        out = checkNonCommutative[full, isEquation, tolerance, plainAnswer, proved, refuted, start, ""];
+        matAssumParts = origMatAssums;
+        Return[out, Module]];
+      If[equationIn === Hold[] || ! FreeQ[eqExtra, Alternatives @@ matrixHeadsAll],
+        declaredMatVec = DeleteDuplicates@Flatten@Join[
+          Cases[localMatAssums, HoldPattern[Element[lhs_, _Matrices | _Vectors]] :> Cases[If[Head[lhs] === Alternatives || Head[lhs] === List, List @@ lhs, {lhs}], s_ /; isName[s]], {0, Infinity}],
+          Cases[localMatAssums, quodMatProp[_, s_ /; isName[s]] :> {s}, {0, Infinity}]];
+        hasAbstractMatrix = (declaredMatVec =!= {} && ! FreeQ[full, Alternatives @@ declaredMatVec]) ||
+          ! FreeQ[full, _quodMatProp | HoldPattern[IdentityMatrix[_?isName]]] ||
+          AnyTrue[Cases[full, (h_ /; MemberQ[matHeads, h])[args___] :> {args}, {0, Infinity}],
+            Function[al, AnyTrue[al, isName[#] && ! MemberQ[domainNames, #] &] ||
+              AnyTrue[Cases[al, _Plus | _Times, {0, Infinity}], Function[pt, ! FreeQ[pt, _Dot | _Transpose | _ConjugateTranspose | _Inverse | _MatrixExp]]]]];
+        If[hasAbstractMatrix && FreeQ[full, _Integrate | _Sum | _Product | _Limit | _Series],
+          matAssumParts = localMatAssums;
+          out = checkMatrix[full, isEquation, tolerance, plainAnswer, proved, refuted, start];
+          matAssumParts = origMatAssums]];
+      out]},
+      If[routed =!= None, Return[routed, Module]]];
     (* With equations, the check is one statement: they and the assumptions imply the claim. *)
     solving = equationIn =!= Hold[] && isEquation && isName[ReleaseHold[full[[{1}]]]];
     If[solving,
@@ -225,7 +1332,7 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List] := Module[
       solved = First[found]; eliminated = Prepend[Last[found], name];
       With[{solution = solved}, full = full /. Hold[_, r_] :> Hold[solution, r]]];
     If[! isEquation,
-      claim = ReleaseHold[full];
+      claim = ReleaseHold[full /. matPredBack];
       evalExpr = With[{c = claim, a = assum}, text[If[a === True, HoldForm[FullSimplify[c]], HoldForm[FullSimplify[c, a]]]]];
       simp = Quiet@within[FullSimplify[claim, assum], 6, $Aborted];
       evalOut = If[simp === $Aborted, "$Aborted", text[simp]];

@@ -17,8 +17,16 @@ enum Planner {
     Wolfram Language: names as the paper writes them, a Greek letter as \[Omega], a subscripted name as Subscript[\[Omega], 0] or \
     Subscript[k, "E"] with a word or letter label in quotes. Never use an underscore, and never use E, I, D, C, N, K, O or another \
     built-in name for a paper's own symbol: call it Subscript[E, "0"] only if printed so, else write capE, capD, capN and so on. \
-    The imaginary unit is I and Euler's number is E or Exp. Write products with a space or *. Operators that don't commute can't be \
-    checked as ordinary products; use explicit matrices when they are given, else say so in note.
+    The imaginary unit is I and Euler's number is E or Exp. Write products with a space or *. \
+    For symbolic matrices and vectors, use . (Dot) for matrix/vector multiplication, IdentityMatrix[n], Transpose, ConjugateTranspose, \
+    Inverse, PseudoInverse, Tr, Det, MatrixExp, MatrixLog, MatrixPower, and KroneckerProduct. Declare matrix/vector shapes and properties \
+    as context entries: domain entries such as Element[A, Matrices[{m, n}, Complexes]], Element[v, Vectors[n, Complexes]], \
+    HermitianMatrixQ[H], UnitaryMatrixQ[U], SymmetricMatrixQ[S], OrthogonalMatrixQ[Q], PositiveDefiniteMatrixQ[P], \
+    PositiveSemidefiniteMatrixQ[P], DiagonalMatrixQ[Dmat], or Det[A] != 0; and relation entries such as A . B == B . A. \
+    For abstract non-commuting operators (e.g. ladder, position/momentum, spin, or fermionic operators), use ** (NonCommutativeMultiply) \
+    and ConjugateTranspose[a], with scalar multiplication using * or a space; put commutator, anticommutator, and quadratic relations in \
+    context with kind "relation" and leave step equations empty ([]), e.g. a ** ConjugateTranspose[a] - ConjugateTranspose[a] ** a == 1, \
+    x ** p - p ** x == I hbar, c ** ConjugateTranspose[c] + ConjugateTranspose[c] ** c == 1, or c ** c == 0.
     """#
 
     static let system = #"""

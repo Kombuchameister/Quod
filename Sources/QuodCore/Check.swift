@@ -435,7 +435,17 @@ public enum Checker {
             if step.tolerance != nil {
                 (result.verdict, result.finding) = (.approximate, "The numbers agree within the rounding allowed.")
             } else {
-                (result.verdict, result.finding) = (.numeric, "Agrees at \(points) test point\(points == 1 ? "" : "s"), but wasn't proved.\(only)")
+                let domainKind = text("domainKind")
+                let sizes = text("sizes")
+                switch domainKind {
+                case "matrices":
+                    let sizeNote = sizes.isEmpty ? "" : " (\(sizes))"
+                    (result.verdict, result.finding) = (.numeric, "Agrees across \(points) random matrix test\(points == 1 ? "" : "s")\(sizeNote), but wasn't proved.\(only)")
+                case "operators":
+                    (result.verdict, result.finding) = (.numeric, "Agrees across \(points) truncated operator test\(points == 1 ? "" : "s"), but wasn't proved.\(only)")
+                default:
+                    (result.verdict, result.finding) = (.numeric, "Agrees at \(points) test point\(points == 1 ? "" : "s"), but wasn't proved.\(only)")
+                }
             }
         case "CONDITIONAL", "HOLDS_IF":
             result.verdict = .conditional
@@ -565,6 +575,9 @@ public enum Checker {
             .replacingOccurrences(of: #"(?<![A-Za-z\\])i(?=\s*_)"#, with: "I", options: .regularExpression)
             // The model writes capE, capC, capN, ... to avoid Wolfram's built-in names; show the paper's letter.
             .replacingOccurrences(of: #"\\text\{cap([A-Z])\}"#, with: "$1", options: .regularExpression)
+            // Clean up Wolfram's TeXForm for non-commuting products and matrix exponentials.
+            .replacingOccurrences(of: #"\\text\{\*\*\}"#, with: #" \\cdot "#, options: .regularExpression)
+            .replacingOccurrences(of: #"\\text\{MatrixExp\}"#, with: #"\\exp"#, options: .regularExpression)
     }
 }
 

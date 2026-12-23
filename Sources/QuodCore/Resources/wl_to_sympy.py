@@ -107,6 +107,7 @@ DOMAIN_NAMES: Set[str] = {
     "NegativeIntegers", "NonNegativeIntegers", "NonPositiveIntegers",
     "PositiveRationals", "NegativeRationals", "NonNegativeRationals",
     "NonPositiveRationals",
+    "Matrices", "Vectors", "Symmetric", "Antisymmetric", "Hermitian",
 }
 
 BUILTIN_FUNCS: Set[str] = {
@@ -131,6 +132,14 @@ BUILTIN_FUNCS: Set[str] = {
     "LaplaceTransform", "InverseLaplaceTransform",
     "Dot", "Det", "Tr", "Transpose", "ConjugateTranspose", "Inverse",
     "IdentityMatrix", "DiagonalMatrix", "Eigenvalues", "Norm", "Cross",
+    "NonCommutativeMultiply", "Commutator", "Anticommutator",
+    "MatrixExp", "MatrixLog", "MatrixPower", "KroneckerProduct", "PseudoInverse",
+    "Matrices", "Vectors", "Symmetric", "Antisymmetric", "Hermitian",
+    "HermitianMatrixQ", "UnitaryMatrixQ", "SymmetricMatrixQ", "OrthogonalMatrixQ",
+    "PositiveDefiniteMatrixQ", "PositiveSemidefiniteMatrixQ",
+    "AntihermitianMatrixQ", "AntisymmetricMatrixQ", "DiagonalMatrixQ",
+    "NormalMatrixQ", "InvertibleMatrixQ",
+    "TensorReduce", "TensorExpand",
     "Total", "Table", "List", "Part", "Function", "Subscript", "Hold",
     "HoldForm", "Evaluate", "Element",
     "And", "Or", "Not", "Implies", "Equal", "Unequal",
@@ -231,7 +240,7 @@ def tokenize(source: str) -> List[Token]:
     tokens: List[Token] = []
     i = 0
     n = len(source)
-    multi_ops = ["===", "=!=", "//.", "->", ":>", "/.", "==", "!=", "<=", ">=", "&&", "||", ";;"]
+    multi_ops = ["===", "=!=", "//.", "->", ":>", "/.", "==", "!=", "<=", ">=", "&&", "||", ";;", "**"]
 
     while i < n:
         ch = source[i]
@@ -555,7 +564,7 @@ class _Parser:
             term = self.parse_times()
             return term if op == "+" else Call(Sym("Times"), (Num("-1"), term))
 
-        left = self.parse_dot()
+        left = self.parse_ncmul()
         while True:
             tok = self.peek()
             if tok.kind == "OP" and tok.value == "*":
@@ -567,7 +576,7 @@ class _Parser:
                 right = self._parse_signed_factor()
                 left = Call(Sym("Divide"), (left, right))
             elif self._can_implicit_mul():
-                right = self.parse_dot()
+                right = self.parse_ncmul()
                 left = Call(Sym("Times"), (left, right))
             else:
                 break
@@ -578,7 +587,14 @@ class _Parser:
             op = self.eat().value
             rhs = self._parse_signed_factor()
             return rhs if op == "+" else Call(Sym("Times"), (Num("-1"), rhs))
-        return self.parse_dot()
+        return self.parse_ncmul()
+
+    def parse_ncmul(self) -> Any:
+        items = [self.parse_dot()]
+        while self.peek().kind == "OP" and self.peek().value == "**":
+            self.eat()
+            items.append(self.parse_dot())
+        return items[0] if len(items) == 1 else Call(Sym("NonCommutativeMultiply"), tuple(items))
 
     def parse_dot(self) -> Any:
         items = [self.parse_power()]
@@ -868,6 +884,59 @@ class _WLLatexPrinter(LatexPrinter):
         if m:
             return m.group(1)
         return super()._hprint_Function(func)
+
+    def _print_Function(self, expr: Any, exp: Any = None) -> str:
+        fname = expr.func.__name__
+        args = expr.args
+        if fname == "ConjugateTranspose" and len(args) == 1:
+            inner = self._print(args[0])
+            if isinstance(args[0], (sp.Add, sp.Mul)) or getattr(getattr(args[0], "func", None), "__name__", "") in ("Dot", "NonCommutativeMultiply"):
+                inner = rf"\left({inner}\right)"
+            res = rf"{inner}^{{\dagger}}"
+        elif fname == "Transpose" and len(args) == 1:
+            inner = self._print(args[0])
+            if isinstance(args[0], (sp.Add, sp.Mul)) or getattr(getattr(args[0], "func", None), "__name__", "") in ("Dot", "NonCommutativeMultiply"):
+                inner = rf"\left({inner}\right)"
+            res = rf"{inner}^{{T}}"
+        elif fname == "Inverse" and len(args) == 1:
+            inner = self._print(args[0])
+            if isinstance(args[0], (sp.Add, sp.Mul)) or getattr(getattr(args[0], "func", None), "__name__", "") in ("Dot", "NonCommutativeMultiply"):
+                inner = rf"\left({inner}\right)"
+            res = rf"{inner}^{{-1}}"
+        elif fname == "PseudoInverse" and len(args) == 1:
+            inner = self._print(args[0])
+            res = rf"\left({inner}\right)^{{+}}"
+        elif fname == "Tr" and len(args) == 1:
+            res = rf"\operatorname{{Tr}}\!\left({self._print(args[0])}\right)"
+        elif fname == "Det" and len(args) == 1:
+            res = rf"\det\!\left({self._print(args[0])}\right)"
+        elif fname == "MatrixExp" and len(args) == 1:
+            res = rf"\exp\!\left({self._print(args[0])}\right)"
+        elif fname == "MatrixLog" and len(args) == 1:
+            res = rf"\log\!\left({self._print(args[0])}\right)"
+        elif fname == "MatrixPower" and len(args) == 2:
+            res = rf"{self._print(args[0])}^{{{self._print(args[1])}}}"
+        elif fname == "IdentityMatrix" and len(args) == 1:
+            res = rf"I_{{{self._print(args[0])}}}"
+        elif fname == "Dot" and args:
+            res = r" \cdot ".join(self._print(a) for a in args)
+        elif fname == "NonCommutativeMultiply" and args:
+            res = r" \, ".join(
+                rf"\left({self._print(a)}\right)" if isinstance(a, sp.Add) else self._print(a)
+                for a in args
+            )
+        elif fname == "Commutator" and len(args) == 2:
+            res = rf"\left[{self._print(args[0])}, {self._print(args[1])}\right]"
+        elif fname == "Anticommutator" and len(args) == 2:
+            res = rf"\left\{{{self._print(args[0])}, {self._print(args[1])}\right\}}"
+        elif fname == "KroneckerProduct" and len(args) == 2:
+            res = rf"{self._print(args[0])} \otimes {self._print(args[1])}"
+        else:
+            return super()._print_Function(expr, exp=exp)
+        if exp is not None:
+            exp_tex = exp if isinstance(exp, str) else self._print(exp)
+            return rf"\left({res}\right)^{{{exp_tex}}}"
+        return res
 
 
 class WLContext:
@@ -1474,11 +1543,20 @@ class WLContext:
         if h == "InverseLaplaceTransform" and len(args) >= 3:
             return sp.inverse_laplace_transform(self.to_sympy(args[0]), self.to_sympy(args[1]), self.to_sympy(args[2]))
 
-        # Linear algebra / lists
+        # Linear algebra / lists / non-commuting operators
         if h == "List":
             return self.to_sympy(Lst(args), evaluate=evaluate)
+        if h == "NonCommutativeMultiply":
+            vals = [self.to_sympy(a, evaluate=evaluate) for a in args]
+            return sp.Function("NonCommutativeMultiply")(*vals)
+        if h == "Commutator" and len(args) == 2:
+            return sp.Function("Commutator")(self.to_sympy(args[0], evaluate=evaluate), self.to_sympy(args[1], evaluate=evaluate))
+        if h == "Anticommutator" and len(args) == 2:
+            return sp.Function("Anticommutator")(self.to_sympy(args[0], evaluate=evaluate), self.to_sympy(args[1], evaluate=evaluate))
         if h == "Dot":
             vals = [self.to_sympy(a, evaluate=evaluate) for a in args]
+            if not evaluate or not all(isinstance(v, (sp.MatrixBase, list)) for v in vals):
+                return sp.Function("Dot")(*vals)
             acc = vals[0]
             for v in vals[1:]:
                 if isinstance(acc, sp.MatrixBase) and isinstance(v, sp.MatrixBase):
@@ -1489,21 +1567,83 @@ class WLContext:
                     acc = acc * v
             return acc
         if h == "Det" and len(args) == 1:
-            return sp.Matrix(self.to_sympy(args[0])).det()
+            v = self.to_sympy(args[0], evaluate=evaluate)
+            if evaluate and isinstance(v, (sp.MatrixBase, list)):
+                return sp.Matrix(v).det()
+            return sp.Function("Det")(v)
         if h == "Tr" and len(args) == 1:
-            return sp.Matrix(self.to_sympy(args[0])).trace()
+            v = self.to_sympy(args[0], evaluate=evaluate)
+            if evaluate and isinstance(v, (sp.MatrixBase, list)):
+                return sp.Matrix(v).trace()
+            return sp.Function("Tr")(v)
         if h == "Transpose" and len(args) == 1:
-            return sp.Matrix(self.to_sympy(args[0])).T
+            v = self.to_sympy(args[0], evaluate=evaluate)
+            if evaluate and isinstance(v, (sp.MatrixBase, list)):
+                return sp.Matrix(v).T
+            return sp.Function("Transpose")(v)
         if h == "ConjugateTranspose" and len(args) == 1:
-            return sp.Matrix(self.to_sympy(args[0])).H
+            v = self.to_sympy(args[0], evaluate=evaluate)
+            if evaluate and isinstance(v, (sp.MatrixBase, list)):
+                return sp.Matrix(v).H
+            return sp.Function("ConjugateTranspose")(v)
         if h == "Inverse" and len(args) == 1:
-            return sp.Matrix(self.to_sympy(args[0])).inv()
+            v = self.to_sympy(args[0], evaluate=evaluate)
+            if evaluate and isinstance(v, (sp.MatrixBase, list)):
+                return sp.Matrix(v).inv()
+            return sp.Function("Inverse")(v)
+        if h == "PseudoInverse" and len(args) == 1:
+            v = self.to_sympy(args[0], evaluate=evaluate)
+            if evaluate and isinstance(v, (sp.MatrixBase, list)):
+                return sp.Matrix(v).pinv()
+            return sp.Function("PseudoInverse")(v)
+        if h == "MatrixExp" and len(args) == 1:
+            v = self.to_sympy(args[0], evaluate=evaluate)
+            if evaluate and isinstance(v, sp.MatrixBase):
+                return v.exp()
+            return sp.Function("MatrixExp")(v)
+        if h == "MatrixLog" and len(args) == 1:
+            v = self.to_sympy(args[0], evaluate=evaluate)
+            return sp.Function("MatrixLog")(v)
+        if h == "MatrixPower" and len(args) == 2:
+            v = self.to_sympy(args[0], evaluate=evaluate)
+            k = self.to_sympy(args[1], evaluate=evaluate)
+            if evaluate and isinstance(v, sp.MatrixBase) and k.is_integer:
+                return v ** int(k)
+            return sp.Function("MatrixPower")(v, k)
+        if h == "KroneckerProduct" and len(args) == 2:
+            a = self.to_sympy(args[0], evaluate=evaluate)
+            b = self.to_sympy(args[1], evaluate=evaluate)
+            if evaluate and isinstance(a, sp.MatrixBase) and isinstance(b, sp.MatrixBase):
+                return sp.kronecker_product(a, b)
+            return sp.Function("KroneckerProduct")(a, b)
         if h == "IdentityMatrix" and len(args) == 1:
-            return sp.eye(int(self.to_sympy(args[0])))
+            n = self.to_sympy(args[0], evaluate=evaluate)
+            if evaluate and getattr(n, "is_Integer", False):
+                return sp.eye(int(n))
+            return sp.Function("IdentityMatrix")(n)
+        if h in ("Matrices", "Vectors") and args:
+            def _to_basic(val: Any) -> Any:
+                if isinstance(val, list):
+                    return sp.Tuple(*[_to_basic(x) for x in val])
+                return val
+            return sp.Function(h)(*[_to_basic(self.to_sympy(a, evaluate=False)) for a in args])
+        if h in (
+            "HermitianMatrixQ", "UnitaryMatrixQ", "SymmetricMatrixQ", "OrthogonalMatrixQ",
+            "PositiveDefiniteMatrixQ", "PositiveSemidefiniteMatrixQ",
+            "AntihermitianMatrixQ", "AntisymmetricMatrixQ", "DiagonalMatrixQ",
+            "NormalMatrixQ", "InvertibleMatrixQ",
+        ) and len(args) == 1:
+            return sp.Function(h)(self.to_sympy(args[0], evaluate=evaluate))
         if h == "DiagonalMatrix" and len(args) == 1:
-            return sp.diag(*list(self.to_sympy(args[0])))
+            v = self.to_sympy(args[0], evaluate=evaluate)
+            if evaluate and isinstance(v, list):
+                return sp.diag(*v)
+            return sp.Function("DiagonalMatrix")(v)
         if h == "Eigenvalues" and len(args) == 1:
-            return list(sp.Matrix(self.to_sympy(args[0])).eigenvals().keys())
+            v = self.to_sympy(args[0], evaluate=evaluate)
+            if evaluate and isinstance(v, (sp.MatrixBase, list)):
+                return list(sp.Matrix(v).eigenvals().keys())
+            return sp.Function("Eigenvalues")(v)
         if h == "Norm" and len(args) == 1:
             v = self.to_sympy(args[0])
             if isinstance(v, (list, sp.MatrixBase)):
@@ -2091,6 +2231,38 @@ class PyCodeBuilder:
 
         if h == "List":
             return f"[{self._emit_call_args(args, tvm)}]", _OP_PREC["Primary"]
+        if h == "Dot":
+            parts = [self.emit_expr(a, _OP_PREC["Times"], tvm) for a in args]
+            return " @ ".join(parts), _OP_PREC["Times"]
+        if h == "NonCommutativeMultiply":
+            parts = [self.emit_expr(a, _OP_PREC["Times"], tvm) for a in args]
+            return " * ".join(parts), _OP_PREC["Times"]
+        if h == "Commutator" and len(args) == 2:
+            a = self.emit_expr(args[0], _OP_PREC["Times"], tvm)
+            b = self.emit_expr(args[1], _OP_PREC["Times"], tvm)
+            return f"({a}*{b} - {b}*{a})", _OP_PREC["Primary"]
+        if h == "Anticommutator" and len(args) == 2:
+            a = self.emit_expr(args[0], _OP_PREC["Times"], tvm)
+            b = self.emit_expr(args[1], _OP_PREC["Times"], tvm)
+            return f"({a}*{b} + {b}*{a})", _OP_PREC["Primary"]
+        if h == "Transpose" and len(args) == 1:
+            return f"{self.emit_expr(args[0], _OP_PREC['Primary'], tvm)}.T", _OP_PREC["Primary"]
+        if h == "ConjugateTranspose" and len(args) == 1:
+            return f"{self.emit_expr(args[0], _OP_PREC['Primary'], tvm)}.H", _OP_PREC["Primary"]
+        if h == "Inverse" and len(args) == 1:
+            return f"{self.emit_expr(args[0], _OP_PREC['Primary'], tvm)}.inv()", _OP_PREC["Primary"]
+        if h == "Tr" and len(args) == 1:
+            return f"{self.emit_expr(args[0], _OP_PREC['Primary'], tvm)}.trace()", _OP_PREC["Primary"]
+        if h == "Det" and len(args) == 1:
+            return f"{self.emit_expr(args[0], _OP_PREC['Primary'], tvm)}.det()", _OP_PREC["Primary"]
+        if h == "MatrixExp" and len(args) == 1:
+            return f"{self.emit_expr(args[0], _OP_PREC['Primary'], tvm)}.exp()", _OP_PREC["Primary"]
+        if h == "MatrixPower" and len(args) == 2:
+            return f"({self.emit_expr(args[0], _OP_PREC['Power'] + 1, tvm)}**{self.emit_expr(args[1], _OP_PREC['Power'], tvm)})", _OP_PREC["Power"]
+        if h == "IdentityMatrix" and len(args) == 1:
+            return f"{self.use_sympy('eye')}({self.emit_expr(args[0], 0, tvm)})", _OP_PREC["Primary"]
+        if h in ("KroneckerProduct", "PseudoInverse", "MatrixLog", "Matrices", "Vectors") or h.endswith("MatrixQ"):
+            return f"{h}({self._emit_call_args(args, tvm)})", _OP_PREC["Primary"]
 
         # Uninterpreted user/paper function call (e.g. chi(omega), f(x))
         fn_name = _to_safe_py_name(h, self.ctx, is_function=True)
