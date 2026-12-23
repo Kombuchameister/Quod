@@ -18,7 +18,7 @@ false_pass = false_alarm = undecided = pages = 0
 start = time.time()
 with ThreadPoolExecutor(6) as pool:
     for case, verdict, page, seconds in pool.map(run, cases):
-        passed, wrong = verdict in PASS, verdict == "DOESN'T HOLD"
+        passed, wrong = verdict in PASS, verdict == "DOES NOT HOLD"
         good = passed if case["expected"] == "holds" else wrong
         mark = "ok" if good else "FALSE PASS" if passed else "FALSE ALARM" if wrong else "undecided"
         false_pass += mark == "FALSE PASS"; false_alarm += mark == "FALSE ALARM"; undecided += mark == "undecided"; pages += page == str(case["page"])

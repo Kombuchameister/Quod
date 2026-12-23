@@ -106,7 +106,7 @@ public enum Verdict: String, Sendable, Codable, CaseIterable {
         case .conditional: "Conditional"
         case .needsContext: "Missing Context"
         case .unchecked: "Couldn't Check"
-        case .wrong: "Doesn't Hold"
+        case .wrong: "Does Not Hold"
         }
     }
 }
@@ -373,7 +373,7 @@ public enum Checker {
             result.verdict = .conditional
             result.finding = text("conditionTeX").isEmpty
                 ? "Solving gives the same formula, but it fails at special values that \(backendName) couldn't name."
-                : "It holds for $\(text("conditionTeX"))$, which the context doesn't state. Elsewhere the equations don't fix the quantity."
+                : "It holds for $\(text("conditionTeX"))$, which the context does not state. Elsewhere the equations don't fix the quantity."
         case "BY_DEFINITION":
             (result.verdict, result.finding) = (.byDefinition, "Both sides are the same once the definitions are put in, so this restates a definition.")
         case "BY_ASSUMPTION":
@@ -399,7 +399,7 @@ public enum Checker {
         case "CONDITIONAL", "HOLDS_IF":
             result.verdict = .conditional
             let proved = answer["conditionProved"]?.boolValue ?? true
-            result.finding = "\(proved ? "Holds" : "Held at the test points") for $\(text("conditionTeX"))$, which the context doesn't state."
+            result.finding = "\(proved ? "Holds" : "Held at the test points") for $\(text("conditionTeX"))$, which the context does not state."
             if tag == "CONDITIONAL" { result.finding += " Otherwise it can fail. \(values)" }
         case "COUNTEREXAMPLE":
             result.verdict = .wrong
@@ -426,7 +426,7 @@ public enum Checker {
             result.finding = "\(lead)\(values)"
             if !text("conditionTeX").isEmpty { result.finding += " It does hold for $\(text("conditionTeX"))$, but the stated assumptions allow other values." }
         case "FALSE":
-            (result.verdict, result.finding) = (.wrong, "\(backendName) proved that this doesn't hold.")
+            (result.verdict, result.finding) = (.wrong, "\(backendName) proved that this does not hold.")
         case "CONTRADICTORY":
             result.finding = "The assumptions contradict each other, so anything would pass. Nothing was checked."
         case "UNSOLVED" where result.decided == "False":
@@ -470,7 +470,7 @@ public enum Checker {
             }
             // A failure against equations that aren't the paper's says nothing final about the paper.
             if result.verdict == .wrong, !equations.allSatisfy(\.grounding.isGrounded) {
-                result.finding += " The paper doesn't state every equation used, so it may use other conventions or a condition it doesn't spell out."
+                result.finding += " The paper does not state every equation used, so it may use other conventions or a condition it does not spell out."
                 result.verdict = .needsContext
             }
             return result
@@ -485,7 +485,7 @@ public enum Checker {
             let unknown = missing.filter { !$0.wolfram.isEmpty && mentions($0.wolfram, in: expression) }
             if !unknown.isEmpty {
                 result.verdict = .needsContext
-                result.finding = "It doesn't hold as it stands, but the meaning of " + unknown.map { "$\($0.latex)$" }.joined(separator: ", ")
+                result.finding = "It does not hold as it stands, but the meaning of " + unknown.map { "$\($0.latex)$" }.joined(separator: ", ")
                     + " wasn't found, so that may be why. " + unknown.map(\.why).filter { !$0.isEmpty }.joined(separator: " ")
             }
         }

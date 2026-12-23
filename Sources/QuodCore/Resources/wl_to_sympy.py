@@ -262,7 +262,7 @@ def tokenize(source: str) -> List[Token]:
                 else:
                     i += 1
             if depth != 0:
-                raise WLParseError("The code doesn't parse as Wolfram Language: unclosed comment.")
+                raise WLParseError("The code does not parse as Wolfram Language: unclosed comment.")
             continue
         # Strings
         if ch == '"':
@@ -444,12 +444,12 @@ class _Parser:
         if kind is not None and tok.kind != kind:
             snippet = self.source[max(0, tok.pos - 20) : tok.pos + 10]
             raise WLParseError(
-                f"The code doesn't parse as Wolfram Language: expected {kind} at character {tok.pos + 1}, got {tok.value!r} near {snippet!r}."
+                f"The code does not parse as Wolfram Language: expected {kind} at character {tok.pos + 1}, got {tok.value!r} near {snippet!r}."
             )
         if value is not None and tok.value != value:
             snippet = self.source[max(0, tok.pos - 20) : tok.pos + 10]
             raise WLParseError(
-                f"The code doesn't parse as Wolfram Language: expected {value!r} at character {tok.pos + 1}, got {tok.value!r} near {snippet!r}."
+                f"The code does not parse as Wolfram Language: expected {value!r} at character {tok.pos + 1}, got {tok.value!r} near {snippet!r}."
             )
         self.pos += 1
         return tok
@@ -462,7 +462,7 @@ class _Parser:
             tok = self.peek()
             snippet = self.source[max(0, tok.pos - 20) : tok.pos + 10]
             raise WLParseError(
-                f"The code doesn't parse as Wolfram Language: unexpected {tok.value!r} at character {tok.pos + 1} near {snippet!r}."
+                f"The code does not parse as Wolfram Language: unexpected {tok.value!r} at character {tok.pos + 1} near {snippet!r}."
             )
         return expr
 
@@ -693,7 +693,7 @@ class _Parser:
             return Lst(tuple(items))
         snippet = self.source[max(0, tok.pos - 20) : tok.pos + 10]
         raise WLParseError(
-            f"The code doesn't parse as Wolfram Language: unexpected {tok.value or 'end of input'!r} at character {tok.pos + 1} near {snippet!r}."
+            f"The code does not parse as Wolfram Language: unexpected {tok.value or 'end of input'!r} at character {tok.pos + 1} near {snippet!r}."
         )
 
 

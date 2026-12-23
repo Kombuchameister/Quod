@@ -44,8 +44,8 @@ forbiddenContexts[held_, allowed_String] := DeleteDuplicates @ Cases[
 (* Where code that doesn't parse goes wrong, for the assistant to fix it. *)
 parseError[code_String] := With[{n = SyntaxLength[code], length = StringLength[code]},
   If[n > length,
-    "The code doesn't parse as Wolfram Language: it ends before it is complete (a bracket, brace or quote left open?).",
-    "The code doesn't parse as Wolfram Language: it stops making sense at character " <> ToString[n + 1] <> " of " <>
+    "The code does not parse as Wolfram Language: it ends before it is complete (a bracket, brace or quote left open?).",
+    "The code does not parse as Wolfram Language: it stops making sense at character " <> ToString[n + 1] <> " of " <>
       ToString[length] <> ", after \"" <> StringTake[code, {Max[1, n - 20], Max[1, n]}] <> "\"."]];
 
 (* TeX for a result. A result that holds only under conditions is shown with them, not in TeXForm's box. *)
@@ -72,7 +72,7 @@ run[code_String, assumptions_List: {}, limitOverride_: Automatic] := Module[{con
       held === $Failed,
         <|"ok" -> False, "error" -> parseError[code], "messages" -> {}|>,
       badAssump =!= None || MemberQ[heldAssumps, $Failed],
-        <|"ok" -> False, "error" -> "An assumption doesn't parse as Wolfram Language: " <> clip[ToString[If[badAssump =!= None, badAssump, ""]], 120], "messages" -> {}|>,
+        <|"ok" -> False, "error" -> "An assumption does not parse as Wolfram Language: " <> clip[ToString[If[badAssump =!= None, badAssump, ""]], 120], "messages" -> {}|>,
       (bad = Intersection[DeleteDuplicates@Join[symbolNames[held], Flatten[symbolNames /@ heldAssumps]], $blocked]) =!= {},
         <|"ok" -> False, "error" -> "Not allowed on this host: " <> StringRiffle[bad, ", "] <>
           ". Only computation runs here: no files, processes or network.", "messages" -> {}|>,

@@ -128,7 +128,7 @@ final class PlotModel: ObservableObject {
             thumbnail = nil
             report = nil
             originalPlan = nil
-            phase = .failed("The clipboard doesn't contain an image or text to plot.")
+            phase = .failed("The clipboard does not contain an image or text to plot.")
             return
         }
 

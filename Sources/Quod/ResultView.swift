@@ -18,11 +18,11 @@ extension Verdict {
     }
     var color: Color {
         switch self {
-        case .verified: .green
-        case .byDefinition, .numeric, .approximate: .teal
-        case .conditional, .needsContext: .orange
+        case .verified: Theme.green
+        case .byDefinition, .numeric, .approximate: Theme.teal
+        case .conditional, .needsContext: Theme.amber
         case .unchecked, .definition: .secondary
-        case .wrong: .red
+        case .wrong: Theme.red
         }
     }
 }
@@ -35,9 +35,15 @@ struct ResultView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            banner
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    header
+                    if case .idle = model.phase {
+                        Text("Press \(Shortcut.current.title) and drag over the maths to check.").foregroundStyle(.secondary)
+                    }
+                    if case .failed(let reason) = model.phase {
+                        Text(reason).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    }
                     if let status = model.report?.contextStatus, status.isDegradedOrMissing || status == .attachedPDF {
                         ContextBanner(
                             status: status,
@@ -52,31 +58,29 @@ struct ResultView: View {
                     if !model.refineProblem.isEmpty {
                         Label(model.refineProblem, systemImage: "exclamationmark.triangle")
                             .font(.callout)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Theme.amber)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if let image = model.thumbnail {
                         Image(decorative: image, scale: 2).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 84)
-                            .clipShape(.rect(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
+                            .clipShape(.rect(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.line))
                             .accessibilityLabel("The selection")
                     }
                     if let report = model.report { ReportView(model: model, report: report) }
                 }
-                .padding(16)
+                .padding(14)
             }
             if model.report != nil {
-                Divider()
                 RefineBar(
                     placeholder: "Refine check (e.g. assume T > 0, check to O(x⁴))…",
                     isDisabled: model.isWorking,
                     suggestions: checkSuggestions(for: model.report),
                     onSubmit: { model.refine($0) }
                 )
-                footer
             }
         }
-        .frame(minWidth: 380, idealWidth: 460, maxWidth: .infinity, minHeight: 180, maxHeight: .infinity)
+        .frame(minWidth: 380, idealWidth: 500, maxWidth: .infinity, minHeight: 180, maxHeight: .infinity)
         .overlay {
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 8)
@@ -93,62 +97,44 @@ struct ResultView: View {
         }
     }
 
-    @ViewBuilder private var header: some View {
+    @ViewBuilder private var banner: some View {
         switch model.phase {
         case .idle:
-            Text("Press \(Shortcut.current.title) and drag over the maths to check.").foregroundStyle(.secondary)
+            Divider()
         case .working(let stage):
-            HStack(spacing: 10) {
+            StatusBanner(tint: .secondary, title: stage) {
                 ProgressView().controlSize(.small)
-                Text(stage).font(.headline)
-                Spacer()
+            } trailing: {
                 Button("Cancel") { model.cancel() }
             }
-        case .failed(let reason):
-            VStack(alignment: .leading, spacing: 6) {
-                Label("Couldn't Check", systemImage: "exclamationmark.circle.fill").font(.headline)
-                Text(reason).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        case .failed:
+            StatusBanner(tint: Theme.red, title: "Couldn't Check", titleColor: Theme.red) {
+                BannerSymbol(name: "exclamationmark.circle", color: Theme.red)
+            } trailing: {
                 Button("Try Again") { model.again() }
             }
         case .done:
             if let report = model.report {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: report.overall.symbol).foregroundStyle(report.overall.color).font(.title2)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(model.isEdited ? "Changed, Not Checked Yet" : report.overall.title).font(.title2.weight(.semibold))
-                        Text(source(report)).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                let color = model.isEdited ? Color.secondary : report.overall.color
+                StatusBanner(tint: color, title: model.isEdited ? "Changed, Not Checked Yet" : report.overall.title,
+                             subtitle: summary(report), titleColor: model.isEdited || color == .secondary ? .primary : color) {
+                    BannerSymbol(name: model.isEdited ? "pencil.circle" : report.overall.symbol, color: color)
+                } trailing: {
+                    if model.isEdited {
+                        Button("Check Again") { model.recheck() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                            .help("Check your changes with the math engine; nothing is sent to a model")
                     }
                 }
-                .opacity(model.isEdited ? 0.6 : 1)
-                .accessibilityElement(children: .combine)
             }
         }
     }
 
-    private func source(_ report: Report) -> String {
-        guard let title = report.paperTitle else { return "Selection only, without the paper" }
-        return report.page.map { "\(title), page \($0)" } ?? title
-    }
-
-    private var footer: some View {
-        HStack {
-            if let onPin {
-                Button {
-                    onPin()
-                } label: {
-                    Label("Pin", systemImage: "pin")
-                }
-                .help("Keep this result open in its own window")
-            }
-            Spacer()
-            Button("Read Again") { model.again() }.disabled(!model.canReadAgain || model.isWorking)
-                .help(model.canReadAgain ? "Ask the model to read the selection again" : "The original selection isn't kept from earlier sessions")
-            Button("Check Again") { model.recheck() }.disabled(!model.isEdited || model.isWorking).keyboardShortcut(.defaultAction)
-                .help("Check your changes with the math engine; nothing is sent to a model")
-        }
-        .controlSize(.small)
-        .padding(.horizontal, 16).padding(.vertical, 9)
-        .background(.bar)
+    /// Where the selection came from, after how many of several steps fail.
+    private func summary(_ report: Report) -> String {
+        let source = report.paperTitle.map { title in report.page.map { "\(title), page \($0)" } ?? title } ?? "Selection only, without the paper"
+        let wrong = report.results.filter { $0.verdict == .wrong }.count
+        guard !model.isEdited, report.results.count > 1, wrong > 0 else { return source }
+        return "\(wrong) of \(report.results.count) steps \(wrong == 1 ? "fails" : "fail") · \(source)"
     }
 
     private func checkSuggestions(for report: Report?) -> [RefineSuggestion] {
@@ -165,67 +151,113 @@ struct ResultView: View {
     }
 }
 
+/// The buttons in the check window's title bar.
+struct CheckToolbar: View {
+    @ObservedObject var model: CheckModel
+    var onPin: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 2) {
+            if let report = model.report {
+                Menu {
+                    Button("Copy Markdown") { ExportHelpers.copyText(report.markdownSummary()) }
+                    Button("Copy LaTeX") { ExportHelpers.copyText(report.plan.latex.joined(separator: "\n")) }
+                } label: {
+                    TitleBarIcon(name: "doc.on.doc")
+                }
+                .menuIndicator(.hidden)
+                .help("Copy a Markdown summary, or the LaTeX")
+                .accessibilityLabel("Copy")
+                Button { model.again() } label: { TitleBarIcon(name: "arrow.clockwise") }
+                    .disabled(!model.canReadAgain || model.isWorking)
+                    .help(model.canReadAgain ? "Read Again: ask the model to read the selection again" : "The original selection isn't kept from earlier sessions")
+                    .accessibilityLabel("Read Again")
+                if let onPin {
+                    Button(action: onPin) { TitleBarIcon(name: "pin") }
+                        .help("Pin: keep this result open in its own window")
+                        .accessibilityLabel("Pin")
+                }
+            }
+        }
+        .buttonStyle(.borderless)
+        .fixedSize()
+        .padding(.trailing, 8)
+    }
+}
+
 private struct ReportView: View {
     @ObservedObject var model: CheckModel
     let report: Report
+    @AppStorage("showsScript") private var showsScript = false
+
+    /// What fails comes first; the rest keep the order they have in the derivation.
+    private var results: [StepResult] {
+        report.results.filter { $0.verdict == .wrong } + report.results.filter { $0.verdict != .wrong }
+    }
 
     var body: some View {
         ForEach(report.limits, id: \.self) { limit in
-            Label(limit, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            Label(limit, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(Theme.amber).fixedSize(horizontal: false, vertical: true)
         }
-        section("Read As") {
-            HStack(spacing: 6) {
-                Button("Copy Markdown") { ExportHelpers.copyText(report.markdownSummary()) }
-                    .help("Copy a Markdown summary of the verdict, formulas, findings, and quotes")
-                Button("Copy LaTeX") { ExportHelpers.copyText(report.plan.latex.joined(separator: "\n")) }
+        TitledSection("Read As") {
+            Card {
+                VStack(spacing: 10) {
+                    ForEach(report.plan.latex, id: \.self) { FormulaView(tex: $0, size: 17) }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(12)
             }
-        } content: {
-            ForEach(report.plan.latex, id: \.self) { FormulaView(tex: $0) }
         }
         if report.results.isEmpty {
             MathText(report.plan.defines + " It makes no claim, so there is nothing to check.").textSelection(.enabled)
         } else {
-            section("Checked") { EmptyView() } content: {
-                ForEach(report.results) { StepView(model: model, result: $0) }
+            TitledSection("Checked") {
+                Card {
+                    ForEach(results) { result in
+                        if result.id != results.first?.id { Divider() }
+                        StepView(model: model, result: result)
+                    }
+                }
             }
         }
+        let given = report.plan.context.filter { !$0.isClaim }
         if !report.plan.context.isEmpty || !report.plan.missing.isEmpty {
-            section("Taken as Given") { EmptyView() } content: {
-                ForEach(report.plan.context.filter { !$0.isClaim }) { ContextRow(model: model, item: $0) }
-                ForEach(report.plan.missing, id: \.self) { item in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: "questionmark.circle").foregroundStyle(.orange).accessibilityLabel("Missing")
-                        MathText("$\(item.latex)$ isn't defined. \(item.why)")
+            TitledSection("Taken as Given") {
+                Card {
+                    ForEach(given) { item in
+                        if item.id != given.first?.id { Divider() }
+                        ContextRow(model: model, item: item).padding(.horizontal, 12).padding(.vertical, 9)
+                    }
+                    ForEach(report.plan.missing, id: \.self) { item in
+                        if !given.isEmpty || item != report.plan.missing.first { Divider() }
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Image(systemName: "questionmark.circle").foregroundStyle(Theme.amber).accessibilityLabel("Missing")
+                            MathText("$\(item.latex)$ isn't defined. \(item.why)")
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 9)
                     }
                 }
             }
         }
         if !report.results.isEmpty, !report.script.isEmpty {
             let active = report.backend ?? .wolfram
-            section(active.scriptTitle) {
+            FoldingCard(title: active.scriptTitle, isOpen: $showsScript) {
                 HStack(spacing: 6) {
                     Button(active.openActionTitle) { ExportHelpers.openScript(script: report.script, prefix: "quod-check", fileExtension: active.fileExtension) }
                         .help(active == .sympy ? "Write a temporary .py file and open it" : "Write a temporary .wl file and open it in Mathematica / Wolfram")
                     Button("Copy Script") { ExportHelpers.copyText(report.script) }
                         .help(active == .sympy ? "Copy the standalone Python/SymPy script" : "Copy the whole script, which runs the same check in Mathematica")
                 }
-            } content: {
+                .controlSize(.small)
                 if active == .sympy {
                     Text("A shorter script to try the check yourself. It does not repeat all of Quod's tests. What Quod evaluated is under each step's Exact Expressions.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Text(active == .sympy ? report.script : Checker.shownCall(report.script)).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(8).background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         Text("Read by \(ModelProvider.label(report.plan.model, report.effort))\(report.kernel.isEmpty ? "" : "; checked by \(report.kernel)"); \(Int(report.seconds.rounded())) seconds").font(.caption).foregroundStyle(.secondary)
-    }
-
-    private func section<Accessory: View, Content: View>(_ title: String, @ViewBuilder accessory: () -> Accessory, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack { Text(title).font(.headline).accessibilityAddTraits(.isHeader); Spacer(); accessory().controlSize(.small) }
-            content()
-        }
     }
 }
 
@@ -240,7 +272,7 @@ private struct StepView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: result.verdict.symbol).foregroundStyle(result.verdict.color)
-                Text(result.verdict.title).fontWeight(.medium)
+                Text(result.verdict.title).fontWeight(.semibold)
             }
             // With equations, what was done is the statement below; the model's words for it are left out.
             if !step.operation.isEmpty, step.equations.isEmpty {
@@ -299,9 +331,8 @@ private struct StepView: View {
             }
             .font(.callout)
         }
-        .padding(10)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.35), in: .rect(cornerRadius: 8))
     }
 
     private func working(_ label: String, _ tex: String) -> some View {
@@ -397,10 +428,10 @@ struct GroundingBadge: View {
 
     var body: some View {
         let (text, color, help): (String, Color, String) = switch grounding {
-        case .paper(let page): ("Page \(page)", .green, previewPage != nil ? "Quod found these words on page \(page) — click to preview" : "Quod found these words on page \(page)")
-        case .screen: ("On Screen", .teal, "Read on screen; there was no paper to look it up in")
-        case .user: ("You", .blue, "You wrote or confirmed this")
-        case .notFound: (unfound.text, .orange, unfound.help)
+        case .paper(let page): ("Page \(page)", Theme.green, previewPage != nil ? "Quod found these words on page \(page) — click to preview" : "Quod found these words on page \(page)")
+        case .screen: ("On Screen", Theme.teal, "Read on screen; there was no paper to look it up in")
+        case .user: ("You", Theme.blue, "You wrote or confirmed this")
+        case .notFound: (unfound.text, Theme.amber, unfound.help)
         }
         let pill = Text(text).font(.caption.weight(.medium)).foregroundStyle(color).padding(.horizontal, 7).padding(.vertical, 2)
             .background(color.opacity(0.14), in: .capsule).fixedSize().help(help)

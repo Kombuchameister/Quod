@@ -58,7 +58,7 @@ struct SettingsView: View {
         Form {
             Section("Permissions") {
                 permission("Screen Recording", "To read the selection you drag. macOS asks you to reopen Quod after you allow it.", screen, Permissions.askForScreen)
-                permission("Accessibility", "To find which paper a window shows and read its text in the background. Newer versions of macOS list this under System & App Protection Override; their Accessibility list doesn't take Quod.", accessibility, Permissions.askForAccessibility)
+                permission("Accessibility", "To find which paper a window shows and read its text in the background. Newer versions of macOS list this under System & App Protection Override; their Accessibility list does not take Quod.", accessibility, Permissions.askForAccessibility)
                 if !screen || !accessibility { addByHand }
             }
             Section("Shortcuts") {
@@ -347,7 +347,7 @@ struct SettingsView: View {
         Task {
             for path in WolframRunner.kernels {
                 let (version, _) = await WolframRunner.test(path)
-                kernelStates[path] = version.map { $0.isEmpty ? "works" : "\($0), works" } ?? "doesn't start"
+                kernelStates[path] = version.map { $0.isEmpty ? "works" : "\($0), works" } ?? "does not start"
             }
             isTesting = false
         }
