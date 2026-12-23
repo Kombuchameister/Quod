@@ -39,6 +39,11 @@ final class PlotModel: ObservableObject {
         return current.parameters != original.parameters || current.variables != original.variables
     }
 
+    var canResetRange: Bool {
+        guard let current = report?.plan, let original = originalPlan else { return false }
+        return current.variables != original.variables
+    }
+
     /// Paper instance suitable for rendering `Page N` quote preview popovers (even for reopened history items).
     var previewPaper: Paper? {
         if let paper = selection?.paper, paper.hasPictures { return paper }
@@ -67,6 +72,14 @@ final class PlotModel: ObservableObject {
     func resetValues() {
         guard var current = report, let original = originalPlan else { return }
         current.plan.parameters = original.parameters
+        current.plan.variables = original.variables
+        report = current
+        isEdited = true
+        redraw()
+    }
+
+    func resetRange() {
+        guard var current = report, let original = originalPlan else { return }
         current.plan.variables = original.variables
         report = current
         isEdited = true

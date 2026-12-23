@@ -61,6 +61,91 @@ public struct PlotPlan: Sendable, Codable {
     public var model: String
 }
 
+/// Sampled 2D series data for interactive native charts (`line` and 2D `parametric` plots).
+public struct PlotSeriesData: Sendable, Hashable, Codable {
+    public struct Point: Sendable, Hashable, Codable {
+        public var x: Double
+        public var y: Double
+        /// Parameter value for 2D `parametric` paths; `nil` for `line` plots.
+        public var t: Double?
+
+        public init(x: Double, y: Double, t: Double? = nil) {
+            self.x = x
+            self.y = y
+            self.t = t
+        }
+    }
+
+    public struct Series: Sendable, Hashable, Identifiable, Codable {
+        public var id: Int
+        public var label: String
+        public var latex: String
+        /// Contiguous curve segments split at discontinuities, poles, NaN/Inf, or non-positive log values.
+        public var segments: [[Point]]
+
+        public init(id: Int, label: String, latex: String = "", segments: [[Point]]) {
+            self.id = id
+            self.label = label
+            self.latex = latex
+            self.segments = segments
+        }
+    }
+
+    public var xLabel: String
+    public var xLatex: String
+    public var yLabel: String
+    public var yLatex: String
+    public var parameterLabel: String
+    public var parameterLatex: String
+    public var logX: Bool
+    public var logY: Bool
+    public var xMin: Double
+    public var xMax: Double
+    public var yMin: Double
+    public var yMax: Double
+    public var series: [Series]
+
+    public init(
+        xLabel: String = "",
+        xLatex: String = "",
+        yLabel: String = "",
+        yLatex: String = "",
+        parameterLabel: String = "",
+        parameterLatex: String = "",
+        logX: Bool = false,
+        logY: Bool = false,
+        xMin: Double,
+        xMax: Double,
+        yMin: Double,
+        yMax: Double,
+        series: [Series]
+    ) {
+        self.xLabel = xLabel
+        self.xLatex = xLatex
+        self.yLabel = yLabel
+        self.yLatex = yLatex
+        self.parameterLabel = parameterLabel
+        self.parameterLatex = parameterLatex
+        self.logX = logX
+        self.logY = logY
+        self.xMin = xMin
+        self.xMax = xMax
+        self.yMin = yMin
+        self.yMax = yMax
+        self.series = series
+    }
+
+    public var isParametric: Bool {
+        !parameterLabel.isEmpty || !parameterLatex.isEmpty || series.contains { s in
+            s.segments.contains { seg in seg.contains { $0.t != nil } }
+        }
+    }
+
+    public var hasDrawablePoints: Bool {
+        series.contains { s in s.segments.contains { $0.count >= 2 } }
+    }
+}
+
 public struct PlotReport: Sendable, Codable {
     public var plan: PlotPlan
     /// The picture, as PNG.
@@ -84,6 +169,8 @@ public struct PlotReport: Sendable, Codable {
     public var contextStatus: ContextStatus? = nil
     /// Which math backend generated this plot (optional for backwards compatibility with saved history).
     public var backend: ActiveMathBackend? = nil
+    /// Sampled 2D series for interactive Swift Charts rendering (`line` and 2D `parametric` plots).
+    public var seriesData: PlotSeriesData? = nil
 }
 
 enum PlotPlanner {
@@ -202,8 +289,122 @@ public enum Plotter {
     /// The script to repeat the plot with: pasted into a notebook it shows the picture.
     public static func script(_ plan: PlotPlan) throws -> String { try core() + "\n\n" + call(plan) + "[\"graphic\"]" }
 
+    public static func parseSeriesData(from json: JSONValue?, plan: PlotPlan, tidyLatex: Bool) -> PlotSeriesData? {
+        guard let obj = json?.objectValue, let rawSeries = obj["series"]?.arrayValue, !rawSeries.isEmpty else {
+            return nil
+        }
+
+        func cleanTex(_ value: String?) -> String {
+            let trimmed = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "" }
+            return tidyLatex ? Checker.tidy(trimmed) : trimmed
+        }
+
+        let logX = obj["logX"]?.boolValue ?? false
+        let logY = obj["logY"]?.boolValue ?? false
+        let xLabel = obj["xLabel"]?.stringValue ?? ""
+        var xLatex = cleanTex(obj["xLatex"]?.stringValue)
+        let yLabel = obj["yLabel"]?.stringValue ?? ""
+        let yLatex = cleanTex(obj["yLatex"]?.stringValue)
+        let parameterLabel = obj["parameterLabel"]?.stringValue ?? ""
+        var parameterLatex = cleanTex(obj["parameterLatex"]?.stringValue)
+
+        let looksParametric = plan.kind == .parametric || !parameterLabel.isEmpty || !parameterLatex.isEmpty
+        if looksParametric {
+            if parameterLatex.isEmpty, let varTex = plan.variables.first?.latex, !varTex.isEmpty {
+                parameterLatex = varTex
+            }
+        } else {
+            if xLatex.isEmpty, let varTex = plan.variables.first?.latex, !varTex.isEmpty {
+                xLatex = varTex
+            }
+        }
+
+        var parsedSeries: [PlotSeriesData.Series] = []
+        var allX: [Double] = []
+        var allY: [Double] = []
+
+        for (index, item) in rawSeries.enumerated() {
+            guard let sObj = item.objectValue, let rawSegments = sObj["segments"]?.arrayValue else { continue }
+            var segments: [[PlotSeriesData.Point]] = []
+            for rawSeg in rawSegments {
+                guard let coords = rawSeg.arrayValue else { continue }
+                var current: [PlotSeriesData.Point] = []
+                for entry in coords {
+                    guard let arr = entry.arrayValue, arr.count >= 2,
+                          let x = arr[0].doubleValue, let y = arr[1].doubleValue,
+                          x.isFinite, y.isFinite,
+                          (!logX || x > 0), (!logY || y > 0) else {
+                        if current.count >= 2 { segments.append(current) }
+                        current.removeAll(keepingCapacity: true)
+                        continue
+                    }
+                    let t: Double? = (arr.count >= 3) ? arr[2].doubleValue.flatMap { $0.isFinite ? $0 : nil } : nil
+                    current.append(PlotSeriesData.Point(x: x, y: y, t: t))
+                    allX.append(x)
+                    allY.append(y)
+                }
+                if current.count >= 2 {
+                    segments.append(current)
+                }
+            }
+            guard !segments.isEmpty else { continue }
+            let rawLabel = (sObj["label"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = rawLabel.isEmpty ? "Curve \(index + 1)" : rawLabel
+            let latex = cleanTex(sObj["latex"]?.stringValue)
+            parsedSeries.append(PlotSeriesData.Series(id: index + 1, label: label, latex: latex, segments: segments))
+        }
+
+        guard !parsedSeries.isEmpty, !allX.isEmpty, !allY.isEmpty else { return nil }
+
+        func fallbackBounds(_ values: [Double], isLog: Bool) -> (Double, Double)? {
+            guard let lo = values.min(), let hi = values.max(), lo.isFinite, hi.isFinite else { return nil }
+            if isLog {
+                guard lo > 0, hi > 0 else { return nil }
+                if hi <= lo { return (lo / 2.0, hi * 2.0) }
+                return (lo, hi)
+            }
+            if hi <= lo {
+                let pad = max(abs(lo) * 0.1, 1.0)
+                return (lo - pad, hi + pad)
+            }
+            let pad = (hi - lo) * 0.04
+            return (lo - pad, hi + pad)
+        }
+
+        func validBound(_ minKey: String, _ maxKey: String, values: [Double], isLog: Bool) -> (Double, Double)? {
+            if let lo = obj[minKey]?.doubleValue, let hi = obj[maxKey]?.doubleValue,
+               lo.isFinite, hi.isFinite, hi > lo, (!isLog || lo > 0) {
+                return (lo, hi)
+            }
+            return fallbackBounds(values, isLog: isLog)
+        }
+
+        guard let (xMin, xMax) = validBound("xMin", "xMax", values: allX, isLog: logX),
+              let (yMin, yMax) = validBound("yMin", "yMax", values: allY, isLog: logY) else {
+            return nil
+        }
+
+        let result = PlotSeriesData(
+            xLabel: xLabel,
+            xLatex: xLatex,
+            yLabel: yLabel,
+            yLatex: yLatex,
+            parameterLabel: parameterLabel,
+            parameterLatex: parameterLatex,
+            logX: logX,
+            logY: logY,
+            xMin: xMin,
+            xMax: xMax,
+            yMin: yMin,
+            yMax: yMax,
+            series: parsedSeries
+        )
+        return result.hasDrawablePoints ? result : nil
+    }
+
     static func run(_ plan: PlotPlan, with runner: WolframRunner) async throws
-        -> (image: Data, tex: [String], plotted: [String], notes: [String], answer: WolframRunner.Answer) {
+        -> (image: Data, tex: [String], plotted: [String], notes: [String], seriesData: PlotSeriesData?, answer: WolframRunner.Answer) {
         let answer = try await runner.run(core() + "\n\nquodRender[\(call(plan))]")
         guard let drawn = try? JSONValue.parse(Data(answer.text.utf8)), drawn.objectValue != nil else { throw QuodError("Wolfram's picture couldn't be read.") }
         if let problem = drawn["error"]?.stringValue { throw WolframRefusal(message: problem) }
@@ -211,7 +412,8 @@ public enum Plotter {
             throw WolframRefusal(message: "Wolfram drew no picture. \(answer.text.prefix(200))")
         }
         func strings(_ key: String) -> [String] { drawn[key]?.arrayValue?.compactMap(\.stringValue) ?? [] }
-        return (image, strings("tex").map(Checker.tidy), strings("plotted"), strings("notes"), answer)
+        let seriesData = parseSeriesData(from: drawn["seriesData"], plan: plan, tidyLatex: true)
+        return (image, strings("tex").map(Checker.tidy), strings("plotted"), strings("notes"), seriesData, answer)
     }
 
     public static func exportPDF(_ plan: PlotPlan, with runner: WolframRunner = WolframRunner()) async throws -> Data {
@@ -257,7 +459,7 @@ public enum Plotter {
     }
 
     static func run(_ plan: PlotPlan, with runner: SymPyRunner) async throws
-        -> (image: Data, tex: [String], plotted: [String], notes: [String], standaloneScript: String, answer: SymPyRunner.Answer) {
+        -> (image: Data, tex: [String], plotted: [String], notes: [String], seriesData: PlotSeriesData?, standaloneScript: String, answer: SymPyRunner.Answer) {
         let answer = try await runner.run(request: sympyRequest(plan, mode: "plot"), requirePlot: true)
         guard let drawn = try? JSONValue.parse(Data(answer.text.utf8)), drawn.objectValue != nil else {
             throw QuodError("SymPy's picture couldn't be read.")
@@ -269,8 +471,9 @@ public enum Plotter {
             throw WolframRefusal(message: "SymPy drew no picture. \(answer.text.prefix(200))")
         }
         func strings(_ key: String) -> [String] { drawn[key]?.arrayValue?.compactMap(\.stringValue) ?? [] }
+        let seriesData = parseSeriesData(from: drawn["seriesData"], plan: plan, tidyLatex: false)
         let standalone = drawn["standaloneScript"]?.stringValue ?? ""
-        return (image, strings("tex"), strings("plotted"), strings("notes"), standalone, answer)
+        return (image, strings("tex"), strings("plotted"), strings("notes"), seriesData, standalone, answer)
     }
 
     public static func exportPDF(_ plan: PlotPlan, with runner: SymPyRunner) async throws -> Data {
@@ -290,14 +493,14 @@ public enum Plotter {
 
 extension Engine {
     private func runPlotWithBackend(_ plan: PlotPlan, progress: @escaping @Sendable (Stage) -> Void) async throws
-        -> (image: Data, tex: [String], plotted: [String], notes: [String], script: String, kernel: String, active: ActiveMathBackend) {
+        -> (image: Data, tex: [String], plotted: [String], notes: [String], seriesData: PlotSeriesData?, script: String, kernel: String, active: ActiveMathBackend) {
         let active = await resolveBackend(requirePlot: true)
         switch active {
         case .wolfram:
             progress(.plotting)
             do {
                 let drawn = try await Plotter.run(plan, with: runner)
-                return (drawn.image, drawn.tex, drawn.plotted, drawn.notes, try Plotter.script(plan), Self.kernelName(drawn.answer), .wolfram)
+                return (drawn.image, drawn.tex, drawn.plotted, drawn.notes, drawn.seriesData, try Plotter.script(plan), Self.kernelName(drawn.answer), .wolfram)
             } catch let refusal as WolframRefusal {
                 throw refusal
             } catch {
@@ -305,7 +508,7 @@ extension Engine {
                     progress(.plottingBackend(.sympy))
                     let drawn = try await Plotter.run(plan, with: sympyRunner)
                     let script = drawn.standaloneScript.isEmpty ? SymPyRunner.standalonePlotScript(plan) : drawn.standaloneScript
-                    return (drawn.image, drawn.tex, drawn.plotted, drawn.notes, script, Self.sympyKernelName(drawn.answer, fallback: true), .sympy)
+                    return (drawn.image, drawn.tex, drawn.plotted, drawn.notes, drawn.seriesData, script, Self.sympyKernelName(drawn.answer, fallback: true), .sympy)
                 }
                 throw error
             }
@@ -313,7 +516,7 @@ extension Engine {
             progress(.plottingBackend(.sympy))
             let drawn = try await Plotter.run(plan, with: sympyRunner)
             let script = drawn.standaloneScript.isEmpty ? SymPyRunner.standalonePlotScript(plan) : drawn.standaloneScript
-            return (drawn.image, drawn.tex, drawn.plotted, drawn.notes, script, Self.sympyKernelName(drawn.answer), .sympy)
+            return (drawn.image, drawn.tex, drawn.plotted, drawn.notes, drawn.seriesData, script, Self.sympyKernelName(drawn.answer), .sympy)
         }
     }
 
@@ -327,7 +530,7 @@ extension Engine {
         var planned = try plan(reading.answer, reading.model)
         let savedGlossary = paper.flatMap { glossary?.entries(for: $0.key) } ?? []
         Self.applyUserGlossary(&planned.context, from: savedGlossary)
-        let drawn: (image: Data, tex: [String], plotted: [String], notes: [String], script: String, kernel: String, active: ActiveMathBackend)
+        let drawn: (image: Data, tex: [String], plotted: [String], notes: [String], seriesData: PlotSeriesData?, script: String, kernel: String, active: ActiveMathBackend)
         do {
             drawn = try await runPlotWithBackend(planned, progress: progress)
         } catch let refusal as WolframRefusal {
@@ -346,7 +549,8 @@ extension Engine {
         return PlotReport(plan: planned, image: drawn.image, tex: drawn.tex, plotted: drawn.plotted, notes: drawn.notes, script: drawn.script,
                           paperTitle: paper?.title, page: reading.page, limits: reading.limits, effort: client.effort,
                           kernel: drawn.kernel, seconds: Date().timeIntervalSince(start),
-                          paperKey: paper?.key, contextStatus: selection.contextStatus, backend: drawn.active)
+                          paperKey: paper?.key, contextStatus: selection.contextStatus, backend: drawn.active,
+                          seriesData: drawn.seriesData)
     }
 
     /// Updates an existing plot report according to a natural-language or LaTeX follow-up instruction.
@@ -427,7 +631,7 @@ extension Engine {
         var planned = try PlotPlanner.plan(from: answer, model: model, paper: paper, page: report.page, screen: screen)
         applyGrounding(&planned)
 
-        let drawn: (image: Data, tex: [String], plotted: [String], notes: [String], script: String, kernel: String, active: ActiveMathBackend)
+        let drawn: (image: Data, tex: [String], plotted: [String], notes: [String], seriesData: PlotSeriesData?, script: String, kernel: String, active: ActiveMathBackend)
         do {
             drawn = try await runPlotWithBackend(planned, progress: progress)
         } catch let refusal as WolframRefusal {
@@ -444,7 +648,8 @@ extension Engine {
         return PlotReport(plan: planned, image: drawn.image, tex: drawn.tex, plotted: drawn.plotted, notes: drawn.notes, script: drawn.script,
                           paperTitle: report.paperTitle, page: report.page, limits: report.limits, effort: client.effort,
                           kernel: drawn.kernel, seconds: Date().timeIntervalSince(start),
-                          paperKey: report.paperKey ?? paper?.key, contextStatus: report.contextStatus, backend: drawn.active)
+                          paperKey: report.paperKey ?? paper?.key, contextStatus: report.contextStatus, backend: drawn.active,
+                          seriesData: drawn.seriesData)
     }
 
     static func encodedPlotPlan(_ plan: PlotPlan) -> String {
@@ -478,6 +683,7 @@ extension Engine {
         var report = report
         let drawn = try await runPlotWithBackend(report.plan) { _ in }
         (report.image, report.tex, report.plotted, report.notes) = (drawn.image, drawn.tex, drawn.plotted, drawn.notes)
+        report.seriesData = drawn.seriesData
         report.script = drawn.script
         report.kernel = drawn.kernel
         report.backend = drawn.active

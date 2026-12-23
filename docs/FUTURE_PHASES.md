@@ -11,10 +11,8 @@ Strategic improvements saved for later phases. **When asked for possible improve
 - **Idea:** Extend `check.wl` to test matrix and operator identities numerically over random $2\times 2$, $3\times 3$, and $4\times 4$ matrices drawn from the appropriate class (general, Hermitian, unitary, or PSD, guided by domain assumptions) as well as basic canonical commutator/anticommutator rules.
 - **Impact:** Unlocks checking across quantum mechanics, control theory, and machine-learning papers.
 
-### 2. Interactive native 2D plot view
-- **Problem:** All plots are currently static raster PNGs rendered by Wolfram, so users cannot inspect exact coordinates, zoom interactively by dragging, or toggle individual curves on/off without redrawing.
-- **Idea:** Have `plot.wl` return sampled `(x, y)` series JSON alongside (or instead of) the raster PNG for 1D `line` and `parametric` plots. Render those in SwiftUI / Swift Charts with crosshair coordinate readout, click-drag zoom-to-region, and instant curve show/hide toggles. Keep Wolfram raster rendering for 3D surface, contour, density, vector, and implicit plots.
-- **Impact:** Much faster and more tactile exploration of 1D curves.
+### 2. ~~Interactive native 2D plot view~~ (Completed)
+- Implemented for 1D `line` and 2D `parametric` plots using Swift Charts (macOS 14+). Both Wolfram (`plot.wl`) and SymPy (`sympy_plot.py`) emit sampled `seriesData` JSON alongside the raster PNG with adaptive steep-region refinement and pole/discontinuity splitting. `InteractivePlotView` provides live crosshair coordinate readout, click-drag zoom-to-region with zoom history, double-click reset, kernel-backed `Resample` for zoomed line ranges, instant curve show/hide (and Option-click isolate) toggles with automatic Y-axis rescaling, and an **Interactive / Static** view switcher. 3D parametric, surface, contour, density, vector, and implicit plots continue using static raster images unchanged.
 
 ### 3. Full-page / whole-paper batch audit mode
 - **Problem:** Quod currently inspects one dragged or pasted selection at a time.

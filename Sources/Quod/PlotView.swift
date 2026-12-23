@@ -158,6 +158,8 @@ private struct PlotReportView: View {
     @State private var sliderBounds: [Int: ClosedRange<Double>] = [:]
     @State private var logSliders: Set<Int> = []
     @State private var isExportingPDF = false
+    @State private var preferStaticImage = false
+    @State private var interactiveState = PlotInteractiveState()
 
     private static let scalarKinds: [PlotKind] = [.surface, .contour, .density]
 
@@ -180,7 +182,50 @@ private struct PlotReportView: View {
             .labelsHidden()
             .disabled(model.isWorking)
         }
-        if let picture = NSImage(data: report.image) {
+        let interactiveData = report.seriesData.flatMap { $0.hasDrawablePoints ? $0 : nil }
+        let canResetPlotView = interactiveState.isModified || model.canResetRange
+        if interactiveData != nil || model.canResetRange {
+            HStack(spacing: 8) {
+                Spacer()
+                if canResetPlotView {
+                    Button("Reset View") {
+                        interactiveState.resetAll()
+                        if model.canResetRange { model.resetRange() }
+                    }
+                    .controlSize(.small)
+                    .disabled(model.isWorking)
+                    .help("Restore initial zoom, curves, and range")
+                }
+                if interactiveData != nil {
+                    Picker("View", selection: $preferStaticImage) {
+                        Text("Interactive").tag(false)
+                        Text("Static").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+            }
+        }
+        if let interactiveData, !preferStaticImage {
+            InteractivePlotView(
+                data: interactiveData,
+                state: $interactiveState,
+                isEdited: model.isEdited,
+                canResetRange: model.canResetRange,
+                onCopyImage: NSImage(data: report.image).map { img in { copy(img) } },
+                onApplyRange: interactiveData.isParametric ? nil : { lo, hi in
+                    model.edit { plan in
+                        guard !plan.variables.isEmpty else { return }
+                        plan.variables[0].from = PlotMathValue.format(lo)
+                        plan.variables[0].to = PlotMathValue.format(hi)
+                    }
+                    model.redraw()
+                },
+                onResetRange: { model.resetRange() }
+            )
+        } else if let picture = NSImage(data: report.image) {
             // Always on white, as Wolfram draws it, like a figure in the paper.
             Image(nsImage: picture).resizable().scaledToFit().padding(6).frame(maxWidth: .infinity)
                 .background(.white, in: .rect(cornerRadius: 8))
@@ -392,8 +437,16 @@ private struct PlotReportView: View {
             code(shownScript).padding(8).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
         }
         Text("Read by \(ModelProvider.label(report.plan.model, report.effort)); drawn by \(report.kernel); \(Int(report.seconds.rounded())) seconds").font(.caption).foregroundStyle(.secondary)
+            .onChange(of: report.seriesData) { _, updated in
+                if let updated {
+                    interactiveState.sync(with: updated)
+                } else {
+                    interactiveState.resetAll()
+                }
+            }
             .onChange(of: report.plan.curves) { _, _ in
                 sliderBounds = Self.makeBounds(for: report.plan.parameters)
+                interactiveState.resetAll()
             }
             .onAppear {
                 if sliderBounds.isEmpty {

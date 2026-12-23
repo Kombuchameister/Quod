@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import io
 import math
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib
@@ -91,6 +92,265 @@ def _smart_ylim(arrays: Sequence[np.ndarray]) -> Optional[Tuple[float, float]]:
         pad = 0.08 * span_robust
         return (p2 - pad, p98 + pad)
     return None
+
+
+def _strip_math_dollars(s: str) -> str:
+    s = s.strip()
+    if len(s) >= 2 and s[0] == "$" and s[-1] == "$":
+        return s[1:-1].strip()
+    return s
+
+
+def _latex_from_mathtext(label: str) -> str:
+    tex = _strip_math_dollars(label)
+    tex = re.sub(r"\\mathrm\{([^}]+)\}", r"\\operatorname{\1}", tex)
+    return tex
+
+
+_GREEK_UNICODE = {
+    "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε", "varepsilon": "ε",
+    "zeta": "ζ", "eta": "η", "theta": "θ", "vartheta": "ϑ", "iota": "ι", "kappa": "κ",
+    "lambda": "λ", "mu": "μ", "nu": "ν", "xi": "ξ", "pi": "π", "rho": "ρ", "sigma": "σ",
+    "tau": "τ", "upsilon": "υ", "phi": "φ", "varphi": "φ", "chi": "χ", "psi": "ψ", "omega": "ω",
+    "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ", "Xi": "Ξ", "Pi": "Π",
+    "Sigma": "Σ", "Upsilon": "Υ", "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
+}
+
+
+def _plain_label_from_tex(tex: str) -> str:
+    s = _strip_math_dollars(tex)
+    s = re.sub(r"\\(?:mathrm|operatorname|text)\{([^}]+)\}", r"\1", s)
+    s = re.sub(r"\\left|\\right", "", s)
+    s = re.sub(r"\\([A-Za-z]+)", lambda m: _GREEK_UNICODE.get(m.group(1), m.group(1)), s)
+    s = re.sub(r"\bcap([A-Z])\b", r"\1", s)
+    s = s.replace("{", "").replace("}", "")
+    return s.strip()
+
+
+def _safe_float(v: float) -> Optional[float]:
+    try:
+        f = float(v)
+        if math.isfinite(f) and abs(f) < 1e100:
+            return f
+    except Exception:
+        pass
+    return None
+
+
+def _build_line_series_data(
+    xs_base: np.ndarray,
+    y_arrays_base: Sequence[np.ndarray],
+    plotted_exprs: Sequence[sp.Expr],
+    var_syms: Sequence[sp.Symbol],
+    plain_labels: Sequence[str],
+    latex_labels: Sequence[str],
+    x_label: str,
+    x_latex: str,
+    lo: float,
+    hi: float,
+    log_x: bool,
+    log_y: bool,
+) -> Optional[Dict[str, Any]]:
+    curve_pairs: List[Tuple[np.ndarray, np.ndarray]] = []
+    all_valid_y: List[np.ndarray] = []
+
+    for expr, ys_raw in zip(plotted_exprs, y_arrays_base):
+        xs = np.asarray(xs_base, dtype=np.float64)
+        ys = np.asarray(ys_raw, dtype=np.float64)
+        mask = np.isfinite(xs) & np.isfinite(ys) & (np.abs(ys) < 1e100)
+        if log_x:
+            mask &= xs > 0
+        if log_y:
+            mask &= ys > 0
+        finite_y = ys[mask]
+        if finite_y.size >= 2:
+            p2, p98 = [float(v) for v in np.percentile(finite_y, [2, 98])]
+            span_r = max(p98 - p2, 1e-12)
+        else:
+            span_r = 1.0
+
+        steep: List[Tuple[float, int]] = []
+        for k in range(xs.size - 1):
+            ok0 = bool(np.isfinite(ys[k]) and abs(ys[k]) < 1e100 and (not log_y or ys[k] > 0))
+            ok1 = bool(np.isfinite(ys[k + 1]) and abs(ys[k + 1]) < 1e100 and (not log_y or ys[k + 1] > 0))
+            if ok0 and ok1:
+                dy = abs(float(ys[k + 1] - ys[k]))
+                if dy > 0.05 * span_r:
+                    steep.append((dy, k))
+            elif ok0 or ok1:
+                steep.append((1e6 * span_r, k))
+
+        if steep:
+            steep.sort(key=lambda item: item[0], reverse=True)
+            chosen = [k for _, k in steep[:40]]
+            extra_pts: List[float] = []
+            for k in chosen:
+                x0, x1 = float(xs[k]), float(xs[k + 1])
+                if log_x and x0 > 0 and x1 > 0:
+                    lx0, lx1 = math.log(x0), math.log(x1)
+                    extra_pts.extend([math.exp(lx0 + (lx1 - lx0) * j / 5.0) for j in range(1, 5)])
+                else:
+                    extra_pts.extend([x0 + (x1 - x0) * j / 5.0 for j in range(1, 5)])
+            if extra_pts:
+                ex = np.asarray(extra_pts, dtype=np.float64)
+                ey = np.real(_eval_array(expr, var_syms, [ex])).astype(np.float64)
+                xs = np.concatenate([xs, ex])
+                ys = np.concatenate([ys, ey])
+                order = np.argsort(xs, kind="mergesort")
+                xs = xs[order]
+                ys = ys[order]
+
+        if np.any(mask):
+            all_valid_y.append(ys_raw[mask].astype(np.float64))
+        curve_pairs.append((xs, ys))
+
+    if not all_valid_y:
+        return None
+    all_v = np.concatenate(all_valid_y)
+    lo_y, hi_y = float(np.min(all_v)), float(np.max(all_v))
+    if log_y:
+        if lo_y <= 0 or hi_y <= 0:
+            return None
+        y_min, y_max = (lo_y / 2.0, hi_y * 2.0) if hi_y <= lo_y else (lo_y / 1.1, hi_y * 1.1)
+    else:
+        p2, p98 = [float(v) for v in np.percentile(all_v, [2, 98])]
+        span_r = max(p98 - p2, 1e-12)
+        if (hi_y - lo_y) > 20.0 * span_r + 1e-12:
+            y_min, y_max = p2 - 0.08 * span_r, p98 + 0.08 * span_r
+        elif hi_y <= lo_y:
+            pad = max(abs(lo_y) * 0.1, 1.0)
+            y_min, y_max = lo_y - pad, hi_y + pad
+        else:
+            pad = 0.04 * (hi_y - lo_y)
+            y_min, y_max = lo_y - pad, hi_y + pad
+
+    y_span = max(y_max - y_min, 1e-12)
+    y_mid = 0.5 * (y_min + y_max)
+
+    series_out: List[Dict[str, Any]] = []
+    for (xs, ys), plbl, ltex in zip(curve_pairs, plain_labels, latex_labels):
+        segs: List[List[List[float]]] = []
+        cur: List[List[float]] = []
+        prev_y: Optional[float] = None
+        for x_raw, y_raw in zip(xs.tolist(), ys.tolist()):
+            xf = _safe_float(x_raw)
+            yf = _safe_float(y_raw)
+            if (
+                xf is None
+                or yf is None
+                or (log_x and xf <= 0)
+                or (log_y and yf <= 0)
+                or (not log_y and (yf < y_min - 5.0 * y_span or yf > y_max + 5.0 * y_span))
+            ):
+                if len(cur) >= 2:
+                    segs.append(cur)
+                cur = []
+                prev_y = None
+                continue
+            break_now = False
+            if prev_y is not None:
+                if log_y:
+                    break_now = abs(math.log10(yf) - math.log10(prev_y)) > 3.0
+                else:
+                    dy = abs(yf - prev_y)
+                    break_now = dy > 3.0 * y_span or (
+                        dy > 1.5 * y_span
+                        and (prev_y < y_min or prev_y > y_max or yf < y_min or yf > y_max or (prev_y - y_mid) * (yf - y_mid) < 0)
+                    )
+            if break_now:
+                if len(cur) >= 2:
+                    segs.append(cur)
+                cur = []
+            cur.append([xf, yf])
+            prev_y = yf
+        if len(cur) >= 2:
+            segs.append(cur)
+        series_out.append({"label": plbl, "latex": ltex, "segments": segs})
+
+    if not any(len(s["segments"]) > 0 for s in series_out):
+        return None
+    return {
+        "xLabel": x_label,
+        "xLatex": x_latex,
+        "yLabel": "",
+        "yLatex": "",
+        "parameterLabel": "",
+        "parameterLatex": "",
+        "logX": bool(log_x),
+        "logY": bool(log_y),
+        "xMin": float(lo),
+        "xMax": float(hi),
+        "yMin": float(y_min),
+        "yMax": float(y_max),
+        "series": series_out,
+    }
+
+
+def _build_parametric_series_data(
+    ts: np.ndarray,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    x_label: str,
+    x_latex: str,
+    y_label: str,
+    y_latex: str,
+    t_label: str,
+    t_latex: str,
+) -> Optional[Dict[str, Any]]:
+    x_arr = np.asarray(xs, dtype=np.float64)
+    y_arr = np.asarray(ys, dtype=np.float64)
+    t_arr = np.asarray(ts, dtype=np.float64)
+    valid = np.isfinite(x_arr) & np.isfinite(y_arr) & np.isfinite(t_arr) & (np.abs(x_arr) < 1e100) & (np.abs(y_arr) < 1e100)
+    if int(np.sum(valid)) < 2:
+        return None
+    lo_x, hi_x = float(np.min(x_arr[valid])), float(np.max(x_arr[valid]))
+    lo_y, hi_y = float(np.min(y_arr[valid])), float(np.max(y_arr[valid]))
+    pad_x = max(abs(lo_x) * 0.1, 1.0) if hi_x <= lo_x else 0.05 * (hi_x - lo_x)
+    pad_y = max(abs(lo_y) * 0.1, 1.0) if hi_y <= lo_y else 0.05 * (hi_y - lo_y)
+    x_min, x_max = lo_x - pad_x, hi_x + pad_x
+    y_min, y_max = lo_y - pad_y, hi_y + pad_y
+    jump_lim = 2.5 * max(x_max - x_min, y_max - y_min, 1e-12)
+
+    segs: List[List[List[float]]] = []
+    cur: List[List[float]] = []
+    prev_pt: Optional[Tuple[float, float]] = None
+    for x_raw, y_raw, t_raw in zip(x_arr.tolist(), y_arr.tolist(), t_arr.tolist()):
+        xf, yf, tf = _safe_float(x_raw), _safe_float(y_raw), _safe_float(t_raw)
+        if xf is None or yf is None or tf is None:
+            if len(cur) >= 2:
+                segs.append(cur)
+            cur = []
+            prev_pt = None
+            continue
+        if prev_pt is not None and math.hypot(xf - prev_pt[0], yf - prev_pt[1]) > jump_lim:
+            if len(cur) >= 2:
+                segs.append(cur)
+            cur = []
+        cur.append([xf, yf, tf])
+        prev_pt = (xf, yf)
+    if len(cur) >= 2:
+        segs.append(cur)
+    if not segs:
+        return None
+    return {
+        "xLabel": x_label,
+        "xLatex": x_latex,
+        "yLabel": y_label,
+        "yLatex": y_latex,
+        "parameterLabel": t_label,
+        "parameterLatex": t_latex,
+        "logX": False,
+        "logY": False,
+        "xMin": float(x_min),
+        "xMax": float(x_max),
+        "yMin": float(y_min),
+        "yMax": float(y_max),
+        "series": [{
+            "label": f"{x_label}, {y_label}",
+            "latex": f"({x_latex}, {y_latex})",
+            "segments": segs,
+        }],
+    }
 
 
 def _check_domain_conditions(
@@ -240,36 +500,50 @@ def run_plot(payload: Dict[str, Any], fmt: str = "png") -> Dict[str, Any]:
 
     plotted_exprs = list(exprs)
     plotted_labels = list(nice_labels)
+    plotted_latex_labels = [_latex_from_mathtext(lbl) for lbl in nice_labels]
+    plotted_plain_labels = [_plain_label_from_tex(lbl) for lbl in nice_labels]
     plotted_texts: List[str] = []
 
     if any(is_complex):
         if kind == "line":
             new_exprs: List[sp.Expr] = []
             new_labels: List[str] = []
+            new_latex_labels: List[str] = []
+            new_plain_labels: List[str] = []
             new_texts: List[str] = []
-            for e, lbl, cpx in zip(exprs, nice_labels, is_complex):
+            for e, lbl, ltex, plbl, cpx in zip(exprs, nice_labels, plotted_latex_labels, plotted_plain_labels, is_complex):
                 raw_t = ctx.format_display(e)
                 if cpx:
                     new_exprs.extend([sp.re(e), sp.im(e)])
                     new_labels.extend([f"Re({lbl})", f"Im({lbl})"])
+                    new_latex_labels.extend([rf"\operatorname{{Re}}({ltex})", rf"\operatorname{{Im}}({ltex})"])
+                    new_plain_labels.extend([f"Re({plbl})", f"Im({plbl})"])
                     new_texts.extend([f"Re[{raw_t}]", f"Im[{raw_t}]"])
                 else:
                     new_exprs.append(e)
                     new_labels.append(lbl)
+                    new_latex_labels.append(ltex)
+                    new_plain_labels.append(plbl)
                     new_texts.append(raw_t)
             plotted_exprs = new_exprs
             plotted_labels = new_labels
+            plotted_latex_labels = new_latex_labels
+            plotted_plain_labels = new_plain_labels
             plotted_texts = new_texts
             notes.append("The quantity is complex, so its real and imaginary parts are drawn.")
         elif kind in ("surface", "contour", "density"):
             plotted_exprs = [sp.Abs(e) for e in exprs]
             plotted_labels = [f"|{lbl}|" for lbl in nice_labels]
+            plotted_latex_labels = [f"|{ltex}|" for ltex in plotted_latex_labels]
+            plotted_plain_labels = [f"|{plbl}|" for plbl in plotted_plain_labels]
             plotted_texts = [f"Abs[{ctx.format_display(e)}]" for e in exprs]
             notes.append("The quantity is complex, so its absolute value is drawn.")
         else:
             return {"error": "The quantity is complex, which this kind of plot can't show."}
     else:
         plotted_texts = [ctx.format_display(e) for e in exprs]
+
+    series_data: Optional[Dict[str, Any]] = None
 
     # Render figure
     fig = plt.figure(figsize=(6.4, 4.4), facecolor="white")
@@ -285,6 +559,21 @@ def run_plot(payload: Dict[str, Any], fmt: str = "png") -> Dict[str, Any]:
                 ys[~np.isfinite(ys)] = np.nan
                 y_arrays.append(ys)
                 ax.plot(xs, ys, linewidth=1.8, label=lbl)
+            if fmt != "pdf":
+                series_data = _build_line_series_data(
+                    xs_base=xs,
+                    y_arrays_base=y_arrays,
+                    plotted_exprs=plotted_exprs,
+                    var_syms=var_syms,
+                    plain_labels=plotted_plain_labels,
+                    latex_labels=plotted_latex_labels,
+                    x_label=_plain_label_from_tex(var_labels[0]),
+                    x_latex=_latex_from_mathtext(var_labels[0]),
+                    lo=lo,
+                    hi=hi,
+                    log_x=log_x,
+                    log_y=log_y,
+                )
             if log_x:
                 ax.set_xscale("log")
             if log_y:
@@ -316,6 +605,18 @@ def run_plot(payload: Dict[str, Any], fmt: str = "png") -> Dict[str, Any]:
                 ax.set_xlabel(plotted_labels[0])
                 ax.set_ylabel(plotted_labels[1])
                 ax.grid(True, linestyle=":", alpha=0.5)
+                if fmt != "pdf":
+                    series_data = _build_parametric_series_data(
+                        ts=ts,
+                        xs=coords[0],
+                        ys=coords[1],
+                        x_label=plotted_plain_labels[0],
+                        x_latex=plotted_latex_labels[0],
+                        y_label=plotted_plain_labels[1],
+                        y_latex=plotted_latex_labels[1],
+                        t_label=_plain_label_from_tex(var_labels[0]),
+                        t_latex=_latex_from_mathtext(var_labels[0]),
+                    )
             else:
                 return {"error": "A parametric plot needs at least two expressions."}
             fig.tight_layout()
@@ -423,13 +724,16 @@ def run_plot(payload: Dict[str, Any], fmt: str = "png") -> Dict[str, Any]:
             log_x=log_x,
             log_y=log_y,
         )
-        return {
+        result_payload: Dict[str, Any] = {
             key: encoded,
             "notes": notes,
             "plotted": plotted_texts,
             "tex": shown_tex,
             "standaloneScript": standalone,
         }
+        if fmt != "pdf" and series_data is not None:
+            result_payload["seriesData"] = series_data
+        return result_payload
     finally:
         plt.close(fig)
 
