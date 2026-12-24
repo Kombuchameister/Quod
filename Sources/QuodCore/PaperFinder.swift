@@ -411,7 +411,8 @@ public actor PaperFinder {
     }
 
     /// The open PDF that the window names, by its file name or by the title written in it. A program keeps files open that it
-    /// does not show, so a PDF the window doesn't name is left alone, even when it is the only one.
+    /// does not show, so a PDF the window doesn't name is left alone, even when it is the only one. So are two different files that it
+    /// names equally well, such as two called main.pdf.
     static func matchOpenPDF(paths: [String], windowTitle: String?,
                              fileExists: (String) -> Bool = { FileManager.default.isReadableFile(atPath: $0) },
                              documentTitle: (URL) -> String? = { PDFDocument(url: $0)?.documentAttributes?[PDFDocumentAttribute.titleAttribute] as? String }) -> URL? {
@@ -435,18 +436,25 @@ public actor PaperFinder {
         }
 
         func named(_ name: String) -> Bool { stands(name, in: title) }
-        func longest(_ score: (URL) -> Int) -> URL? {
-            candidates.map { ($0, score($0)) }.filter { $0.1 > 0 }.max { $0.1 < $1.1 }?.0
+        func longest(_ score: (URL) -> Int) -> [URL] {
+            let scored = candidates.map { ($0, score($0)) }.filter { $0.1 > 0 }
+            let most = scored.map(\.1).max()
+            return scored.filter { $0.1 == most }.map(\.0)
         }
-        return longest { url in
+        var best = longest { url in
             let filename = url.lastPathComponent.lowercased()
             let stem = url.deletingPathExtension().lastPathComponent.lowercased()
             if filename.count >= 4, named(filename) { return filename.count }
             return stem.count >= 4 && named(stem) ? stem.count : 0
-        } ?? longest { url in
-            let written = documentTitle(url)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-            return written.count >= 8 && named(written) ? written.count : 0
         }
+        if best.isEmpty {
+            best = longest { url in
+                let written = documentTitle(url)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                return written.count >= 8 && named(written) ? written.count : 0
+            }
+        }
+        // One file may be open under two paths.
+        return Set(best.map { $0.resolvingSymlinksInPath().path }).count == 1 ? best.first : nil
     }
 
     /// Whether the name stands in the title by itself, so that "main" isn't found in "Domain walls".

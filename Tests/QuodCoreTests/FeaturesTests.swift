@@ -147,6 +147,26 @@ final class FeaturesTests: XCTestCase {
                              { $0.lastPathComponent == "band-structure.pdf" ? "Anomalous Transport in Kagome Metals" : nil }), "band-structure.pdf")
     }
 
+    func testTwoOpenPDFsThatFitEquallyWellAreBothLeftAlone() throws {
+        let box = FileManager.default.temporaryDirectory.appending(path: "quod-ties-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: box) }
+        try FileManager.default.createDirectory(at: box.appending(path: "one"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: box.appending(path: "link"), withDestinationURL: box.appending(path: "one"))
+        let paths = ["one/main.pdf", "two/main.pdf", "link/main.pdf", "main-long.pdf"].map { box.appending(path: $0).path }
+        try Data().write(to: URL(fileURLWithPath: paths[0]))
+        func match(_ paths: [String], _ window: String, _ written: @escaping (URL) -> String? = { _ in nil }) -> String? {
+            PaperFinder.matchOpenPDF(paths: paths, windowTitle: window, fileExists: { _ in true }, documentTitle: written)?.path
+        }
+        for order in [[paths[0], paths[1]], [paths[1], paths[0]]] {
+            XCTAssertNil(match(order, "main.pdf"))
+            XCTAssertNil(match(order, "main.pdf — Reader", { $0.path.contains("one") ? "Main.pdf — Reader" : nil }), "The name decides, not the order")
+            XCTAssertNil(match(order, "Kagome metals at low temperature", { _ in "Kagome metals at low temperature" }))
+        }
+        XCTAssertEqual(match([paths[1]], "main.pdf"), paths[1])
+        XCTAssertNotNil(match([paths[0], paths[2]], "main.pdf"), "The same file under two paths")
+        XCTAssertEqual(match(paths, "main-long.pdf"), paths[3], "The longer name fits better")
+    }
+
     func testPaperMemoryKeyKeepsDocumentsApart() {
         let one = PaperFinder.memoryKey(address: URL(string: "https://example.org/papers/one#sec2"), app: "Safari", windowTitle: "One")
         XCTAssertEqual(one, "https://example.org/papers/one")
