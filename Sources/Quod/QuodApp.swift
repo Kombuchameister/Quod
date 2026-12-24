@@ -28,10 +28,27 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         withExtendedLifetime(delegate) { app.run() }
     }
 
+    /// The app icon's mark, a Q whose tail is the square that ends a proof, in the menu bar's own colour.
+    static let menuBarImage: NSImage = {
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+            let ring = NSBezierPath(ovalIn: NSRect(x: 3, y: 4, width: 11, height: 11))
+            ring.lineWidth = 2.4
+            NSColor.black.set()
+            ring.stroke()
+            let square = NSRect(x: 12, y: 2, width: 4, height: 4)
+            square.insetBy(dx: -1, dy: -1).fill(using: .clear)
+            square.fill()
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "Quod"
+        return image
+    }()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = Self.editMenu()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "checkmark.rectangle", accessibilityDescription: "Quod")
+        item.button?.image = Self.menuBarImage
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
@@ -39,7 +56,12 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         HotKey.shared.action = { [weak self] in self?.select(for: $0) }
         var registered = true
         for command in Shortcut.Command.allCases where !HotKey.shared.register(.current(command), for: command) { registered = false }
-        if !registered || !Permissions.screen || !Permissions.accessibility { showSettings() }
+        if !registered || !Permissions.screen || !Permissions.accessibility { return showSettings() }
+        // Without a model or a math engine no check can run, and Settings is where both are set up.
+        Task {
+            if await ModelProvider.current.problem() != nil { return showSettings() }
+            if WolframRunner.kernels.isEmpty, await SymPyRunner.resolvePython() == nil { showSettings() }
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool { showSettings(); return false }
@@ -75,6 +97,7 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         backendMenuItem.submenu = makeBackendMenu()
         menu.addItem(backendMenuItem)
         add("Settings…", #selector(showSettings), to: menu, key: ",")
+        add("About Quod", #selector(showAbout), to: menu)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Quod", action: #selector(NSApplication.terminate), keyEquivalent: "q"))
     }
@@ -90,10 +113,12 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func selectToCheck() { select(for: .check) }
     @objc private func selectToPlot() { select(for: .plot) }
     @objc private func checkFromClipboard() {
+        guard SendingNotice.accepted() else { return }
         model.checkClipboard()
         panel.showInFront()
     }
     @objc private func plotFromClipboard() {
+        guard SendingNotice.accepted() else { return }
         plot.plotClipboard()
         plotPanel.showInFront()
     }
@@ -147,6 +172,7 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func select(for command: Shortcut.Command) {
         if overlay.isShown { return overlay.cancel() }
         guard Permissions.screen else { return showSettings() }
+        guard SendingNotice.accepted() else { return }
         Task {
             guard let picked = await overlay.select(initialMode: command) else { return }
             switch picked.mode {
@@ -341,6 +367,25 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         NSApp.activate(ignoringOtherApps: true)
         glossaryWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func showAbout() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: Self.credits])
+    }
+
+    static var credits: NSAttributedString {
+        let centred = NSMutableParagraphStyle()
+        centred.alignment = .center
+        centred.paragraphSpacing = 4
+        let plain: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.labelColor, .paragraphStyle: centred]
+        let text = NSMutableAttributedString(string: "Checks the math in papers with Wolfram or SymPy.\n", attributes: plain)
+        let home = "https://github.com/Kombuchameister/Quod"
+        for (index, (title, address)) in [("Source code", home), ("Report a problem", home + "/issues"), ("MIT License", home + "/blob/main/LICENSE")].enumerated() {
+            if index > 0 { text.append(NSAttributedString(string: "  ·  ", attributes: plain)) }
+            text.append(NSAttributedString(string: title, attributes: plain.merging([.link: URL(string: address)!]) { $1 }))
+        }
+        return text
     }
 
     @objc private func showSettings() {

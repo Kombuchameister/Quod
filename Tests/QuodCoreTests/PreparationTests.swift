@@ -52,9 +52,42 @@ final class KnownPythonTests: XCTestCase {
         known.remember(status, folders: [folder.path])
         known.forget("/usr/bin/true")
         XCTAssertNil(known.status(of: "/usr/bin/true"))
+        // So is one in which Quod's scripts do not load.
+        known.remember(.init(pythonPath: "/usr/bin/true", sympyVersion: "1.13", loadsScripts: false), folders: [folder.path])
+        XCTAssertNil(known.status(of: "/usr/bin/true"))
         // An environment without SymPy is looked at anew each time.
         known.remember(.init(pythonPath: "/usr/bin/true"), folders: [folder.path])
         XCTAssertNil(known.status(of: "/usr/bin/true"))
+    }
+}
+
+/// Quod may get the Python that comes with Apple's command line tools, which is 3.9.
+final class OldPythonTests: XCTestCase {
+    private let system = "/usr/bin/python3"
+
+    func testEveryScriptIsReadByTheSystemPython() async throws {
+        guard FileManager.default.isExecutableFile(atPath: system) else { throw XCTSkip("There is no system Python") }
+        for name in ["sympy_worker.py", "sympy_check.py", "sympy_plot.py", "wl_to_sympy.py"] {
+            let file = try SymPyRunner.resource(name)
+            let done = try await Subprocess.run(system, ["-I", "-c", "import sys; compile(open(sys.argv[1], encoding='utf-8').read(), sys.argv[1], 'exec')", file.path],
+                                                environment: Subprocess.environment(), directory: FileManager.default.temporaryDirectory, timeout: 60)
+            XCTAssertEqual(done.status, 0, "\(name): \(String(decoding: done.err, as: UTF8.self))")
+        }
+    }
+
+    func testAPythonThatCanNotLoadTheScriptsIsNotReady() async throws {
+        guard let python = await SymPyRunner.resolvePython()?.path else { throw XCTSkip("SymPy environment not installed") }
+        let good = await SymPyRunner.test(python)
+        XCTAssertTrue(good.isReadyForCheck, good.problem)
+        let folder = FileManager.default.temporaryDirectory.appending(path: "quod-scripts-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data("def broken(:".utf8).write(to: folder.appending(path: "sympy_worker.py"))
+        let bad = await SymPyRunner.test(python, scripts: folder)
+        XCTAssertFalse(bad.isReadyForCheck)
+        XCTAssertFalse(bad.isReadyForPlot)
+        XCTAssertFalse(bad.sympyVersion.isEmpty)
+        XCTAssertTrue(bad.problem.contains("does not load") && bad.problem.contains("SyntaxError"), bad.problem)
     }
 }
 

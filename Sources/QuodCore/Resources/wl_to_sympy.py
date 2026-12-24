@@ -815,6 +815,14 @@ def _replace_ast(node: Any, mapping: Dict[str, Any]) -> Any:
     return node
 
 
+def _replace_part(node: Any, old: Any, new: Any) -> Any:
+    if node == old:
+        return new
+    if isinstance(node, Call):
+        return Call(_replace_part(node.head, old, new), tuple(_replace_part(a, old, new) for a in node.args))
+    return Lst(tuple(_replace_part(i, old, new) for i in node.items)) if isinstance(node, Lst) else node
+
+
 def _extract_subscript_key(node: Call) -> Tuple[str, ...]:
     parts = []
     for a in node.args:
@@ -882,6 +890,9 @@ def _ast_to_simple_latex(node: Any) -> str:
         return _subscript_latex(node)
     if isinstance(node, Call) and (text := _index_text(node, _ast_to_simple_latex)) is not None:
         return text
+    accent = {"OverHat": "hat", "OverBar": "bar", "OverTilde": "tilde"}.get(node.head.name if isinstance(node, Call) and isinstance(node.head, Sym) else "")
+    if accent and len(node.args) == 1:
+        return rf"\{accent}{{{_ast_to_simple_latex(node.args[0])}}}"
     return str(node)
 
 
@@ -914,6 +925,8 @@ def _ast_to_simple_display(node: Any) -> str:
         return _subscript_display(node)
     if isinstance(node, Call) and (text := _index_text(node, _ast_to_simple_display)) is not None:
         return text
+    if isinstance(node, Call) and isinstance(node.head, Sym) and node.head.name in ("OverHat", "OverBar", "OverTilde") and len(node.args) == 1:
+        return _ast_to_simple_display(node.args[0]) + node.head.name[4:].lower()
     return str(node)
 
 
@@ -938,8 +951,18 @@ def parse_rule_ast(code: str) -> Optional[Rule]:
     if isinstance(ast, Call) and isinstance(ast.head, Sym) and ast.head.name in ("RuleDelayed", "Rule") and len(ast.args) == 2:
         lhs, rhs = ast.args
         if isinstance(rhs, Call) and isinstance(rhs.head, Sym) and rhs.head.name == "Function" and len(rhs.args) == 2 and isinstance(rhs.args[0], Lst):
-            params = tuple(p.name for p in rhs.args[0].items if isinstance(p, Sym))
-            return Rule(lhs=lhs, params=params, rhs=rhs.args[1])
+            # A parameter written with an index, as q_theta in F[q_theta], is one name, so a letter not used here stands for it.
+            used = _letters(rhs) | _letters(lhs)
+            unused = [n for n in ("WL_phi", "WL_chi", "WL_eta", "WL_zeta", "WL_xi", "WL_nu") if n not in used]
+            params: List[str] = []
+            body = rhs.args[1]
+            for p in rhs.args[0].items:
+                if isinstance(p, Sym):
+                    params.append(p.name)
+                elif _is_subscript(p) and unused:
+                    params.append(unused.pop(0))
+                    body = _replace_part(body, p, Sym(params[-1]))
+            return Rule(lhs=lhs, params=tuple(params), rhs=body)
         return Rule(lhs=lhs, params=(), rhs=rhs)
     return None
 
@@ -983,6 +1006,11 @@ def substitute_ast(node: Any, rules: Sequence[Rule]) -> Any:
             break
         cur = nxt
     return cur
+
+
+def says_nothing(rule: Rule) -> bool:
+    """True for f(x) = f or f(x) = f(x), where a name only stands for itself."""
+    return rule.rhs == rule.lhs or bool(rule.params) and rule.rhs == Call(rule.lhs, tuple(Sym(p) for p in rule.params))
 
 
 def rules_are_circular(rules: Sequence[Rule]) -> bool:
@@ -1202,6 +1230,8 @@ def _breaks(node: Any) -> bool:
 # --- Context for building SymPy expressions ---
 
 class _WLLatexPrinter(LatexPrinter):
+    function_names: Dict[str, str] = {}  # How functions with a subscript, as f_1(x), are written.
+
     def _hprint_Function(self, func: str) -> str:
         if func.startswith("WL_"):
             return _ident_to_latex(func)
@@ -1256,6 +1286,17 @@ class _WLLatexPrinter(LatexPrinter):
             res = rf"\left\{{{self._print(args[0])}, {self._print(args[1])}\right\}}"
         elif fname == "KroneckerProduct" and len(args) == 2:
             res = rf"{self._print(args[0])} \otimes {self._print(args[1])}"
+        elif fname in ("Expectation", "Probability", "Variance", "Covariance") and args:
+            sign = {"Expectation": r"\mathbb{E}", "Probability": r"\Pr", "Variance": r"\operatorname{Var}", "Covariance": r"\operatorname{Cov}"}[fname]
+            res = rf"{sign}\left({', '.join(self._print(a) for a in args)}\right)"
+        elif fname in ("Independent", "RandomQuantity") and args:
+            res = rf"\text{{{fname}}}\left({', '.join(self._print(a) for a in args)}\right)"
+        elif fname in ("Alternatives", "Conditioned") and len(args) == 2:
+            res = rf"{self._print(args[0])} \mid {self._print(args[1])}"
+        elif fname == "Distributed" and len(args) == 2:
+            res = rf"{self._print(args[0])} \sim {self._print(args[1])}"
+        elif fname in self.function_names and args:
+            res = rf"{self.function_names[fname]}{{\left({', '.join(self._print(a) for a in args)} \right)}}"
         elif fname.startswith("__rsub_") and args:
             # x[i] read as a function of its index.
             res = rf"{_ident_to_latex(fname[7:-2])}_{{{', '.join(self._print(a) for a in args)}}}"
@@ -1265,6 +1306,40 @@ class _WLLatexPrinter(LatexPrinter):
             exp_tex = exp if isinstance(exp, str) else self._print(exp)
             return rf"\left({res}\right)^{{{exp_tex}}}"
         return res
+
+
+def _each(fn: Any, value: Any) -> Any:
+    """A function of numbers applied to a list or matrix takes each entry, as in Wolfram."""
+    if isinstance(value, list):
+        return [_each(fn, v) for v in value]
+    return value.applyfunc(fn) if isinstance(value, sp.MatrixBase) else fn(value)
+
+
+def _combined(values: Sequence[Any], evaluate: bool, times: bool) -> Any:
+    """A sum of lists of one length, or a list times numbers. Products of two lists, or a list plus a number, are hardly meant entry
+    by entry, though Wolfram takes them so."""
+    lists = [v for v in values if isinstance(v, list)]
+    if times:
+        if len(lists) > 1 or any(isinstance(v, sp.MatrixBase) for v in values):
+            raise WLParseError("Two lists are multiplied here without saying how. Write Dot for a scalar product.")
+        rest = [v for v in values if not isinstance(v, list)]
+        return _each(lambda x: sp.Mul(*rest, x, evaluate=evaluate), lists[0])
+    if len(lists) != len(values) or len({len(v) for v in lists}) != 1:
+        raise WLParseError("A list is added here to a number or to a list of another length.")
+    return [_combined(vs, evaluate, False) if any(isinstance(v, list) for v in vs) else sp.Add(*vs, evaluate=evaluate) for vs in zip(*lists)]
+
+
+def _dot(a: Any, b: Any) -> Any:
+    """The product of two vectors or matrices, a vector being a list."""
+    if isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b) or any(isinstance(x, (list, sp.MatrixBase)) for x in a + b):
+            raise WLParseError("The two lists in a scalar product have different lengths.")
+        return sp.Add(*(x * y for x, y in zip(a, b)))
+    if isinstance(a, list):
+        return list(sp.Matrix([a]) * b)
+    if isinstance(b, list):
+        return list(a * sp.Matrix(b))
+    return a * b
 
 
 class WLContext:
@@ -1367,6 +1442,7 @@ class WLContext:
                         elif s.name.startswith("WL_") or re.fullmatch(r"cap[A-Z]", s.name):
                             symbol_names[s] = _ident_to_latex(s.name)
             printer = _WLLatexPrinter({"symbol_names": symbol_names})
+            printer.function_names = {name: tex for name, tex in self.latex_names.items() if name.startswith("__sub_")}
             if isinstance(expr, sp.Equality):
                 out = f"{printer.doprint(expr.lhs)} = {printer.doprint(expr.rhs)}"
             else:
@@ -1739,9 +1815,13 @@ class WLContext:
         # Arithmetic
         if h == "Plus":
             vals = [self.to_sympy(a, evaluate=evaluate) for a in args]
+            if any(isinstance(v, list) for v in vals):
+                return _combined(vals, evaluate, times=False)
             return sp.Add(*vals, evaluate=evaluate)
         if h == "Times":
             vals = [self.to_sympy(a, evaluate=evaluate) for a in args]
+            if any(isinstance(v, list) for v in vals):
+                return _combined(vals, evaluate, times=True)
             # Handle Matrix multiplication cleanly if any item is Matrix
             if any(isinstance(v, sp.MatrixBase) for v in vals):
                 acc = vals[0]
@@ -1751,6 +1831,8 @@ class WLContext:
             return sp.Mul(*vals, evaluate=evaluate)
         if h == "Divide":
             a, b = self.to_sympy(args[0], evaluate=evaluate), self.to_sympy(args[1], evaluate=evaluate)
+            if isinstance(a, list):
+                return _combined([a, 1 / b], evaluate, times=True)
             return a / b
         if h == "Power":
             a, b = self.to_sympy(args[0], evaluate=evaluate), self.to_sympy(args[1], evaluate=evaluate)
@@ -1793,7 +1875,7 @@ class WLContext:
             "FresnelS": sp.fresnels, "FresnelC": sp.fresnelc,
         }
         if h in simple_1 and len(args) == 1:
-            return simple_1[h](self.to_sympy(args[0], evaluate=evaluate))
+            return _each(simple_1[h], self.to_sympy(args[0], evaluate=evaluate))
 
         if h == "ArcTan":
             if len(args) == 1:
@@ -1868,7 +1950,7 @@ class WLContext:
                     diff_specs.append((var, ord_n))
                 else:
                     diff_specs.append(self.to_sympy(spec, evaluate=evaluate))
-            return sp.diff(expr, *diff_specs) if evaluate else sp.Derivative(expr, *diff_specs)
+            return _each(lambda e: sp.diff(e, *diff_specs) if evaluate else sp.Derivative(e, *diff_specs), expr)
 
         if h in ("Integrate", "NIntegrate", "Sum", "NSum", "Product", "NProduct") and len(args) >= 3:
             self._refuse_left_out(args, whole=h not in ("Integrate", "NIntegrate"))
@@ -1949,12 +2031,7 @@ class WLContext:
                 return sp.Function("Dot")(*vals)
             acc = vals[0]
             for v in vals[1:]:
-                if isinstance(acc, sp.MatrixBase) and isinstance(v, sp.MatrixBase):
-                    acc = acc * v
-                elif isinstance(acc, list) and isinstance(v, list):
-                    acc = sum(x * y for x, y in zip(acc, v))
-                else:
-                    acc = acc * v
+                acc = _dot(acc, v)
             return acc
         if h == "Det" and len(args) == 1:
             v = self.to_sympy(args[0], evaluate=evaluate)

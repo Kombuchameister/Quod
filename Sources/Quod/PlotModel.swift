@@ -163,7 +163,7 @@ final class PlotModel: ObservableObject {
 
     /// Asks the model anew about the same selection.
     func again() {
-        guard let selection else { return }
+        guard let selection, SendingNotice.accepted() else { return }
         run { model in
             let report = try await model.ask(selection)
             try Task.checkCancellation()
@@ -197,7 +197,7 @@ final class PlotModel: ObservableObject {
     /// Updates the current plot with a natural-language or LaTeX instruction.
     func refine(_ instruction: String) {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let current = report else { return }
+        guard !trimmed.isEmpty, let current = report, SendingNotice.accepted() else { return }
         task?.cancel()
         redrawProblem = ""
         phase = .working("Updating with \(ModelProvider.current.plotLabel)…")

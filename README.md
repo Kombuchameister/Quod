@@ -4,6 +4,8 @@
 
 Quod is a macOS menu bar app for checking derivations and plotting formulas while you read. Drag over an equation in a PDF viewer, Zotero, or a browser tab. Quod reads the surrounding paper in the background, translates the step into computer algebra code, and runs it locally in Wolfram or SymPy. You get a verdict backed by deterministic, inspectable code rather than an LLM's say-so.
 
+> **Early version.** You build Quod from source, and it has only been set up on one Mac so far. Checks work best with Wolfram. SymPy support is experimental ([how they compare](#math-engines)). Open problems are listed in [docs/GAPS.md](docs/GAPS.md).
+
 <!-- Demo GIF goes here -->
 
 ## Why Quod
@@ -64,9 +66,9 @@ If Quod only finds part of the document, or none of it, the panel tells you. You
 
 There is no prebuilt release yet, so you build Quod from source. You need:
 
-- macOS 14 or later, with the Xcode command line tools (`xcode-select --install`)
+- macOS 14 or later, with the Xcode command line tools (`xcode-select --install`). Quod has only been tested on Apple silicon.
 - An AI provider: [Codex](https://developers.openai.com/codex/cli) (installed and signed in), or an API key for [Claude](https://platform.claude.com/) or [Gemini](https://aistudio.google.com/apikey). Each check or plot uses your Codex plan or is billed to your key.
-- A math engine: SymPy or Wolfram (see below)
+- A math engine: Wolfram (recommended) or SymPy (experimental, needs Python 3.9 or later). See [Math engines](#math-engines).
 
 ```bash
 git clone https://github.com/Kombuchameister/Quod.git
@@ -79,15 +81,34 @@ Then open Quod's settings from the menu bar:
 
 1. Grant **Screen Recording** (to capture your selection) and **Accessibility** (to identify which paper is open in the active window).
 2. Under **Model**, choose Codex, or choose Claude or Gemini, paste your API key, and press Return.
-3. Under **Math Engine**, choose **Set Up SymPy…** unless you already have Wolfram installed.
+3. Under **Math Engine**, check that your Wolfram kernel is listed, or choose **Set Up SymPy…**.
+
+To update, quit Quod, then run this in the `Quod` folder:
+
+```bash
+git pull && ./build.sh && open dist/Quod.app
+```
+
+There are no version announcements yet. To hear about them later, choose **Watch → Custom → Releases** on GitHub.
+
+**If you rebuild Quod:** without an Apple Development certificate on your Mac, macOS treats each build as a new app, and you have to grant both permissions again. `build.sh` uses such a certificate automatically if it finds one. The full Xcode app can create one with a free Apple Account: add the account under **Settings → Accounts**, then add an Apple Development certificate under **Manage Certificates**.
 
 ### Math engines
 
-By default, Quod uses Wolfram when installed and falls back to SymPy otherwise.
+By default, Quod uses Wolfram when installed and falls back to SymPy otherwise. The two are not equally capable. We took the AI's recorded readings of 21 equations from published papers and checked them again with each engine. These are the results as of December 24, 2026:
 
-**SymPy** is free and open source. Quod installs it into its own private environment when you choose **Set Up SymPy…** in Settings.
+| | Wolfram | SymPy |
+|---|---|---|
+| Correct steps that passed (of 48) | 34 | 10 |
+| Correct steps left Conditional or Couldn't Check | 14 | 37 |
+| Correct steps called wrong | 0 | 1 |
+| Deliberately false steps that passed (of 47) | 0 | 0 |
 
-**Wolfram** is commercial. Quod uses an existing Mathematica or Wolfram Engine installation on your Mac under your own license. The free Wolfram Engine is limited to development and personal non-commercial use; review [Wolfram's terms](https://www.wolfram.com/legal/terms/wolfram-engine.html) before using it for research or commercial work.
+This compares the engines only. It does not measure how often the AI reads a page correctly. All 21 readings were made by `gpt-6.1-terra` through Codex. Claude and Gemini have not been measured.
+
+**Wolfram** (recommended) is commercial. Quod uses an existing Mathematica or Wolfram Engine installation on your Mac under your own license. The free Wolfram Engine is limited to development and personal non-commercial use; review [Wolfram's terms](https://www.wolfram.com/legal/terms/wolfram-engine.html) before using it for research or commercial work.
+
+**SymPy** (experimental) is free and open source. Quod installs it into its own private environment when you choose **Set Up SymPy…** in Settings. It needs Python 3.9 or later, which the Xcode command line tools include. Expect many steps to come back as Couldn't Check, and if SymPy says that a step does not hold, look at the discrepancy it shows before you trust it.
 
 #### Installing and activating Wolfram Engine
 
@@ -112,6 +133,8 @@ If you do not already have Mathematica installed, you can set up the free **Wolf
 
 ## Privacy
 
+Quod says what it sends, and to whom, before your first check with each provider.
+
 **Sent to your chosen AI provider on each check or plot:** your selection, the paper's text, and images of relevant pages. If no backing paper is found, a screenshot of the window is sent instead. Do not use Quod on unpublished manuscripts or confidential documents you are not permitted to share with that provider.
 
 **Stored locally on your Mac:**
@@ -128,7 +151,9 @@ All symbolic and numeric execution runs inside a macOS sandbox with no network a
 swift test
 ```
 
-The test suite makes no AI calls, and tests for an engine you do not have installed are skipped. See [docs/ROADMAP.md](docs/ROADMAP.md) for an overview of the architecture.
+The test suite makes no AI calls, and tests for an engine you do not have installed are skipped. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how Quod works, and [docs/GAPS.md](docs/GAPS.md) for what is missing.
+
+To report a wrong verdict or a problem with the app, [open an issue](https://github.com/Kombuchameister/Quod/issues). Do not post text from unpublished papers. For security problems, see [SECURITY.md](SECURITY.md).
 
 ## License
 

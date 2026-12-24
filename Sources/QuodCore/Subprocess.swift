@@ -63,9 +63,30 @@ enum Subprocess {
         return result
     }
 
-    static let toolFolders = [NSHomeDirectory() + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    static var toolFolders: [String] { toolFolders(home: NSHomeDirectory()) }
+
+    /// The usual places first, then those of the version managers and package managers for Node, which Codex is often installed with.
+    /// A program found there needs the `node` beside it, so these folders are on the path of what is run too.
+    static func toolFolders(home: String) -> [String] {
+        let files = FileManager.default
+        func versions(_ folder: String, _ bin: String) -> [String] {
+            ((try? files.contentsOfDirectory(atPath: folder)) ?? []).sorted { $0.compare($1, options: .numeric) == .orderedDescending }.map { "\(folder)/\($0)/\(bin)" }
+        }
+        let others = ["/.npm-global/bin", "/.volta/bin", "/.bun/bin", "/Library/pnpm", "/.asdf/shims", "/.local/share/mise/shims"].map { home + $0 }
+            + versions(home + "/.nvm/versions/node", "bin") + versions(home + "/Library/Application Support/fnm/node-versions", "installation/bin")
+        return [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            + others.filter { files.fileExists(atPath: $0) }
+    }
 
     static func find(_ tool: String) -> String? {
         toolFolders.map { $0 + "/" + tool }.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// Without Apple's developer tools, /usr/bin/python3 is a stand-in that only opens a window offering to install them.
+    static var systemPythonIsReal: Bool { ["/Library/Developer/CommandLineTools/usr/bin/python3", "/var/db/xcode_select_link", "/Applications/Xcode.app"]
+        .contains { FileManager.default.fileExists(atPath: $0) } }
+
+    static func isUsablePython(_ path: String, systemIsReal: Bool = systemPythonIsReal) -> Bool {
+        FileManager.default.isExecutableFile(atPath: path) && (path != "/usr/bin/python3" || systemIsReal)
     }
 }

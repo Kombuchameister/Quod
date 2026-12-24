@@ -49,6 +49,8 @@ struct SettingsView: View {
     @State private var loading: Task<Void, Never>?
     @State private var kernelStates: [String: String] = [:]
     @State private var key = ""
+    @State private var keyProblem = ""
+    @State private var providerProblem = ""
     @State private var opensAtLogin = SMAppService.mainApp.status == .enabled
     @State private var screen = Permissions.screen
     @State private var accessibility = Permissions.accessibility
@@ -87,10 +89,11 @@ struct SettingsView: View {
                     .onChange(of: provider) { ModelProvider.current = provider; load() }
                 if provider.needsKey {
                     SecureField("API key", text: $key, prompt: Text(provider.isReady ? "Saved in your keychain" : "Paste your key"))
-                        .onSubmit { Keys.save(key, for: provider); key = ""; load() }
+                        .onSubmit { saveKey() }
                     Text("Press Return to save it in your keychain.").font(.callout).foregroundStyle(.secondary)
-                } else if !provider.isReady {
-                    Text("This tool isn't installed on your Mac.").foregroundStyle(.red)
+                    if !keyProblem.isEmpty { Text(keyProblem).foregroundStyle(.red).textSelection(.enabled) }
+                } else if !providerProblem.isEmpty {
+                    LabeledContent { Button("Try Again") { load() } } label: { Text(providerProblem).foregroundStyle(.red).textSelection(.enabled) }
                 }
                 Picker("Model", selection: $modelName) { ForEach(shownModels) { Text($0.name).tag($0.id) } }
                     .onChange(of: modelName) { UserDefaults.standard.set(modelName, forKey: provider.modelKey); fitLevel() }
@@ -370,11 +373,25 @@ struct SettingsView: View {
 
     private func kernelTitle(_ path: String) -> String { WolframRunner.name(path) + (kernelStates[path].map { " (\($0))" } ?? "") }
 
+    private func saveKey() {
+        do {
+            try Keys.save(key, for: provider)
+            (key, keyProblem) = ("", "")
+            load()
+        } catch { keyProblem = error.localizedDescription }
+    }
+
     private func load() {
         loading?.cancel()
+        (keyProblem, providerProblem) = ("", "")
         (models, listProblem, isLoading) = ([], "", true)
         (modelName, effort, plotEffort) = (provider.model, provider.effort, provider.plotEffort)
         loading = Task {
+            if !provider.needsKey, let problem = await provider.problem() {
+                if Task.isCancelled { return }
+                (providerProblem, isLoading) = (problem, false)
+                return
+            }
             do {
                 let found = try await ModelCatalog.choices(for: provider)
                 if Task.isCancelled { return }

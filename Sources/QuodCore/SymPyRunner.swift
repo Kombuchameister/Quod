@@ -19,10 +19,12 @@ public struct SymPyRunner: Sendable {
         public var hasNumPy: Bool
         public var hasMatplotlib: Bool
         public var isManagedVenv: Bool
+        /// Whether Quod's own scripts load there. A Python can have every package and still be too old for them.
+        public var loadsScripts: Bool
         public var problem: String
 
-        public var isReadyForCheck: Bool { !sympyVersion.isEmpty }
-        public var isReadyForPlot: Bool { !sympyVersion.isEmpty && hasNumPy && hasMatplotlib }
+        public var isReadyForCheck: Bool { !sympyVersion.isEmpty && loadsScripts }
+        public var isReadyForPlot: Bool { isReadyForCheck && hasNumPy && hasMatplotlib }
 
         public init(
             pythonPath: String,
@@ -33,6 +35,7 @@ public struct SymPyRunner: Sendable {
             hasNumPy: Bool = false,
             hasMatplotlib: Bool = false,
             isManagedVenv: Bool = false,
+            loadsScripts: Bool = true,
             problem: String = ""
         ) {
             self.pythonPath = pythonPath
@@ -43,6 +46,7 @@ public struct SymPyRunner: Sendable {
             self.hasNumPy = hasNumPy
             self.hasMatplotlib = hasMatplotlib
             self.isManagedVenv = isManagedVenv
+            self.loadsScripts = loadsScripts
             self.problem = problem
         }
     }
@@ -77,7 +81,7 @@ public struct SymPyRunner: Sendable {
             "/usr/bin/python3",
         ])
         var seen = Set<String>()
-        return list.filter { !$0.isEmpty && FileManager.default.isExecutableFile(atPath: $0) && seen.insert($0).inserted }
+        return list.filter { !$0.isEmpty && Subprocess.isUsablePython($0) && seen.insert($0).inserted }
     }
 
     let timeLimit: Int
@@ -102,8 +106,14 @@ public struct SymPyRunner: Sendable {
         return url
     }
 
-    /// Probes a specific Python executable for Python, SymPy, NumPy, and Matplotlib versions.
+    /// Probes a specific Python executable for Python, SymPy, NumPy, and Matplotlib versions, and loads Quod's own scripts with it.
     public static func test(_ pythonPath: String) async -> EnvironmentStatus {
+        do { return await test(pythonPath, scripts: try resource("sympy_worker.py").resolvingSymlinksInPath().deletingLastPathComponent()) } catch {
+            return EnvironmentStatus(pythonPath: pythonPath, loadsScripts: false, problem: error.localizedDescription)
+        }
+    }
+
+    static func test(_ pythonPath: String, scripts: URL) async -> EnvironmentStatus {
         let isManaged = URL(fileURLWithPath: pythonPath).standardizedFileURL.path == URL(fileURLWithPath: managedPythonPath).standardizedFileURL.path
         guard FileManager.default.isExecutableFile(atPath: pythonPath) else {
             return EnvironmentStatus(pythonPath: pythonPath, isManagedVenv: isManaged, problem: "Python executable not found.")
@@ -118,13 +128,22 @@ for pkg in ("sympy", "numpy", "matplotlib"):
     except Exception:
         pass
 out["folders"] = [path for path in sys.path if path and os.path.exists(path)]
+out["scripts"] = ""
+if out["sympy"]:
+    sys.path.insert(0, sys.argv[1])
+    try:
+        import sympy_worker
+        if out["numpy"] and out["matplotlib"]:
+            import sympy_plot
+    except Exception as error:
+        out["scripts"] = f"{type(error).__name__}: {error}"
 print(json.dumps(out))
 """#
         let dir = FileManager.default.temporaryDirectory
         var env = Subprocess.environment()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         do {
-            let output = try await Subprocess.run(pythonPath, ["-B", "-c", probe], environment: env, directory: dir, timeout: 15)
+            let output = try await Subprocess.run(pythonPath, ["-B", "-c", probe, scripts.path], environment: env, directory: dir, timeout: 30)
             if output.timedOut {
                 return EnvironmentStatus(pythonPath: pythonPath, isManagedVenv: isManaged, problem: "Timed out checking Python environment.")
             }
@@ -142,9 +161,12 @@ print(json.dumps(out))
             let sympyVer = parsed["sympy"]?.stringValue ?? ""
             let npVer = parsed["numpy"]?.stringValue ?? ""
             let mplVer = parsed["matplotlib"]?.stringValue ?? ""
+            let scriptProblem = parsed["scripts"]?.stringValue ?? ""
             var problem = ""
             if sympyVer.isEmpty {
                 problem = "SymPy is not installed in this Python environment."
+            } else if !scriptProblem.isEmpty {
+                problem = "Quod's checker does not load with Python \(pyVer) and SymPy \(sympyVer). \(String(scriptProblem.prefix(200)))"
             } else if npVer.isEmpty || mplVer.isEmpty {
                 let missing = [npVer.isEmpty ? "NumPy" : nil, mplVer.isEmpty ? "Matplotlib" : nil].compactMap { $0 }.joined(separator: " and ")
                 problem = "\(missing) missing (required for plotting)."
@@ -158,6 +180,7 @@ print(json.dumps(out))
                 hasNumPy: !npVer.isEmpty,
                 hasMatplotlib: !mplVer.isEmpty,
                 isManagedVenv: isManaged,
+                loadsScripts: scriptProblem.isEmpty,
                 problem: problem
             )
             KnownPythons.shared.remember(status, folders: parsed["folders"]?.arrayValue?.compactMap(\.stringValue) ?? [])
@@ -204,6 +227,18 @@ print(json.dumps(out))
         }
     }
 
+    /// The versions Quod's tests have passed with, so that a later release of one of them does not break new setups. NumPy and Matplotlib
+    /// have none that runs on both old and new Pythons. A Python newer than all of these gets the newest.
+    static let packages = [
+        "sympy==1.14.0",
+        "numpy==2.0.2; python_version < '3.11'",
+        "numpy==2.4.6; python_version >= '3.11' and python_version < '3.15'",
+        "numpy; python_version >= '3.15'",
+        "matplotlib==3.9.4; python_version < '3.11'",
+        "matplotlib==3.11.2; python_version >= '3.11' and python_version < '3.15'",
+        "matplotlib; python_version >= '3.15'",
+    ]
+
     /// Creates or replaces the managed SymPy venv under `~/Library/Application Support/Quod/sympy-venv`.
     /// Prefers `uv` for fast installation; falls back to `python3 -m venv` + `pip`.
     public static func installManagedEnvironment(progress: @escaping @Sendable (String) -> Void = { _ in }) async throws -> EnvironmentStatus {
@@ -227,7 +262,7 @@ print(json.dumps(out))
             "/opt/homebrew/bin/python3",
             "/usr/local/bin/python3",
             "/usr/bin/python3",
-        ].filter { fm.isExecutableFile(atPath: $0) }
+        ].filter { Subprocess.isUsablePython($0) }
 
         do {
             if let uvPath = Subprocess.find("uv") {
@@ -243,7 +278,7 @@ print(json.dumps(out))
                 }
 
                 progress("Installing SymPy, NumPy, and Matplotlib…")
-                let installArgs = ["pip", "install", "--python", managedPythonPath, "sympy", "numpy", "matplotlib"]
+                let installArgs = ["pip", "install", "--python", managedPythonPath] + packages
                 let installOut = try await Subprocess.run(uvPath, installArgs, environment: env, directory: parentDir, timeout: 300)
                 guard installOut.status == 0, !installOut.timedOut else {
                     let msg = String(decoding: installOut.err + installOut.out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -260,7 +295,7 @@ print(json.dumps(out))
                 progress("Installing SymPy, NumPy, and Matplotlib…")
                 let pipOut = try await Subprocess.run(
                     managedPythonPath,
-                    ["-m", "pip", "install", "--upgrade", "pip", "sympy", "numpy", "matplotlib"],
+                    ["-m", "pip", "install", "--upgrade", "pip"] + packages,
                     environment: env,
                     directory: parentDir,
                     timeout: 420
@@ -270,7 +305,7 @@ print(json.dumps(out))
                     throw QuodError("Failed to install SymPy packages. \(String(msg.prefix(300)))")
                 }
             } else {
-                throw QuodError("No Python 3 installation found on this Mac. Install Python 3 or uv first.")
+                throw QuodError("No Python 3 was found on this Mac. Run xcode-select --install in Terminal to get Apple's, then try again.")
             }
 
             progress("Verifying SymPy environment…")

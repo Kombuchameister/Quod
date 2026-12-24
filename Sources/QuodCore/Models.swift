@@ -24,6 +24,14 @@ public enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
         case .gemini: "Gemini API"
         }
     }
+    /// Who gets what is sent, for the notice shown before the first check.
+    public var receiver: String {
+        switch self {
+        case .codex: "OpenAI through Codex"
+        case .claude: "Anthropic"
+        case .gemini: "Google"
+        }
+    }
     public var needsKey: Bool { self != .codex }
     public var defaultModel: String {
         switch self {
@@ -48,6 +56,23 @@ public enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
     }
     /// Whether its key is saved, or Codex is installed.
     public var isReady: Bool { needsKey ? Keys.read(self) != nil : Subprocess.find("codex") != nil }
+
+    /// What keeps it from answering, in words, or nil. Codex is asked whether it is signed in, which sends nothing to a model.
+    public func problem() async -> String? {
+        if needsKey { return isReady ? nil : "Add your API key to use \(title)." }
+        guard let tool = Subprocess.find("codex") else {
+            return "Codex was not found on this Mac. Install it, or choose Claude or Gemini and add an API key."
+        }
+        return await Self.codexSignInProblem(tool, environment: Subprocess.environment(keeping: ["CODEX_HOME"]))
+    }
+
+    static func codexSignInProblem(_ tool: String, environment: [String: String]) async -> String? {
+        guard let done = try? await Subprocess.run(tool, ["login", "status"], environment: environment, directory: FileManager.default.temporaryDirectory, timeout: 20),
+              !done.timedOut, done.status != 0 else { return nil }
+        let said = String(decoding: done.out + done.err, as: UTF8.self)
+        // Another failure, as with a version that has no such command, says nothing about the sign-in.
+        return said.localizedCaseInsensitiveContains("not logged in") ? "Codex is not signed in. Run codex login in Terminal, then try again." : nil
+    }
 
     static let providerKey = "model.provider"
     public var modelKey: String { "model.\(rawValue)" }
@@ -97,25 +122,35 @@ public enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
 
 /// API keys, in this Mac's keychain.
 public enum Keys {
-    private static func query(_ provider: ModelProvider) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "local.quod", kSecAttrAccount as String: provider.rawValue]
+    public static let service = "local.quod"
+
+    private static func query(_ provider: ModelProvider, _ service: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: provider.rawValue]
     }
 
-    public static func read(_ provider: ModelProvider) -> String? {
-        var request = query(provider)
+    public static func read(_ provider: ModelProvider, service: String = service) -> String? {
+        var request = query(provider, service)
         request[kSecReturnData as String] = true
         var found: AnyObject?
         guard SecItemCopyMatching(request as CFDictionary, &found) == errSecSuccess, let data = found as? Data else { return nil }
         return String(data: data, encoding: .utf8).flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    public static func save(_ key: String, for provider: ModelProvider) {
-        SecItemDelete(query(provider) as CFDictionary)
+    /// Saves a key, or removes the one that is there when given an empty one. A key that can't be replaced is left as it was.
+    public static func save(_ key: String, for provider: ModelProvider, service: String = service) throws {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        var item = query(provider)
-        item[kSecValueData as String] = Data(trimmed.utf8)
-        SecItemAdd(item as CFDictionary, nil)
+        let place = query(provider, service) as CFDictionary
+        guard !trimmed.isEmpty else { return try check(SecItemDelete(place), orMissing: true) }
+        let value = [kSecValueData as String: Data(trimmed.utf8)]
+        let status = SecItemUpdate(place, value as CFDictionary)
+        guard status == errSecItemNotFound else { return try check(status) }
+        try check(SecItemAdd(query(provider, service).merging(value) { $1 } as CFDictionary, nil))
+    }
+
+    static func check(_ status: OSStatus, orMissing: Bool = false) throws {
+        if status == errSecSuccess || (orMissing && status == errSecItemNotFound) { return }
+        let reason = SecCopyErrorMessageString(status, nil) as String? ?? "Error \(status)."
+        throw QuodError("The keychain did not save the key. \(reason)")
     }
 }
 
@@ -230,6 +265,7 @@ struct ModelClient: Sendable {
                                               input: Data(prompt.utf8), timeout: 300)
         if output.timedOut { throw QuodError("Codex didn't answer within five minutes.") }
         guard let answer = try? String(contentsOf: box.appending(path: "answer.json"), encoding: .utf8) else {
+            if let problem = await ModelProvider.codexSignInProblem(tool, environment: Subprocess.environment(keeping: ["CODEX_HOME"])) { throw QuodError(problem) }
             throw QuodError("Codex stopped without an answer. " + String(decoding: output.err, as: UTF8.self).suffix(300))
         }
         let log = String(decoding: output.err + output.out, as: UTF8.self)

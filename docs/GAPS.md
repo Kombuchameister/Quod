@@ -1,0 +1,112 @@
+# Known Gaps
+
+What is missing or weak in Quod, and what has to be done about it before each step of making it public. Counts are from 2026-12-24 at commit `fad72d0`, unless an entry says otherwise. New features are in [FUTURE_PHASES.md](FUTURE_PHASES.md).
+
+**How to use this list:** take the first open entry of the earliest milestone. Tick it only when its "Done when" is met, and add the commit. Add new gaps under the next free number and never reuse one.
+
+**Milestones**
+
+1. **Public repository:** anyone can build Quod from source. It is labelled an early version.
+2. **Next:** what improves Quod most once it is public.
+3. **Later:** worth doing, but holds nothing up.
+
+"Not tested" means that nobody has looked yet, so there may be no problem.
+
+| Area | Public repository | Next | Later |
+|---|---|---|---|
+| Setup | | S7 | |
+| Checking | | C1, C2, C3, C4 | C5, C6, C7 |
+| Reading | | P1, P2, P3, P4, P5 | |
+| Distribution | D1 | D6 | D8 |
+| App | | A4 | A5 |
+| Documentation | | T2 | |
+
+Quod is meant to be built from source. A signed download and tests on other Macs are not planned, so S2, S5, D2 and D5 were dropped. C1 and C2 can follow the public repository because the README calls SymPy experimental and gives the figures.
+
+## Setup
+
+- [x] **S1. SymPy checks failed on Python older than 3.12.** One line of `sympy_check.py` did not parse there, and setup still reported success. Fixed: setup and **Test** now load Quod's scripts, and a test reads every script with the system's Python 3.9. The SymPy tests pass on Python 3.9, 3.11 and 3.13.
+- [x] **S3. Codex counted as ready when it was installed but not signed in.** Settings now asks Codex itself and says how to sign in, and so does a check that fails for this reason.
+- [x] **S4. Codex was found only in a few folders.** It is now also found in those of nvm, fnm, Volta, Bun, pnpm, asdf, mise and a personal npm folder.
+- [x] **S6. SymPy, NumPy and Matplotlib were installed in whatever version was newest.** Setup now installs fixed versions. They load on Python 3.9, 3.10, 3.12, 3.13 and 3.14. A Python newer than 3.14 still gets the newest.
+- [ ] **S7. There is no guided first launch.** Settings now opens whenever a permission, a model or a math engine is missing, but nothing walks through the steps in order.
+  *Done when:* a first launch leads from permissions to model to math engine, and ends with a sample check.
+- [x] **S8. An API key that could not be saved was dropped silently.** Settings now shows the keychain's error, and the earlier key is kept.
+
+## Checking
+
+Recorded answers for 21 equations from papers, checked again without a model. A step is made false by changing its right side or turning its comparison round.
+
+| | Wolfram | SymPy |
+|---|---|---|
+| True steps that passed, of 48 | 34 | 10 |
+| Conditional | 4 | 5 |
+| Could Not Check | 10 | 32 |
+| True steps called wrong | 0 | 1 |
+| False steps called wrong, of 47 | 26 | 10 |
+| False steps that passed | 0 | 0 |
+
+- [ ] **C1. SymPy calls a true step wrong.** The step expands an anticommutator of fermion operators with complex coefficients. Wolfram proves it.
+  *Done when:* no true step in the replay is called wrong, and a test covers this one in a true and a false version.
+- [ ] **C2. SymPy leaves 32 of 48 true steps open.** Most new users will have SymPy. Wolfram passes many of these: operator expressions with time derivatives, averages with tensor products, integrals over densities, derivatives under an integral, state vectors, and vector calculus.
+  *Done when:* SymPy passes at least 24 of the 48, and still passes no false step.
+- [ ] **C3. Kinds of step that both engines leave open.** From 77 statements written by hand, each in a true and a false version: series with a remainder and big O, derivatives by a matrix, least-squares gradients, eigenvalue equations, solutions of an ODE, total expectation, variance of a sample mean, maximum and argmax, and the discounted return.
+  *Done when:* each kind is either checked, or left open with a finding that says it is not supported.
+- [ ] **C4. Kinds that only SymPy leaves open.** From the same statements: Pauli matrices and rotations, expectation in a state, rank-one updates, norms, principal values, consequences of an ODE, softmax and sigmoid derivatives, Bayes' rule, Jensen's inequality, named distributions, and the KL divergence of Gaussians.
+  *Done when:* as for C3.
+- [ ] **C5. Wolfram leaves 10 of 48 true steps open.** They need the moments of Haar-random unitaries, exponentials of differential operators, matrix series with vector inequalities, and conditional probabilities over an index.
+  *Done when:* at least half of them pass.
+- [ ] **C6. False steps are often left open.** Nothing false passed, but 21 of 47 on Wolfram and 37 of 47 on SymPy were not called wrong. The reader then learns only that Quod is not sure.
+  *Done when:* Wolfram calls at least 35 of 47 wrong.
+- [ ] **C7. Some checks are slow.** One derivation takes 39 s on Wolfram and ends in Could Not Check.
+  *Done when:* no recorded equation takes more than 30 s.
+
+## Reading the page
+
+These need a model, so each run uses a plan or an API key. Agree on the number of requests first.
+
+- [ ] **P1. There is no figure for how often Quod is right from start to finish.** The numbers above test the checker on answers that were already recorded. The README says so too.
+  *Done when:* the README gives a measured rate, with the number of equations, the model and the date.
+- [ ] **P2. The recordings are incomplete and partly old.** 13 of the 34 chosen equations were never recorded, and 12 of the 21 recordings were made with older instructions.
+  *Done when:* all 34 are recorded with the present instructions. That takes 25 to 75 requests.
+- [ ] **P3. No real misprint is in the set.** 32 of the 34 equations are expected to hold and 2 only define something. All false steps are made by a script.
+  *Done when:* at least five equations with a known error in a published paper are in the set.
+- [ ] **P4. Difficult pages are not tested:** scans, two columns, chains of equalities over several lines, selections that cut off a symbol, and definitions many pages away.
+  *Done when:* the set has at least two of each.
+- [ ] **P5. It is not known whether a reading is stable.** The same selection may be read differently the next time.
+  *Done when:* five equations have been recorded three times each and the verdicts compared.
+- [x] **P6. The README did not say which provider the figures are for.** It now names the model that read all 21 equations, and says that Claude and Gemini have not been measured. By the project owner's rule, Claude is not used in Quod's tests.
+
+## Distribution
+
+- [ ] **D1. The GitHub repository is private,** so `git clone` in the README fails for everyone else. The history holds no API keys or private keys in the formats searched for.
+  *Done when:* the repository is public, a clone without an account builds, and private vulnerability reporting is switched on in its settings, since `SECURITY.md` relies on it.
+- [x] **D3. The app's identifier was a placeholder.** It is now `io.github.kombuchameister.quod`.
+- [x] **D4. It was not said that Quod is for Apple silicon.** The README now says so, and that Intel Macs are not tested.
+- [ ] **D6. Tests run only by hand.** There is no continuous integration, and the full suite takes over ten minutes in one go.
+  *Done when:* the tests that need no Wolfram run on every push, SymPy on Python 3.9 and 3.13 included.
+- [x] **D7. There was no way to learn of a new version.** The README now says how to update and how to follow releases on GitHub.
+- [ ] **D8. The engines' sandbox uses `sandbox-exec`,** which Apple has marked as deprecated. If a macOS version drops it, no check runs.
+  *Done when:* there is a plan for replacing it.
+- [x] **D9. Every commit shows the author's email address.** Decided: it stays, and the history is not rewritten.
+
+## App
+
+- [x] **A1. There was no app icon.** Fixed: `Scripts/make_icon.swift` draws one, a Q whose tail is the square that ends a proof, and `build.sh` puts it in the bundle. The menu bar shows the same mark in one colour.
+- [x] **A2. Nothing in the app said what is sent before the first check.** It now says so once for each provider, names who receives it, and sends nothing if the answer is no.
+- [x] **A3. There was no About window.** The menu now has one, with the version, the license and where to report a problem.
+- [ ] **A4. The live app has not been tested as a whole since the latest changes to the checker.** The tests cover the code and parts of the windows. Not tested: a check and a plot by shortcut in Preview, Skim, Safari, Chrome and Zotero, two displays, and light and dark mode.
+  *Done when:* a written list of these has been gone through.
+- [ ] **A5. Use with VoiceOver and the keyboard alone is not tested.** Some controls have labels.
+  *Done when:* a check can be made, read and corrected with VoiceOver.
+- [x] **A6. Messages had contractions.** Decided: Quod shows none. A test keeps them out. The instructions for the model still have some, since changing those would make every recording outdated.
+
+## Documentation
+
+- [x] **T1. The README did not name the Python versions that work.** It now says 3.9 or later, as tested in S1.
+- [ ] **T2. The README has a placeholder where the demo should be.**
+  *Done when:* it shows a short recording of one check, made with a paper that may be shown.
+- [x] **T3. The README did not say how the two engines differ.** It now recommends Wolfram, calls SymPy experimental and gives the figures. Update them when C1 or C2 is closed.
+- [x] **T4. There was no guide for reporting problems.** There are now two issue forms and a [security page](../SECURITY.md). The security page needs D1.
+- [x] **T5. The README linked to a finished plan for the architecture.** It is now described in [ARCHITECTURE.md](ARCHITECTURE.md).
+- [x] **T6. The README did not say that permissions can be lost when Quod is rebuilt.** Without an Apple Development certificate, macOS asks for them again after every build. It now says so, and how to get a certificate.

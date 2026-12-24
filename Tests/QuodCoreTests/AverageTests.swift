@@ -45,8 +45,8 @@ final class AverageReadingTests: XCTestCase {
         XCTAssertNil(paper.page(quoting: "two independent snapshots\u{2C6} \u{3C3}i, \u{2C6} \u{3C3}j", hint: nil), "Other letters are another quote")
     }
 
-    func testSymPySaysThatItCannotCheckAverages() async throws {
-        let step = PlannedStep(id: 1, left: "Expectation[x + y]", right: "Expectation[x] + Expectation[y]")
+    func testSymPySaysThatItCannotCheckNamedDistributions() async throws {
+        let step = PlannedStep(id: 1, left: "Variance[NormalDistribution[0, s]]", right: "s^2")
         let result = try await Checker.run(steps: [step], context: [], missing: [], with: SymPyRunner()).results[0]
         XCTAssertEqual(result.verdict, .unchecked)
         XCTAssertTrue(result.finding.contains("Wolfram"), result.finding)

@@ -681,24 +681,37 @@ def _check_noncommutative_step(
     prod_rules: List[Tuple[Word, NF]] = []
     bin_rules: List[Tuple[Word, NF]] = []
     seen_lhs: Set[Word] = set()
+    relations: List[NF] = []
+    unread: List[Set[str]] = []  # The names in what is said of the operators and can't be used here.
 
     for a in assums_cc:
         if not isinstance(a, wl.Call) or not isinstance(a.head, wl.Sym) or a.head.name != "Equal" or len(a.args) != 2:
             continue
         l, r = a.args
-        if isinstance(l, wl.Call) and isinstance(l.head, wl.Sym) and l.head.name in ("ConjugateTranspose", "Transpose"):
-            continue
-        if isinstance(r, wl.Call) and isinstance(r.head, wl.Sym) and r.head.name in ("ConjugateTranspose", "Transpose"):
+        if any(isinstance(x, wl.Call) and isinstance(x.head, wl.Sym) and x.head.name in ("ConjugateTranspose", "Transpose") for x in (l, r)):
+            if not any(isinstance(x, wl.Call) and x.args == (y,) for x, y in ((l, r), (r, l))):
+                unread.append(_names_of(a))
             continue
         l_nf = nc_expand(l)
         r_nf = nc_expand(r)
         if l_nf is None or r_nf is None:
+            unread.append(_names_of(a))
             continue
         d: NF = {}
         for w, c in l_nf.items():
             add_term(d, w, c)
         for w, c in r_nf.items():
             add_term(d, w, -c)
+        relations.append(d)
+    # The adjoint of a relation holds too.
+    for d in list(relations):
+        turned: NF = {}
+        for w, c in d.items():
+            sign, back = apply_adj(w, "H")
+            add_term(turned, back, sign * sp.conjugate(c))
+        if turned != d:
+            relations.append(turned)
+    for d in relations:
         twos = [w for w in d if len(w) == 2]
         if len(twos) == 1 and all(len(w) <= 1 for w in d if w != twos[0]):
             w = twos[0]
@@ -792,6 +805,69 @@ def _check_noncommutative_step(
     if not final_diff:
         return make_answer("VERIFIED" if assum_state == "fine" else "UNSURE_ASSUMPTIONS")
 
+    # What is left over shows a difference only where it is a number other than 0: |u|^2 and u times its conjugate are written
+    # differently, and |u|^2 + |v|^2 may be said to be 1.
+    about = {nm for w in list(lhs_nf) + list(rhs_nf) for nm, _ in w}
+
+    def rank(w: Word) -> Any:
+        return len(w), [(op_key(atom), atom[1]) for atom in w]
+
+    def nothing(nf: Optional[NF]) -> bool:
+        return nf is not None and all(_zero_under(c, scalar_assum_parts) for c in nf.values())
+
+    def completed() -> bool:
+        """Adds what follows from the rules where two of them bear on one product, as x ** z == -I y does from x ** x == 1 and
+        x ** y == I z. True once nothing new follows and everything said of these operators is among the rules: then sides that stay
+        different are different."""
+        if any(names & about for names in unread):
+            return False
+        waiting = [d for d in relations if any(nm in about for w in d for nm, _ in w)]
+        paired = 0
+        while waiting or paired < len(all_rules) ** 2:
+            if time.monotonic() > deadline or len(all_rules) > 60:
+                return False
+            if waiting:
+                rest = normalize_nf(waiting.pop())
+                if nothing(rest):
+                    continue
+                if rest is None:
+                    return False
+                lead = max(rest, key=rank)
+                # A number that is said to be 0, or a rule that holds only where some symbol is not 0.
+                if not lead or not rest[lead].is_number:
+                    return False
+                all_rules.append((lead, {k: -c / rest[lead] for k, c in rest.items() if k != lead}))
+                paired = 0
+                continue
+            (w1, r1), (w2, r2) = all_rules[paired // len(all_rules)], all_rules[paired % len(all_rules)]
+            paired += 1
+            if not all(nm in about for nm, _ in w1 + w2):
+                continue
+            for shared in range(1, min(len(w1), len(w2)) + 1):
+                if w1[-shared:] == w2[:shared] and (len(w1), len(w2)) != (shared, shared):
+                    pair: NF = {}
+                    for k, c in r1.items():
+                        add_term(pair, k + w2[shared:], c)
+                    for k, c in r2.items():
+                        add_term(pair, w1[:-shared] + k, -c)
+                    waiting.append(pair)
+        return True
+
+    whole = completed()
+    final_diff = normalize_nf(final_diff)
+    if final_diff is None:
+        return make_answer("TIMEOUT")
+    if nothing(final_diff):
+        return make_answer("VERIFIED" if assum_state == "fine" else "UNSURE_ASSUMPTIONS")
+    left_over = list(final_diff.values())
+    if not whole:
+        return make_answer("INCONCLUSIVE")
+    if any(c.free_symbols for c in left_over):
+        judged = [p for p in scalar_assum_parts if not _atoms_of(p, sp.core.function.AppliedUndef) or getattr(getattr(p, "func", None), "__name__", "") == "Element"]
+        points = _points_on(judged, _free_vars(left_over + judged), assump_map, rng, wanted=6, until=min(deadline, time.monotonic() + 4.0))
+        if np is not None and not any(_far_from_zero(c, pt) for pt in points for c in left_over):
+            return make_answer("INCONCLUSIVE")
+
     def format_word(w: Word) -> str:
         if not w:
             return "1"
@@ -814,13 +890,13 @@ def _check_noncommutative_step(
             c = nf[w]
             ws = format_word(w)
             if not w:
-                items.append(str(c))
+                items.append(ctx.format_display(c))
             elif c == 1:
                 items.append(ws)
             elif c == -1:
                 items.append(f"-{ws}")
             else:
-                items.append(f"({c})*{ws}")
+                items.append(f"({ctx.format_display(c)})*{ws}")
         return " + ".join(items)
 
     extra: Dict[str, Any] = {
@@ -1323,6 +1399,9 @@ def _check_matrix_step(
     ]
     uses_inv = any(_ast_has_head(a, {"Inverse", "MatrixLog"}) for a in all_asts)
 
+    traces = {a.args[0].args[0].name: float(ctx._parse_number(a.args[1])) for a in mat_assum_asts
+              if _head_name(a) == "Equal" and len(a.args) == 2 and _head_name(a.args[0]) == "Tr" and isinstance(a.args[0].args[0], wl.Sym) and isinstance(a.args[1], wl.Num)}
+
     def choose_sizes() -> List[Dict[Any, int]]:
         if not all_dim_keys:
             return [{} for _ in range(7)]
@@ -1488,6 +1567,15 @@ def _check_matrix_step(
                 vals[s] = u_mat @ np.diag(np.array(spec, dtype=np.complex128)) @ u_mat.conj().T
             else:
                 vals[s] = draw_matrix(r, c, fld, ps, trial_idx, int_mode)
+        for s, wanted in traces.items():
+            # A trace that is stated, as Tr[rho] == 1, is met by a multiple of the matrix, or by adding one of the identity.
+            m = vals.get(s)
+            if isinstance(m, np.ndarray) and m.shape[0] == m.shape[1] and not mat_props.get(s, set()) & {"unitary", "orthogonal", "projector", "involution"} and s not in clique_map:
+                now = complex(np.trace(m))
+                if wanted > 0 and now.real > 1e-6 and abs(now.imag) < 1e-9:
+                    vals[s] = m * (wanted / now.real)
+                elif not mat_props.get(s, set()) & {"pd", "psd", "antihermitian", "antisymmetric"}:
+                    vals[s] = m + (wanted - now) / m.shape[0] * np.eye(m.shape[0], dtype=np.complex128)
         for v in sorted(vec_syms):
             r = int(dim_of(mat_dims[v][0]))
             fld = field_override if field_override is not None else mat_field.get(v, "untyped")
@@ -1655,6 +1743,12 @@ def _check_matrix_step(
                     return abs(lc - rc) <= 1e-7 * max(1.0, abs(lc), abs(rc))
                 if h == "Unequal":
                     return abs(lc - rc) > 1e-7 * max(1.0, abs(lc), abs(rc))
+            # Any other function of numbers alone.
+            if not wl._collect_ast_symbols(n, ctx, set()) & (mat_syms | vec_syms) and not _ast_has_head(n, _ALL_MAT_OP_HEADS):
+                value = ctx.to_sympy(n)
+                if isinstance(value, sp.Expr) and all(v.name in vals for v in value.free_symbols):
+                    number = _eval_numeric(value, {v: sp.sympify(vals[v.name]) for v in value.free_symbols})
+                    return None if number is None else complex(number)
         return None
 
     def asked_of(ast: Any) -> Set[str]:
@@ -1708,6 +1802,11 @@ def _check_matrix_step(
                 out.append(a)
         for p in related:
             try:
+                if getattr(p.func, "__name__", "") == "Element" and len(p.args) == 2 and str(p.args[1]) == "Reals" and isinstance(p.args[0], sp.Symbol):
+                    value = vals.get(p.args[0].name)
+                    if value is None or complex(value).imag != 0:
+                        out.append(p)
+                    continue
                 names = {s: vals.get(s.name) for s in p.free_symbols}
                 held = None if any(v is None for v in names.values()) else _eval_pred(p, {s: mpmath.mpmathify(v) for s, v in names.items()})
             except Exception:
@@ -2623,6 +2722,9 @@ def _eval_numeric(expr: Any, subs: Dict[sp.Symbol, Any], dps: int = 35) -> Any:
         subbed = expr.subs({k: _as_fractions(v) for k, v in subs.items()}) if hasattr(expr, "subs") else expr
     except (TypeError, ValueError):
         return None  # A step, a delta function or a comparison has no value at a complex number.
+    # The slope of a function known only by name is no number, and SymPy takes seconds to find that out.
+    if hasattr(subbed, "atoms") and any(d.atoms(sp.core.function.AppliedUndef) for d in subbed.atoms(sp.Derivative)):
+        return None
     with mpmath.workdps(dps):
         try:
             return _mp_eval(subbed)
@@ -3044,15 +3146,20 @@ def _check_assumptions_consistency(
 
     # For unknown functions / transcendentals, witness satisfiability by random draws
     vars_list = _free_vars(parts)
-    for _ in range(60):
+    # No drawn values settle a fact about the slope of an unnamed function.
+    slopes = any(d.atoms(sp.core.function.AppliedUndef) for p in parts if hasattr(p, "atoms") for d in p.atoms(sp.Derivative))
+    for _ in range(0 if slopes else 60):
         pt = _draw_point(vars_list, assump_map, rng)
         if all(_eval_pred(p, pt) is True for p in parts):
             return "fine", list(parts)
+    # An equation such as |u|^2 + |v|^2 == 1 is not met by chance.
+    if not slopes and any(isinstance(p, sp.Equality) for p in parts) and _points_on(parts, vars_list, assump_map, rng, until=time.monotonic() + 2.0):
+        return "fine", list(parts)
 
     # Functions that are constant are the simplest that could meet what is said.
     funcs = sorted({f.func for p in parts if hasattr(p, "atoms") for f in p.atoms(sp.core.function.AppliedUndef) if f.func.__name__ not in ("Element", "ForAll")}, key=str)
-    if 0 < len(funcs) <= 3:
-        for values in itertools.product((1, 0, 2, -1), repeat=len(funcs)):
+    if funcs:
+        for values in itertools.product((1, 0, 2, -1), repeat=len(funcs)) if len(funcs) <= 3 else [(v,) * len(funcs) for v in (1, 0, 2, -1)]:
             table = dict(zip(funcs, map(sp.Integer, values)))
             try:
                 flat = [p.args[1] if isinstance(p, sp.core.function.AppliedUndef) and p.func.__name__ == "ForAll" and len(p.args) == 2 else p for p in parts]
@@ -3100,6 +3207,59 @@ def _draw_point(
         else:
             point[v] = sp.Float(mag, 20)
     return point
+
+
+def _points_on(parts: Sequence[Any], vars_list: Sequence[sp.Symbol], assump_map: Dict[str, Dict[str, Any]], rng: random.Random,
+               wanted: int = 1, until: float = math.inf) -> List[Dict[sp.Symbol, Any]]:
+    """Points at which everything in `parts` is seen to hold, equations among them, which random values never meet. Each starts at
+    random and is moved onto the equations by Newton's method. Symbols that nothing says are real get complex values."""
+    if np is None:
+        return []
+    equations = [p.lhs - p.rhs for p in parts if isinstance(p, sp.Equality)]
+    names = [v for v in vars_list if not assump_map.get(v.name, {}).get("integer")]
+    whole = [v for v in vars_list if v not in names]
+    kinds = ("real", "positive", "negative", "nonnegative", "nonpositive", "rational")
+    is_real = [any(assump_map.get(v.name, {}).get(k) for k in kinds) for v in names]
+    try:
+        residual = sp.lambdify(names + whole, equations, modules=["numpy"]) if equations else None
+    except Exception:
+        return []
+
+    def values(x: Any) -> List[complex]:
+        out, k = [], 0
+        for r in is_real:
+            out.append(float(x[k]) if r else complex(x[k], x[k + 1]))
+            k += 1 if r else 2
+        return out
+
+    found: List[Dict[sp.Symbol, Any]] = []
+    for _ in range(12 * wanted):
+        if len(found) >= wanted or time.monotonic() > until:
+            break
+        start = _draw_point(vars_list, assump_map, rng, turned=frozenset(v for v, r in zip(names, is_real) if not r))
+        fixed = [int(start[v]) for v in whole]
+        x = np.array([part for v, r in zip(names, is_real) for part in ([float(start[v])] if r else [float(sp.re(start[v])), float(sp.im(start[v]))])], dtype=float)
+        if residual is not None:
+            def off(y: Any) -> Any:
+                told = np.array([complex(e) for e in residual(*values(y), *fixed)])
+                return np.concatenate([told.real, told.imag])
+            try:
+                with np.errstate(all="ignore"):
+                    for _ in range(40):
+                        now = off(x)
+                        if not np.all(np.isfinite(now)) or np.max(np.abs(now)) < 1e-14:
+                            break
+                        slope = np.column_stack([(off(x + step) - off(x - step)) / 2e-6 for step in 1e-6 * np.eye(len(x))]) if len(x) else np.zeros((len(now), 0))
+                        x = x - np.linalg.lstsq(slope, now, rcond=1e-10)[0]
+            except Exception:
+                return found
+        if not np.all(np.isfinite(x)):
+            continue
+        point = {v: sp.Float(c, 20) if r else sp.Float(c.real, 20) + sp.I * sp.Float(c.imag, 20) for v, r, c in zip(names, is_real, values(x))}
+        point.update({v: start[v] for v in whole})
+        if not any(_declared_excludes(k, v, assump_map) for k, v in point.items()) and all(_eval_pred(p, point) is True for p in parts):
+            found.append(point)
+    return found
 
 
 def _far_points(
@@ -3190,6 +3350,50 @@ def _simplify_zero(diff: Any, timeout_s: float = 5.0) -> Any:
         return None
 
     return _with_timeout(timeout_s, work, default=None)
+
+
+def _zero_under(expr: Any, parts: Sequence[Any] = (), timeout_s: float = 3.0) -> bool:
+    """Whether an expression in complex numbers and their conjugates is shown to be 0, given the equations among `parts`."""
+    def bare(e: Any) -> Any:
+        # |z| and z are tied by |z|^2 == z Conjugate[z], which SymPy does not use where z may be complex.
+        e = sp.sympify(e).replace(lambda n: isinstance(n, sp.Pow) and isinstance(n.base, sp.Abs) and n.exp.is_integer and n.exp.is_even,
+                                  lambda n: (n.base.args[0] * sp.conjugate(n.base.args[0])) ** (n.exp / 2))
+        return sp.expand(sp.together(e).as_numer_denom()[0])
+
+    def work() -> bool:
+        if sp.simplify(expr) == 0:
+            return True
+        plain = bare(expr)
+        if plain == 0:
+            return True
+        given = [bare(p.lhs - p.rhs) for p in parts if isinstance(p, sp.Equality)]
+        given = [g for g in given if g != 0]
+        given += [g for g in (sp.expand(sp.conjugate(g)) for g in given) if g not in given]
+        if not given:
+            return False
+        # A number and its conjugate are taken as two unknowns, so what follows for these holds for the numbers.
+        kinds = (sp.Symbol, sp.conjugate, sp.Abs)
+        inside = [a for e in [plain] + given for a in sp.preorder_traversal(e) if isinstance(a, kinds)]
+        names = {a: sp.Dummy(f"g{i}") for i, a in enumerate(sorted(set(inside), key=lambda a: (-sp.count_ops(a), sp.default_sort_key(a))))}
+        flat = [e.xreplace(names) for e in [plain] + given]
+        gens = sorted({s for e in flat for s in e.free_symbols}, key=lambda s: s.name)
+        if not all(e.is_polynomial(*gens) for e in flat):
+            return False
+        return sp.groebner(flat[1:], *gens, order="grevlex").contains(flat[0])
+
+    try:
+        return bool(_with_timeout(timeout_s, work, default=False))
+    except Exception:
+        return False
+
+
+def _far_from_zero(expr: Any, point: Dict[sp.Symbol, Any]) -> bool:
+    """Whether a value is clearly not 0 beside the terms that it is the sum of. The point is known to about twelve digits."""
+    value = _eval_numeric(expr, point)
+    if value is None or isinstance(value, list):
+        return False
+    sizes = [_eval_numeric(t, point) for t in sp.Add.make_args(sp.expand(expr))]
+    return bool(abs(value) > mpmath.mpf("1e-7") * (1e-3 + max([abs(t) for t in sizes if t is not None and not isinstance(t, list)] or [1])))
 
 
 def _atoms_of(expr: Any, *kinds: Any) -> Set[Any]:
@@ -4688,6 +4892,102 @@ def _by_rules(left: Any, right: Any, facts: Sequence[Any], rng: random.Random) -
         return None
 
 
+def _by_slopes(diff: Any, parts: Sequence[Any]) -> bool:
+    """Whether a difference is zero once the slopes that the facts give are put in, as p'[x] in D[x p[x], x]."""
+    given = [(a, b) for p in parts if isinstance(p, sp.Equality) for a, b in ((p.lhs, p.rhs), (p.rhs, p.lhs))
+             if isinstance(a, sp.Derivative) and isinstance(a.expr, sp.core.function.AppliedUndef) and not (hasattr(b, "has") and b.has(a))]
+    if not given:
+        return False
+    for _ in range(3):
+        for a, b in given:
+            diff = diff.subs(a, b).doit()
+        if sp.expand(diff) == 0:
+            return True
+    return sp.simplify(diff) == 0
+
+
+def _evolved(left: Any, right: Any, parts: Sequence[Any]) -> Tuple[Any, Any, List[Any]]:
+    """The sides and the facts with an equation of motion such as D[p[x, t], t] == ... used up. The state at one time can be any, and the
+    equation then says how it goes on, so it limits nothing that has no slope in t."""
+    rest = list(parts)
+    for part in parts:
+        if not isinstance(part, sp.Equality):
+            continue
+        for slope, value in ((part.lhs, part.rhs), (part.rhs, part.lhs)):
+            if not isinstance(slope, sp.Derivative) or len(slope.variable_count) != 1 or slope.variable_count[0][1] != 1 or not isinstance(slope.expr, sp.core.function.AppliedUndef):
+                continue
+            t = slope.variable_count[0][0]
+            others = [e.subs(slope, value) if hasattr(e, "subs") else e for e in [left, right, *[p for p in rest if p is not part]]]
+            if not any(t in {v for v, _ in d.variable_count} for e in [value, *others] if hasattr(e, "atoms") for d in e.atoms(sp.Derivative)):
+                left, right, rest = others[0], others[1], [p for p in others[2:] if p is not sp.true]
+                break
+    return left, right, rest
+
+
+def _by_example(left: Any, right: Any, parts: Sequence[Any], assump_map: Dict[str, Dict[str, Any]], rng: random.Random) -> Optional[Dict[str, Any]]:
+    """Simple functions in place of the unnamed ones for which two sides with derivatives differ, or None. An equation among the facts
+    must hold for these functions everywhere, and every other fact at the point."""
+    undefined = sp.core.function.AppliedUndef
+    left, right, parts = _evolved(left, right, parts)
+
+    def by_name(d: Any) -> Any:
+        """The slope of f at g(x), with a letter in place of g(x), so that both can be put in."""
+        body, at = d.expr, []
+        counts = []
+        for v, n in d.variable_count:
+            if not isinstance(v, sp.Symbol):
+                letter = sp.Dummy("u")
+                body = body.xreplace({v: letter})
+                at.append((letter, v))
+                v = letter
+            counts.append((v, n))
+        return sp.Subs(sp.Derivative(body, *counts), *zip(*at)) if at else d
+
+    left, right = [e.replace(lambda n: isinstance(n, sp.Derivative), by_name) if hasattr(e, "replace") else e for e in (left, right)]
+    applied = {f for e in [left, right, *parts] if hasattr(e, "atoms") for f in e.atoms(undefined) if f.func.__name__ != "Element"}
+    kinds = {(f.func, len(f.args)) for f in applied}
+    if not kinds or len({k for k, _ in kinds}) != len(kinds) or any(f.func.__name__ == "ForAll" for f in applied):
+        return None
+    # Only the paper's own functions can be chosen freely, and only numbers in place of numbers.
+    if any(k.__name__ in wl.BUILTIN_FUNCS | _MAT_HEADS for k, _ in kinds) or any(re.search(r"\b(?:Matrices|Vectors)\b", str(p)) for p in parts):
+        return None
+    names = _free_vars([left, right, *[p for p in parts if hasattr(p, "atoms")]])
+
+    def chosen(arity: int, constant: bool) -> Tuple[List[Any], Any]:
+        xs = [sp.Dummy(f"x{i}") for i in range(arity)]
+        if constant:
+            return xs, sp.Integer(rng.randint(1, 4))
+        body = sp.Integer(rng.randint(1, 4)) + sum(rng.choice((1, 2, 3)) * x for x in xs) + sum(rng.choice((1, 2)) * a * b for a, b in itertools.combinations_with_replacement(xs, 2))
+        return xs, body
+
+    for attempt in range(8):
+        table = {f: chosen(n, attempt % 4 == 3) for f, n in sorted(kinds, key=str)}
+
+        def put(e: Any) -> Any:
+            if not hasattr(e, "replace"):
+                return e
+            return e.replace(lambda n: isinstance(n, undefined) and n.func in table,
+                             lambda n: table[n.func][1].subs(dict(zip(table[n.func][0], n.args)), simultaneous=True)).doit()
+
+        try:
+            facts = [put(p) for p in parts]
+            told = [p for p, q in zip(facts, parts) if isinstance(q, sp.Equality) and q.atoms(undefined) and p is not sp.true]
+            somewhere = _draw_point(names, assump_map, rng)
+            if any(p is sp.false or _eval_pred(p, somewhere) is not True or sp.simplify(p.lhs - p.rhs) != 0 for p in told):
+                continue
+            sides = [put(left), put(right)]
+            for _ in range(4):
+                point = _draw_point(names, assump_map, rng)
+                if not all(p is sp.true or _eval_pred(p, point) is True for p in facts):
+                    continue
+                values = [_eval_numeric(e, point) for e in sides]
+                if None not in values and _compare_numeric(*values) is False:
+                    return {"functions": [(f(*xs), body) for f, (xs, body) in table.items()], "applied": applied, "point": point, "values": values}
+        except (TypeError, ValueError, AttributeError, ZeroDivisionError):
+            continue
+    return None
+
+
 class _NoSize(Exception):
     """The step can't be worked out for small sizes."""
 
@@ -5106,12 +5406,1825 @@ def _small_sizes(sides: Sequence[Any], facts: Sequence[Any], running: Set[str], 
         return None
 
 
+class _NoFields(Exception):
+    """The components of a field can't be written out here."""
+
+
+_FIELD_HEADS: Set[str] = {"Grad", "Div", "Curl", "Laplacian"}
+_BOUND_HEADS: Set[str] = {"Integrate", "NIntegrate", "Sum", "NSum", "Product", "NProduct", "Limit", "Table"}
+
+
+def _head_name(node: Any) -> str:
+    return node.head.name if isinstance(node, wl.Call) and isinstance(node.head, wl.Sym) else ""
+
+
+class _Fields:
+    """Grad, Div, Curl and Laplacian of fields, written out in components for one size of the space.
+
+    A vector is a tuple of ASTs here, a matrix a tuple of those, and every other AST a number. Array[x, n] and names declared as vectors
+    or matrices get components such as Subscript[x, 1], and so do the functions that stand where only a vector can."""
+
+    def __init__(self, dim: Any, size: int, vectors: Dict[Any, Any], matrices: Dict[Any, Any], given: Sequence[Any]):
+        self.dim, self.size = dim, size
+        self.vectors, self.matrices, self.given = vectors, matrices, given
+        self.fields: Set[Any] = {v.head for v in vectors if isinstance(v, wl.Call) and v.head != wl.Sym("Subscript")}
+        self.dropped = False  # Something said of a matrix is not carried over, so what differs may not count.
+        self.real: Set[Any] = set()
+
+    def sized(self, node: Any) -> Any:
+        if node == self.dim:
+            return wl.Num(str(self.size))
+        if isinstance(node, wl.Call):
+            return wl.Call(self.sized(node.head), tuple(self.sized(a) for a in node.args))
+        return wl.Lst(tuple(self.sized(a) for a in node.items)) if isinstance(node, wl.Lst) else node
+
+    @staticmethod
+    def part(name: Any, *index: int) -> Any:
+        more = tuple(wl.Num(str(i)) for i in index)
+        if _head_name(name) == "Subscript":
+            return wl.Call(name.head, name.args + more)
+        return wl.Call(wl.Sym("Subscript"), (name,) + more)
+
+    def length(self, node: Any) -> int:
+        at = self.sized(node)
+        if not isinstance(at, wl.Num) or not at.raw.isdigit() or int(at.raw) != self.size:
+            raise _NoFields()
+        return self.size
+
+    def vector(self, name: Any) -> Tuple[Any, ...]:
+        self.length(self.vectors[name][0])
+        out = tuple(self.part(name, i + 1) for i in range(self.size))
+        if self.vectors[name][1]:
+            self.real |= set(out)
+        return out
+
+    def matrix(self, name: Any) -> Tuple[Any, ...]:
+        shape, real = self.matrices[name]
+        if not isinstance(shape, wl.Lst) or len(shape.items) != 2:
+            raise _NoFields()
+        for s in shape.items:
+            self.length(s)
+        said = {_head_name(p) for p in self.given if isinstance(p, wl.Call) and p.args == (name,)}
+        n = range(self.size)
+        even = "SymmetricMatrixQ" in said or real and "HermitianMatrixQ" in said
+        rows = [[self.part(name, min(i, j) + 1, max(i, j) + 1) if even else self.part(name, i + 1, j + 1) for j in n] for i in n]
+        if real:
+            self.real |= {x for row in rows for x in row}
+        zero = wl.Num("0")
+        if "DiagonalMatrixQ" in said:
+            rows = [[rows[i][j] if i == j else zero for j in n] for i in n]
+        if "AntisymmetricMatrixQ" in said:
+            rows = [[zero if i == j else rows[i][j] if i < j else self.times(wl.Num("-1"), rows[j][i]) for j in n] for i in n]
+        if said - {"DiagonalMatrixQ", "SymmetricMatrixQ", "AntisymmetricMatrixQ", "HermitianMatrixQ" if real else ""}:
+            self.dropped = True
+        return tuple(tuple(row) for row in rows)
+
+    # Arithmetic of components.
+
+    @staticmethod
+    def plus(terms: Sequence[Any]) -> Any:
+        return terms[0] if len(terms) == 1 else wl.Call(wl.Sym("Plus"), tuple(terms))
+
+    @staticmethod
+    def times(*factors: Any) -> Any:
+        return wl.Call(wl.Sym("Times"), tuple(factors))
+
+    def each(self, fn: Any, value: Any) -> Any:
+        return tuple(self.each(fn, v) for v in value) if isinstance(value, tuple) else fn(value)
+
+    def added(self, values: Sequence[Any]) -> Any:
+        if not any(isinstance(v, tuple) for v in values):
+            return self.plus(values)
+        values = [v for v in values if v != wl.Num("0")]
+        if not all(isinstance(v, tuple) for v in values) or len({len(v) for v in values}) != 1:
+            raise _NoFields()
+        return tuple(self.added(vs) for vs in zip(*values))
+
+    def dotted(self, a: Any, b: Any) -> Any:
+        if not isinstance(a, tuple) or not isinstance(b, tuple):
+            raise _NoFields()
+        if isinstance(a[0], tuple):
+            return tuple(self.dotted(row, b) for row in a)
+        if len(a) != len(b):
+            raise _NoFields()
+        if isinstance(b[0], tuple):
+            return tuple(self.dotted(a, column) for column in zip(*b))
+        return self.plus([self.times(x, y) for x, y in zip(a, b)])
+
+    def slope(self, node: Any, x: Any) -> Any:
+        return wl.Call(wl.Sym("D"), (node, x))
+
+    def divergence(self, value: Any, xs: Sequence[Any]) -> Any:
+        if not isinstance(value, tuple):
+            raise _NoFields()
+        if isinstance(value[0], tuple):
+            return tuple(self.divergence(row, xs) for row in value)
+        if len(value) != len(xs):
+            raise _NoFields()
+        return self.plus([self.slope(v, x) for v, x in zip(value, xs)])
+
+    # Reading an AST.
+
+    def point(self, node: Any) -> Tuple[Any, ...]:
+        xs = self.read(node)
+        if not isinstance(xs, tuple) or any(isinstance(x, tuple) for x in xs):
+            raise _NoFields()
+        return xs
+
+    def arguments(self, nodes: Sequence[Any]) -> Tuple[Any, ...]:
+        """A field of the point is a function of its coordinates."""
+        out: List[Any] = []
+        for node in nodes:
+            if _head_name(node) == "Apply" and len(node.args) == 2 and node.args[0] == wl.Sym("Sequence"):
+                out.extend(self.point(node.args[1]))
+                continue
+            value = self.read(node)
+            if isinstance(value, tuple) and any(isinstance(v, tuple) for v in value):
+                raise _NoFields()
+            out.extend(value if isinstance(value, tuple) else [value])
+        return tuple(out)
+
+    def read(self, node: Any) -> Any:
+        if node in self.vectors and not (isinstance(node, wl.Call) and node.head in self.fields):
+            return self.vector(node)
+        if node in self.matrices:
+            return self.matrix(node)
+        if isinstance(node, wl.Lst):
+            return tuple(self.read(a) for a in node.items)
+        if node == self.dim:
+            return wl.Num(str(self.size))
+        if not isinstance(node, wl.Call):
+            return node
+        h, args = _head_name(node), node.args
+        if h == "Subscript":
+            return node
+        if h == "Array" and len(args) == 2:
+            self.length(args[1])
+            return tuple(self.part(args[0], i + 1) for i in range(self.size))
+        if h == "Plus":
+            return self.added([self.read(a) for a in args])
+        if h == "Times":
+            values = [self.read(a) for a in args]
+            lists = [v for v in values if isinstance(v, tuple)]
+            if len(lists) > 1:
+                raise _NoFields()
+            rest = [v for v in values if not isinstance(v, tuple)]
+            return self.each(lambda v: self.times(*rest, v), lists[0]) if lists else self.times(*values)
+        if h == "Divide":
+            top, below = self.read(args[0]), self.read(args[1])
+            if isinstance(below, tuple):
+                raise _NoFields()
+            return self.each(lambda v: wl.Call(node.head, (v, below)), top)
+        if h == "Dot":
+            values = [self.read(a) for a in args]
+            out = values[0]
+            for v in values[1:]:
+                out = self.dotted(out, v)
+            return out
+        if h == "Grad" and len(args) == 2:
+            xs = self.point(args[1])
+            return self.each(lambda v: tuple(self.slope(v, x) for x in xs), self.read(args[0]))
+        if h == "Div" and len(args) == 2:
+            return self.divergence(self.read(args[0]), self.point(args[1]))
+        if h == "Laplacian" and len(args) == 2:
+            xs = self.point(args[1])
+            return self.each(lambda v: self.plus([self.slope(self.slope(v, x), x) for x in xs]), self.read(args[0]))
+        if h == "Curl" and len(args) == 2:
+            v, xs = self.read(args[0]), self.point(args[1])
+            if len(xs) != 3 or not isinstance(v, tuple) or len(v) != 3 or any(isinstance(c, tuple) for c in v):
+                raise _NoFields()
+            return tuple(self.plus([self.slope(v[k], xs[j]), self.times(wl.Num("-1"), self.slope(v[j], xs[k]))]) for j, k in ((1, 2), (2, 0), (0, 1)))
+        if h == "Cross" and len(args) == 2:
+            a, b = self.read(args[0]), self.read(args[1])
+            if not all(isinstance(v, tuple) and len(v) == 3 and not isinstance(v[0], tuple) for v in (a, b)):
+                raise _NoFields()
+            return tuple(self.plus([self.times(a[j], b[k]), self.times(wl.Num("-1"), a[k], b[j])]) for j, k in ((1, 2), (2, 0), (0, 1)))
+        if h == "Norm" and len(args) == 1:
+            v = self.read(args[0])
+            if not isinstance(v, tuple) or isinstance(v[0], tuple):
+                raise _NoFields()
+            squares = [wl.Call(wl.Sym("Power"), (wl.Call(wl.Sym("Abs"), (c,)), wl.Num("2"))) for c in v]
+            return wl.Call(wl.Sym("Sqrt"), (self.plus(squares),))
+        if h in ("Tr", "Transpose") and len(args) == 1:
+            m = self.read(args[0])
+            if not isinstance(m, tuple) or not isinstance(m[0], tuple):
+                raise _NoFields()
+            return self.plus([m[i][i] for i in range(len(m))]) if h == "Tr" else tuple(zip(*m))
+        if h == "IdentityMatrix" and len(args) == 1:
+            n = range(self.length(args[0]))
+            return tuple(tuple(wl.Num("1" if i == j else "0") for j in n) for i in n)
+        if h == "Part" and len(args) == 2 and isinstance(args[1], wl.Num) and args[1].raw.isdigit():
+            v = self.read(args[0])
+            if not isinstance(v, tuple) or not 1 <= int(args[1].raw) <= len(v):
+                raise _NoFields()
+            return v[int(args[1].raw) - 1]
+        if h == "D" and len(args) >= 2:
+            return self.each(lambda v: wl.Call(node.head, (v,) + args[1:]), self.read(args[0]))
+        if h in _BOUND_HEADS:
+            body = self.read(args[0])
+            return self.each(lambda v: wl.Call(node.head, (v,) + tuple(self.sized(a) for a in args[1:])), body)
+        if h == "Equal" and len(args) == 2:
+            pairs = self.pairs(args[0], args[1])
+            both = tuple(wl.Call(node.head, p) for p in pairs)
+            return both[0] if len(both) == 1 else wl.Call(wl.Sym("And"), both)
+        if h in wl.BUILTIN_FUNCS or h in _ALL_MAT_OP_HEADS:
+            values = [self.read(a) for a in args]
+            if any(isinstance(v, tuple) for v in values):
+                raise _NoFields()
+            return wl.Call(node.head, tuple(values))
+        # A function known only by name, with a component for each direction where it is a field of vectors.
+        inside = self.arguments(args)
+        if node.head in self.fields:
+            return tuple(wl.Call(self.part(node.head, i + 1), inside) for i in range(self.size))
+        return wl.Call(node.head, inside)
+
+    def pairs(self, left: Any, right: Any) -> List[Tuple[Any, Any]]:
+        """The components of two sides, one by one. A plain 0 opposite a vector is the zero vector."""
+        a, b = self.read(left), self.read(right)
+
+        def flat(v: Any) -> List[Any]:
+            return [x for part in v for x in flat(part)] if isinstance(v, tuple) else [v]
+
+        def shape(v: Any) -> Any:
+            return tuple(shape(x) for x in v) if isinstance(v, tuple) else None
+
+        zero = wl.Num("0")
+        if shape(a) != shape(b):
+            if a == zero:
+                a = self.each(lambda _: zero, b)
+            elif b == zero:
+                b = self.each(lambda _: zero, a)
+            else:
+                raise _NoFields()
+        return list(zip(flat(a), flat(b)))
+
+    # Which functions are fields of vectors.
+
+    def _unnamed(self, node: Any) -> bool:
+        if not isinstance(node, wl.Call) or _head_name(node) == "Subscript" or node in self.matrices or node in self.vectors:
+            return False
+        return isinstance(node.head, wl.Call) and _head_name(node.head) == "Subscript" or _head_name(node) not in wl.BUILTIN_FUNCS | _FIELD_HEADS | _ALL_MAT_OP_HEADS | {"", "Array", "Cross", "Norm"}
+
+    def _vectorish(self, node: Any) -> bool:
+        h = _head_name(node)
+        return isinstance(node, wl.Lst) or node in self.vectors or h in ("Grad", "Curl", "Array", "Cross") or self._unnamed(node) and node.head in self.fields \
+            or h in ("Plus", "Times", "Divide") and any(self._vectorish(a) for a in node.args) \
+            or h == "Dot" and self._matrixish(node.args[0]) and not self._matrixish(node.args[-1])
+
+    def _matrixish(self, node: Any) -> bool:
+        return node in self.matrices or _head_name(node) in ("Transpose", "IdentityMatrix") \
+            or _head_name(node) in ("Plus", "Times", "Divide", "Dot") and all(self._matrixish(a) for a in node.args if not isinstance(a, wl.Num))
+
+    def find_fields(self, asts: Sequence[Any]) -> None:
+        scalars: Set[Any] = set()
+        whole = [n for a in asts for n in _ast_walk(a)]
+        for n in whole:
+            h = _head_name(n)
+            if h == "Grad" and n.args and self._unnamed(n.args[0]):
+                scalars.add(n.args[0].head)
+            elif h in ("Log", "Exp", "Sqrt", "Power", "Less", "Greater", "LessEqual", "GreaterEqual"):
+                scalars |= {a.head for a in n.args if self._unnamed(a)}
+        scalars -= self.fields
+
+        def need(node: Any) -> None:
+            h = _head_name(node)
+            if self._unnamed(node):
+                if node.head not in scalars:
+                    self.fields.add(node.head)
+            elif h == "Plus":
+                for a in node.args:
+                    need(a)
+            elif h in ("Times", "Divide") and not self._vectorish(node):
+                inside = [a for a in (node.args if h == "Times" else node.args[:1]) if not isinstance(a, wl.Num)]
+                may = [a for a in inside if self._unnamed(a) and a.head not in scalars or _head_name(a) in ("Times", "Divide", "Plus")]
+                if len(may) == 1:
+                    need(may[0])
+
+        for _ in range(3):
+            for n in whole:
+                h = _head_name(n)
+                if h in ("Div", "Curl") and n.args:
+                    need(n.args[0])
+                elif h == "Dot":
+                    for a in n.args:
+                        if not self._matrixish(a):
+                            need(a)
+
+
+def _in_components(definitions: Sequence[str], assumptions: Sequence[str], steps: Sequence[Dict[str, Any]], deadline: float) -> Dict[int, Dict[str, Any]]:
+    """The answers for the steps with Grad, Div, Curl or Laplacian, checked component by component. Where the dimension is a letter they
+    are checked with 1, 2 and 3 in its place. Steps whose components can't be written out are left to the ordinary check."""
+    if not any(op + "[" in code for op in _FIELD_HEADS | {"Array"} for code in list(definitions) + [str(v) for s in steps for v in s.values()]):
+        return {}
+    try:
+        rules = [r for r in (wl.parse_rule_ast(c) for c in definitions) if r is not None and not wl.says_nothing(r)]
+        if any(r.index for r in rules) or wl.rules_are_circular(rules):
+            return {}
+    except wl.WLParseError:
+        return {}
+    given: List[Any] = []
+    lost = False
+    for code in assumptions:
+        try:
+            given.extend(_and_parts(wl.substitute_ast(wl.parse_wl(code), rules)))
+        except wl.WLParseError:
+            lost = True
+    vectors: Dict[Any, Any] = {}
+    matrices: Dict[Any, Any] = {}
+    for p in given:
+        if _head_name(p) == "Element" and len(p.args) == 2 and _head_name(p.args[1]) in ("Vectors", "Matrices") and p.args[1].args:
+            named = p.args[0].args if _head_name(p.args[0]) == "Alternatives" else p.args[0].items if isinstance(p.args[0], wl.Lst) else (p.args[0],)
+            for name in named:
+                (vectors if _head_name(p.args[1]) == "Vectors" else matrices)[name] = (p.args[1].args[0], wl.Sym("Reals") in p.args[1].args[1:])
+    out: Dict[int, Dict[str, Any]] = {}
+    for index, st in enumerate(steps):
+        if st.get("tolerance") is not None or time.monotonic() > deadline:
+            continue
+        try:
+            share = (deadline - time.monotonic()) / (len(steps) - index)
+            answer = _one_in_components(st, rules, given, lost, vectors, matrices, time.monotonic() + share)
+        except (_NoFields, wl.WLParseError):
+            continue
+        if answer is not None:
+            out[index] = answer
+    return out
+
+
+def _one_in_components(st: Dict[str, Any], rules: Sequence[wl.Rule], given: Sequence[Any], lost: bool, vectors: Dict[Any, Any],
+                       matrices: Dict[Any, Any], deadline: float) -> Optional[Dict[str, Any]]:
+    raw = [wl.parse_wl(st[k]) for k in ("left", "right") if st.get(k)]
+    if st.get("claim"):
+        claim = wl.parse_wl(st["claim"])
+        if _head_name(claim) != "Equal" or len(claim.args) != 2 or raw:
+            return None
+        raw = list(claim.args)
+    if len(raw) != 2:
+        return None
+    sides = [wl.substitute_ast(a, rules) for a in raw]
+    told = [p for e in st.get("equations") or [] for p in _and_parts(wl.substitute_ast(wl.parse_wl(e), rules))]
+    if not any(_ast_has_head(a, _FIELD_HEADS | {"Array"}) for a in sides):
+        return None
+    given = list(given) + told
+    spaces = {n if _head_name(n) == "Array" else n.args[1] for a in sides + given for n in _ast_walk(a)
+              if _head_name(n) in _FIELD_HEADS | {"Array"} and len(n.args) == 2}
+    dims = set()
+    for space in spaces:
+        if isinstance(space, wl.Lst):
+            dims.add(wl.Num(str(len(space.items))))
+        elif _head_name(space) == "Array" and len(space.args) == 2:
+            dims.add(space.args[1])
+        elif space in vectors:
+            dims.add(vectors[space][0])
+        else:
+            return None
+    if len(dims) != 1:
+        return None
+    dim = dims.pop()
+    free = isinstance(dim, wl.Sym)
+    if not free and not (isinstance(dim, wl.Num) and dim.raw in ("1", "2", "3", "4")):
+        return None
+    only_dim = [p for p in given if free and _head_name(p) != "Element" and _names_of(p) == {dim.name}]
+
+    def fits(k: int) -> bool:
+        probe = wl.WLContext()
+        for p in only_dim:
+            try:
+                if probe.to_sympy(wl._replace_ast(p, {dim.name: wl.Num(str(k))})) in (sp.false, False):
+                    return False
+            except Exception:
+                return False
+        return True
+
+    curl = any(_ast_has_head(a, {"Curl", "Cross"}) for a in sides + given)
+    sizes = [k for k in ((3,) if curl else (1, 2, 3)) if fits(k)] if free else [int(dim.raw)]
+    # A curl needs three dimensions, and an assumption can leave no other size: then these are all there are.
+    whole = not free or curl or not any(fits(k) for k in range(4, 13))
+    if not sizes:
+        return None
+
+    answers: List[Tuple[int, List[Dict[str, Any]]]] = []
+    for n, k in enumerate(sizes):
+        at = _Fields(dim, k, vectors, matrices, given)
+        at.find_fields(sides + given)
+        pairs = at.pairs(*sides)
+        facts: List[Any] = []
+        unread = lost
+        for p in given:
+            if p in only_dim or _head_name(p) in _MAT_PRED_MAP:
+                continue
+            if _head_name(p) == "Element" and len(p.args) == 2:
+                kind = p.args[1]
+                # A class of functions, as in "p is smooth", is taken for granted.
+                if p.args[0] == dim or isinstance(kind, wl.Call):
+                    continue
+            try:
+                facts.extend(_and_parts(at.read(p)))
+            except _NoFields:
+                unread = True
+        facts += [wl.Call(wl.Sym("Element"), (x, wl.Sym("Reals"))) for x in sorted(at.real, key=str)]
+        share = time.monotonic() + max(0.5, deadline - time.monotonic()) / (len(sizes) - n)
+        got = _run_single_pass([], facts, [{"left": a, "right": b} for a, b in pairs], share)
+        for a in got:
+            if a["tag"] == "SAME_TEXT" and raw[0] != raw[1]:
+                a["tag"] = "VERIFIED"
+        if unread or at.dropped:
+            for a in got:
+                if a["tag"] in _FAILING:
+                    a["tag"] = "INCONCLUSIVE"
+        answers.append((k, got))
+        if any(a["tag"] in _FAILING for a in got):
+            break
+
+    passing = ("VERIFIED", "BY_DEFINITION", "BY_ASSUMPTION", "NUMERIC_OK")
+    every = [(k, a) for k, got in answers for a in got]
+    open_ones = [(k, a) for k, a in every if a["tag"] not in passing]
+    if open_ones:
+        order = ("COUNTEREXAMPLE", "FALSE", "FAILS_AT", "NOT_FOR_ALL")
+        k, best = min(open_ones, key=lambda e: order.index(e[1]["tag"]) if e[1]["tag"] in order else len(order))
+    else:
+        k, best = next((e for e in every if e[1]["tag"] == "NUMERIC_OK"), None) or next((e for e in every if e[1]["tag"] == "VERIFIED"), every[-1])
+        if sides[0] == sides[1] and raw[0] != raw[1]:
+            best = {**best, "tag": "BY_DEFINITION"}
+    probe = wl.WLContext()
+    return {**best, "dimension": 0 if whole else k, "dimensionTeX": probe.format_latex(probe.to_sympy(dim)),
+            "dimensions": [] if whole or open_ones else sizes}
+
+
+class _NoMotion(Exception):
+    """The slope of a matrix that depends on time can't be written out here."""
+
+
+class _Motion:
+    """Matrices known as functions, as rho[t], in place of which plain names stand here. D is worked out by the rules for products,
+    traces and transposes, with rho' a further matrix, or what an equation of motion among the facts says it is."""
+
+    KEPT = {"HermitianMatrixQ", "AntihermitianMatrixQ", "SymmetricMatrixQ", "AntisymmetricMatrixQ", "DiagonalMatrixQ"}
+
+    def __init__(self, declared: Dict[Any, Any], given: Sequence[Any]):
+        self.declared = declared  # The heads of the matrix functions, with the set that each was said to be in.
+        self.named: Dict[Any, Tuple[Any, Tuple[Any, ...], int]] = {}  # Each name used here: the function, its arguments, how often it was differentiated.
+        self.laws: Dict[Tuple[Any, Any], Any] = {}
+        self.given = [p for p in given if not self.law(p)]
+
+    def is_matrix(self, node: Any) -> bool:
+        return isinstance(node, wl.Call) and node.head in self.declared
+
+    def law(self, p: Any) -> bool:
+        """True for D[rho[t], t] == ..., which then says what rho' is."""
+        if _head_name(p) != "Equal" or len(p.args) != 2:
+            return False
+        for a, b in (p.args, p.args[::-1]):
+            a = self.primed(a)
+            if _head_name(a) == "D" and len(a.args) == 2 and self.is_matrix(a.args[0]) and a.args[0].args == (a.args[1],) \
+                    and isinstance(a.args[1], wl.Sym) and not _ast_has_head(b, {"D", "Derivative"}) and (a.args[0].head, a.args[1]) not in self.laws:
+                self.laws[a.args[0].head, a.args[1]] = b
+                return True
+        return False
+
+    @staticmethod
+    def primed(node: Any) -> Any:
+        """rho'[t] as D[rho[t], t]."""
+        if isinstance(node, wl.Call) and isinstance(node.head, wl.Call) and isinstance(node.head.head, wl.Call) and _head_name(node.head.head) == "Derivative" \
+                and node.head.head.args == (wl.Num("1"),) and len(node.args) == 1 and isinstance(node.args[0], wl.Sym):
+            return wl.Call(wl.Sym("D"), (wl.Call(node.head.args[0], node.args), node.args[0]))
+        return node
+
+    def name(self, node: Any, order: int = 0) -> Any:
+        head, more = node.head, ()
+        same = sorted({args for _, (h, args, _) in self.named.items() if h == head} | {node.args}, key=lambda a: a != node.args)
+        for known, what in self.named.items():
+            if what == (head, node.args, order):
+                return known
+        # Values at two times are two matrices.
+        mark = "" if len(same) == 1 else "at" + str(len(same))
+        base = head.args[0] if isinstance(head, wl.Call) else head
+        if not isinstance(base, wl.Sym):
+            raise _NoMotion()
+        base = wl.Sym(base.name + mark + "prime" * order)
+        out = wl.Call(head.head, (base,) + head.args[1:]) if isinstance(head, wl.Call) else base
+        self.named[out] = (head, node.args, order)
+        return out
+
+    def read(self, node: Any) -> Any:
+        node = self.primed(node)
+        if self.is_matrix(node):
+            return self.name(node)
+        if isinstance(node, wl.Lst):
+            return wl.Lst(tuple(self.read(a) for a in node.items))
+        if not isinstance(node, wl.Call):
+            return node
+        h = _head_name(node)
+        if h == "Subscript":
+            return node
+        if h in _BOUND_HEADS or h in _NC_HEADS or h in ("Function", "Derivative", "Apply"):
+            if self.mentions(node):
+                raise _NoMotion()
+            return node
+        if h == "D" and self.of_matrices(node):
+            out = node.args[0]
+            for spec in node.args[1:]:
+                t, times = (spec.items[0], spec.items[1]) if isinstance(spec, wl.Lst) and len(spec.items) == 2 else (spec, wl.Num("1"))
+                if not isinstance(t, wl.Sym) or not isinstance(times, wl.Num) or times.raw not in ("1", "2", "3"):
+                    raise _NoMotion()
+                for _ in range(int(times.raw)):
+                    out = self.slope(out, t)
+            return self.read(out)
+        return wl.Call(node.head if isinstance(node.head, wl.Sym) else self.read(node.head), tuple(self.read(a) for a in node.args))
+
+    def mentions(self, node: Any) -> bool:
+        return any(self.is_matrix(n) or n in self.declared or n in self.named for n in _ast_walk(node))
+
+    def of_matrices(self, node: Any) -> bool:
+        return self.mentions(node.args[0]) or _ast_has_head(node.args[0], _MAT_HEADS)
+
+    def moves(self, node: Any, t: Any) -> bool:
+        return any(n == t or n in self.named and t in self.named[n][1] for n in _ast_walk(node))
+
+    def slope(self, node: Any, t: Any) -> Any:
+        """D[node, t] with the matrices still written as functions."""
+        node = self.primed(node)
+        times, dot = wl.Sym("Times"), wl.Sym("Dot")
+        zero = wl.Num("0")
+        if not self.moves(node, t):
+            return zero
+        if self.is_matrix(node) or node in self.named:
+            head, args, order = self.named.get(node) or (node.head, node.args, 0)
+            if args != (t,):
+                raise _NoMotion()
+            return self.laws.get((head, t)) if order == 0 and (head, t) in self.laws else self.name(wl.Call(head, args), order + 1)
+        if not self.mentions(node) and not _ast_has_head(node, _MAT_HEADS):
+            return wl.Call(wl.Sym("D"), (node, t))
+        if not isinstance(node, wl.Call):
+            raise _NoMotion()
+        h, args = _head_name(node), node.args
+
+        def product(head: Any) -> Any:
+            terms = []
+            for i, a in enumerate(args):
+                s = self.slope(a, t)
+                if s != zero:
+                    terms.append(wl.Call(head, args[:i] + (s,) + args[i + 1:]))
+            return _Fields.plus(terms) if terms else zero
+
+        if h == "Plus":
+            terms = [s for s in (self.slope(a, t) for a in args) if s != zero]
+            return _Fields.plus(terms) if terms else zero
+        if h == "Times":
+            return product(times)
+        if h == "Dot":
+            return product(dot)
+        if h == "KroneckerProduct":
+            return product(node.head)
+        if h == "Divide" and not self.moves(args[1], t):
+            return wl.Call(node.head, (self.slope(args[0], t), args[1]))
+        if h in ("Tr", "Transpose", "ConjugateTranspose", "Conjugate", "Re", "Im") and len(args) == 1:
+            return wl.Call(node.head, (self.slope(args[0], t),))
+        if h == "MatrixPower" and len(args) == 2 and isinstance(args[1], wl.Num) and args[1].raw.isdigit() and 1 <= int(args[1].raw) <= 6:
+            return self.slope(wl.Call(dot, (args[0],) * int(args[1].raw)), t) if args[1].raw != "1" else self.slope(args[0], t)
+        if h == "Inverse" and len(args) == 1:
+            return wl.Call(times, (wl.Num("-1"), wl.Call(dot, (node, self.slope(args[0], t), node))))
+        if h == "MatrixExp" and len(args) == 1:
+            # A number that depends on t times one fixed matrix, which its exponential commutes with.
+            factors, todo = [], [args[0]]
+            while todo:
+                a = todo.pop(0)
+                if _head_name(a) == "Times":
+                    todo = list(a.args) + todo
+                elif _head_name(a) == "Divide":
+                    todo = [a.args[0]] + todo
+                    factors.append(wl.Call(a.head, (wl.Num("1"), a.args[1])))
+                else:
+                    factors.append(a)
+            if factors.count(t) == 1 and not any(self.moves(a, t) for a in factors if a != t):
+                rest = tuple(a for a in factors if a != t)
+                return wl.Call(dot, (rest[0] if len(rest) == 1 else wl.Call(times, rest), node))
+        if h == "Power" and len(args) == 2 and not self.moves(args[1], t):
+            less = wl.Call(wl.Sym("Plus"), (args[1], wl.Num("-1")))
+            return wl.Call(times, (args[1], wl.Call(node.head, (args[0], less)), self.slope(args[0], t)))
+        raise _NoMotion()
+
+    def facts(self) -> Tuple[List[Any], bool]:
+        """What is said, of these names. True where the slopes are limited by more than could be carried over."""
+        out: List[Any] = []
+        short = False
+        plain = [p for p in self.given if self.mentions(p)]
+        for p in self.given:
+            if p not in plain:
+                out.append(p)
+        slopes = any(order for _, _, order in self.named.values())
+        for p in plain:
+            h = _head_name(p)
+            about = p.args[0] if isinstance(p, wl.Call) and p.args else None
+            if h == "Element" and len(p.args) == 2:
+                continue
+            if h in _MAT_PRED_MAP and self.is_matrix(about) and len(about.args) == 1 and isinstance(about.args[0], wl.Sym):
+                # Said of every time.
+                kept = h if h in self.KEPT else "HermitianMatrixQ" if h.startswith("Positive") else None
+                for name, (head, args, order) in list(self.named.items()):
+                    if head == about.head and order == 0:
+                        out.append(wl.Call(p.head, (name,)))
+                    elif head == about.head and kept:
+                        out.append(wl.Call(wl.Sym(kept), (name,)))
+                law = self.laws.get((about.head, about.args[0]))
+                if law is not None and kept:
+                    out.append(wl.Call(wl.Sym(kept), (self.read(law),)))
+                short = short or kept is None or h not in self.KEPT and slopes
+                continue
+            if h == "Equal" and len(p.args) == 2 and _head_name(about) == "Tr" and self.is_matrix(about.args[0]) and isinstance(p.args[1], wl.Num):
+                inner = about.args[0]
+                for name, (head, args, order) in list(self.named.items()):
+                    if head == inner.head:
+                        out.append(wl.Call(p.head, (wl.Call(about.head, (name,)), p.args[1] if order == 0 else wl.Num("0"))))
+                for (head, t), law in self.laws.items():
+                    if head == inner.head:
+                        out.append(wl.Call(p.head, (wl.Call(about.head, (self.read(law),)), wl.Num("0"))))
+                continue
+            # A little movement never breaks Det[A[t]] != 0, so it does not limit the slopes.
+            short = short or h not in ("Unequal", "Greater", "Less") and (slopes or bool(self.laws))
+            out.append(self.read(p))
+        for name, (head, args, order) in self.named.items():
+            out.append(wl.Call(wl.Sym("Element"), (name, self.declared[head])))
+        return out, short
+
+
+def _in_motion(definitions: Sequence[str], assumptions: Sequence[str], steps: Sequence[Dict[str, Any]], deadline: float) -> Dict[int, Dict[str, Any]]:
+    """The answers for the steps about matrices that are functions, as rho[t]. The others are left to the ordinary check."""
+    if not any(re.search(r"Matrices\[", code) for code in assumptions):
+        return {}
+    given: List[Any] = []
+    lost = False
+    try:
+        rules = [r for r in (wl.parse_rule_ast(c) for c in definitions) if r is not None and not wl.says_nothing(r)]
+        if any(r.index for r in rules) or wl.rules_are_circular(rules):
+            return {}
+    except wl.WLParseError:
+        return {}
+    for code in assumptions:
+        try:
+            given.extend(_and_parts(wl.substitute_ast(wl.parse_wl(code), rules)))
+        except wl.WLParseError:
+            lost = True
+    declared: Dict[Any, Any] = {}
+    for p in given:
+        if _head_name(p) == "Element" and len(p.args) == 2 and _head_name(p.args[1]) == "Matrices":
+            for name in p.args[0].args if _head_name(p.args[0]) == "Alternatives" else (p.args[0],):
+                if isinstance(name, wl.Call) and _head_name(name) != "Subscript" and _head_name(name) not in wl.BUILTIN_FUNCS:
+                    declared[name.head] = p.args[1]
+    out: Dict[int, Dict[str, Any]] = {}
+    for index, st in enumerate(steps):
+        if st.get("tolerance") is not None or time.monotonic() > deadline or not (st.get("left") and st.get("right")):
+            continue
+        try:
+            raw = [wl.parse_wl(st[k]) for k in ("left", "right")]
+            told = [p for e in st.get("equations") or [] for p in _and_parts(wl.substitute_ast(wl.parse_wl(e), rules))]
+            motion = _Motion(declared, given + told)
+            sides = [wl.substitute_ast(a, rules) for a in raw]
+            if not any(motion.mentions(a) or any(_head_name(n) == "D" and motion.of_matrices(n) for n in _ast_walk(a)) for a in sides):
+                continue
+            left, right = [motion.read(a) for a in sides]
+            facts, short = motion.facts()
+        except (_NoMotion, wl.WLParseError):
+            continue
+        share = time.monotonic() + max(0.5, (deadline - time.monotonic()) / (len(steps) - index))
+        answer = _run_single_pass([], facts, [{"left": left, "right": right}], share)[0]
+        if answer["tag"] == "SAME_TEXT":
+            answer["tag"] = "VERIFIED" if sides[0] != sides[1] else "BY_DEFINITION" if raw[0] != raw[1] else "SAME_TEXT"
+        if answer["tag"] in _FAILING and (short or lost):
+            answer = {k: v for k, v in answer.items() if k not in ("at", "leftValue", "rightValue", "relation", "factor", "factorTeX")}
+            answer["tag"] = "INCONCLUSIVE"
+        if answer.get("at"):
+            probe = wl.WLContext()
+            for name, (head, args, order) in motion.named.items():
+                as_shown = probe.format_display(probe.to_sympy(head)) + "'" * order + "(" + ", ".join(probe.format_display(probe.to_sympy(a)) for a in args) + ")"
+                plain = _ident_display_name(probe.get_subscript_symbol(name).name if isinstance(name, wl.Call) else name.name)
+                answer["at"] = re.sub(r"(^|, )" + re.escape(plain) + " = ", lambda m, new=as_shown: m.group(1) + new + " = ", answer["at"])
+        out[index] = answer
+    return out
+
+
+# === Averages ===
+
+_AVERAGE_HEADS: Set[str] = {"Expectation", "Variance", "StandardDeviation", "Covariance", "Probability"}
+_SAID_HEADS: Set[str] = {"Independent", "RandomQuantity", "Distributed"}
+
+
+class _NoAverage(Exception):
+    """An average can't be worked out here. The message, if any, says why."""
+
+
+def _call(name: str, *args: Any) -> Any:
+    return wl.Call(wl.Sym(name), tuple(args))
+
+
+def _swapped(node: Any, table: Dict[Any, Any]) -> Any:
+    """An AST with whole parts replaced, the outermost first."""
+    if node in table:
+        return table[node]
+    if isinstance(node, wl.Call):
+        return wl.Call(_swapped(node.head, table), tuple(_swapped(a, table) for a in node.args))
+    return wl.Lst(tuple(_swapped(a, table) for a in node.items)) if isinstance(node, wl.Lst) else node
+
+
+def _is_name(node: Any) -> bool:
+    return isinstance(node, wl.Sym) and node.name not in wl.BUILTIN_FUNCS and node.name not in wl.DOMAIN_NAMES or _head_name(node) in ("Subscript", "OverHat", "OverBar", "OverTilde", "Superscript")
+
+
+def _names_in(node: Any) -> Set[Any]:
+    """The quantities in an AST, a name with an index as a whole, and no heads of functions."""
+    if _is_name(node):
+        return {node}
+    if isinstance(node, wl.Call):
+        return {n for a in node.args for n in _names_in(a)} | (_names_in(node.head) if isinstance(node.head, wl.Call) and _head_name(node.head) != "Subscript" else set())
+    return {n for a in node.items for n in _names_in(a)} if isinstance(node, wl.Lst) else set()
+
+
+def _is_unnamed_call(node: Any) -> bool:
+    """f[x], where f is known only by name."""
+    if not isinstance(node, wl.Call) or _is_name(node):
+        return False
+    if isinstance(node.head, wl.Call):
+        return _head_name(node.head) == "Subscript"
+    # \[Pi][w] is a density that the paper calls pi.
+    return node.head.name == "Pi" or node.head.name not in wl.BUILTIN_FUNCS | _AVERAGE_HEADS | _SAID_HEADS | _FIELD_HEADS | {"Alternatives", "Boole", "Conditioned", "ForAll"} if isinstance(node.head, wl.Sym) else False
+
+
+def _same_calls(calls: Iterable[Any]) -> Tuple[Dict[Any, Any], bool]:
+    """One form for the calls of a function with equal arguments, as f[(x + 1)^2] and f[x^2 + 2 x + 1], and whether any others may be equal."""
+    groups: Dict[Any, List[Any]] = {}
+    for n in dict.fromkeys(calls):
+        groups.setdefault((n.head, len(n.args)) if isinstance(n, wl.Call) else n, []).append(n)
+    table: Dict[Any, Any] = {}
+    sure = True
+    for (_, group) in groups.items():
+        if len(group) < 2 or _head_name(group[0]) == "D":
+            continue
+        names = sorted({x for n in group for a in n.args for x in _names_in(a)}, key=str)
+        values = {x: wl.Num(str(1.1 + ((k * 0.6180339887) % 1))) for k, x in enumerate(names)}
+        seen: List[Tuple[List[complex], Any]] = []
+        for n in group:
+            if all(_is_name(a) or isinstance(a, wl.Str) or _head_name(a) in ("Alternatives", "Conditioned") for a in n.args):
+                continue
+            try:
+                at = [complex(wl.WLContext().to_sympy(_swapped(a, values)).evalf()) for a in n.args]
+            except Exception:
+                sure = False
+                continue
+            same = next((m for old, m in seen if all(abs(a - b) < 1e-9 * (1 + abs(a)) for a, b in zip(at, old))), None)
+            if same is not None:
+                table[n] = same
+            else:
+                seen.append((at, n))
+    return table, sure
+
+
+def _total(terms: Sequence[Any]) -> Any:
+    return wl.Num("0") if not terms else terms[0] if len(terms) == 1 else _call("Plus", *terms)
+
+
+def _product(factors: Sequence[Any]) -> Any:
+    return wl.Num("1") if not factors else factors[0] if len(factors) == 1 else _call("Times", *factors)
+
+
+_MINUS = wl.Num("-1")
+_ONE, _ZERO = wl.Num("1"), wl.Num("0")
+
+
+class _Averages:
+    """Averages over what is said to be random. By linearity, and by independence exactly as it is stated, both sides are brought to
+    averages that can't be taken further, and each of those counts as one more unknown: what holds then is proved. What doesn't is tried
+    with a handful of outcomes, in place of every random quantity, that have fixed probabilities.
+
+    With RandomQuantity[x, q[x]] an average is an integral over the density q, and integrals over x are treated alike."""
+
+    LINEAR = {"Dot", "KroneckerProduct", "Tr", "Transpose", "ConjugateTranspose", "Conjugate", "Times", "Plus"}
+
+    def __init__(self, asts: Sequence[Any], given: Sequence[Any]):
+        self.asts = [self.plain(a) for a in asts]
+        self.given = [self.plain(p) for p in given]
+        self.shapes: Dict[Any, Tuple[Any, Any]] = {}
+        self.sets: Dict[Any, Any] = {}
+        for p in self.given:
+            if _head_name(p) == "Element" and len(p.args) == 2 and _head_name(p.args[1]) in ("Matrices", "Vectors") and p.args[1].args:
+                size = p.args[1].args[0]
+                shape = tuple(size.items) if isinstance(size, wl.Lst) else (size, _ONE)
+                if len(shape) != 2:
+                    raise _NoAverage()
+                for n in p.args[0].args if _head_name(p.args[0]) == "Alternatives" else (p.args[0],):
+                    self.shapes[n], self.sets[n] = shape, p.args[1]
+        # A matrix has the size of its mean, though not its field.
+        for p in self.given:
+            if _head_name(p) == "Equal" and len(p.args) == 2:
+                for a, b in (p.args, p.args[::-1]):
+                    if _head_name(a) == "Expectation" and _is_name(a.args[0]) and _is_name(b):
+                        for one, other in ((a.args[0], b), (b, a.args[0])):
+                            if one in self.shapes and other not in self.shapes:
+                                self.shapes[other] = self.shapes[one]
+                                self.sets[other] = wl.Call(self.sets[one].head, (self.sets[one].args[0], wl.Sym("Complexes")))
+        self.find_random()
+        self.means: Dict[Any, Any] = {}
+        self.mean_facts: List[Any] = []
+        self.apart: List[List[Set[Any]]] = self.entries
+        self.probe = wl.WLContext()
+        self.atoms: Dict[Any, Any] = {}
+
+    def plain(self, node: Any) -> Any:
+        """Variances, covariances and probabilities as averages."""
+        if isinstance(node, wl.Lst):
+            return wl.Lst(tuple(self.plain(a) for a in node.items))
+        if not isinstance(node, wl.Call):
+            return node
+        h = _head_name(node)
+        args = tuple(self.plain(a) for a in node.args)
+        if h in _AVERAGE_HEADS and any("Distribution" in _head_name(a) for a in args) or h == "Distributed" or h == "Expectation" and len(args) != 1:
+            raise _NoAverage("Averages over a named distribution can only be checked with Wolfram, not with SymPy.")
+
+        def off(x: Any) -> Any:
+            return _call("Plus", x, _call("Times", _MINUS, _call("Expectation", x)))
+
+        if h == "Variance" and len(args) == 1:
+            return _call("Expectation", _call("Power", off(args[0]), wl.Num("2")))
+        if h == "StandardDeviation" and len(args) == 1:
+            return _call("Sqrt", _call("Expectation", _call("Power", off(args[0]), wl.Num("2"))))
+        if h == "Covariance" and len(args) == 2:
+            return _call("Expectation", _call("Times", off(args[0]), off(args[1])))
+        if h == "Probability" and len(args) == 1:
+            if _head_name(args[0]) == "Conditioned" and len(args[0].args) == 2:
+                a, b = args[0].args
+                return _call("Divide", _call("Expectation", _call("Boole", _call("And", a, b))), _call("Expectation", _call("Boole", b)))
+            return _call("Expectation", _call("Boole", args[0]))
+        if h in _AVERAGE_HEADS and h != "Expectation":
+            raise _NoAverage()
+        return wl.Call(self.plain(node.head) if isinstance(node.head, wl.Call) else node.head, args)
+
+    # What is random.
+
+    def find_random(self) -> None:
+        self.density: Optional[Tuple[Any, Any]] = None
+        said: List[Any] = []
+        groups: List[List[Any]] = []
+        for p in self.given:
+            for n in _ast_walk(p):
+                if _head_name(n) == "RandomQuantity" and len(n.args) == 2 and _is_name(n.args[0]) and not _is_name(n.args[1]) and n.args[0] in _names_in(n.args[1]):
+                    if self.density is not None and self.density != n.args:
+                        raise _NoAverage()
+                    self.density = n.args
+                    said.append(n.args[0])
+                elif _head_name(n) in ("RandomQuantity", "Independent"):
+                    flat = [list(a.items) if isinstance(a, wl.Lst) else [a] for a in n.args]
+                    said.extend(x for g in flat for x in g)
+                    if _head_name(n) == "Independent":
+                        groups.append(flat)
+        bodies = [n.args[0] for a in self.asts for n in _ast_walk(a) if _head_name(n) == "Expectation"]
+        bodies_said = [n.args[0] for a in self.given for n in _ast_walk(a) if _head_name(n) == "Expectation"]
+        # Random is what is said to be so, and what an average is taken of when it stands there alone. Everything else is fixed.
+        self.random: Set[Any] = {x for x in said if _is_name(x)} | {b for b in bodies + bodies_said if _is_name(b)}
+        sizes = {n for s in self.shapes.values() for d in s for n in _names_in(d)}
+        for x in said:
+            if not _is_name(x) and not self.moves(x):
+                self.random |= _names_in(x) - sizes
+        for b in bodies:
+            if not self.moves(b):
+                names = _names_in(b) - sizes
+                if len(names) != 1:
+                    raise _NoAverage("NOTHING_RANDOM")
+                self.random |= names
+        # What a fact says is worked out from random quantities is random too.
+        for _ in range(4):
+            for p in self.given:
+                if _head_name(p) == "Equal" and not _ast_has_head(p, {"Expectation"}) and any(self.moves(a) for a in p.args):
+                    self.random |= {a for a in p.args if _is_name(a)}
+        # x_i under a sum over i stands for many quantities.
+        for a in self.asts + self.given:
+            if _head_name(a) != "ForAll" and wl._bound_in(a) & {letter for x in self.random if not isinstance(x, wl.Sym) for letter in wl._letters(x)}:
+                raise _NoAverage()
+        self.entries: List[List[Set[Any]]] = []
+        for flat in groups:
+            entry = [s for s in ({n for x in g for n in _names_in(x) & self.random} for g in flat) if s]
+            if len(entry) > 1 and sum(map(len, entry)) == len(set().union(*entry)):
+                self.entries.append(entry)
+        if self.density is not None and len({x for a in self.asts for x in self.moving(a)} - {self.density[0]}) > 0:
+            raise _NoAverage()
+
+    def moving(self, node: Any) -> Set[Any]:
+        return _names_in(node) & self.random
+
+    def moves(self, node: Any) -> bool:
+        return bool(self.moving(node))
+
+    def shape(self, node: Any) -> Optional[Tuple[Any, Any]]:
+        """Rows and columns, or None for a number."""
+        if node in self.shapes:
+            return self.shapes[node]
+        h = _head_name(node)
+        if not h or _is_name(node):
+            return None
+        args = node.args
+        if h in ("Transpose", "ConjugateTranspose", "PseudoInverse") and args:
+            s = self.shape(args[0])
+            return None if s is None else (s[1], s[0])
+        if h in ("Expectation", "Inverse", "MatrixExp", "MatrixLog", "MatrixPower", "Conjugate", "Divide", "Re", "Im", "D") and args:
+            return self.shape(args[0])
+        if h == "IdentityMatrix":
+            return (args[0], args[0])
+        if h in ("Plus", "Times"):
+            return next((s for s in map(self.shape, args) if s is not None), None)
+        if h == "Dot":
+            parts = [self.shape(a) for a in args]
+            if None in parts:
+                raise _NoAverage()
+            first = (_ONE, parts[0][0]) if parts[0][1] == _ONE and parts[0][0] != _ONE and len(parts) > 1 and parts[1][0] == parts[0][0] else parts[0]
+            if first[0] == _ONE and parts[-1][1] == _ONE:
+                return None
+            return (parts[-1][1], _ONE) if first[0] == _ONE else (first[0], parts[-1][1])
+        if h == "KroneckerProduct" and len(args) == 2:
+            a, b = self.shape(args[0]), self.shape(args[1])
+            if a is None or b is None:
+                raise _NoAverage()
+            return (_call("Times", a[0], b[0]), _call("Times", a[1], b[1]))
+        return None
+
+    # Sums of products.
+
+    def terms(self, node: Any) -> List[Tuple[Tuple[Any, ...], Any]]:
+        """A sum of terms, each some numbers and at most one matrix."""
+        h = _head_name(node)
+        matrix = self.shape(node) is not None
+        alone = [((), node)] if matrix else [((node,), None)]
+        if not self.moves(node) or _is_name(node):
+            return alone
+
+        def crossed(lists: Sequence[Any], build: Any) -> List[Tuple[Tuple[Any, ...], Any]]:
+            if math.prod(map(len, lists)) > 300:
+                raise _NoAverage()
+            out = []
+            for choice in itertools.product(*lists):
+                parts = [m for _, m in choice if m is not None]
+                out.append((tuple(f for fs, _ in choice for f in fs), build(parts)))
+            return out
+
+        def at_most_one(parts: List[Any]) -> Any:
+            if len(parts) > 1:
+                raise _NoAverage()
+            return parts[0] if parts else None
+
+        args = node.args if isinstance(node, wl.Call) else ()
+        if h == "Plus":
+            return [t for a in args for t in self.terms(a)]
+        if h == "Times":
+            return crossed([self.terms(a) for a in args], at_most_one)
+        if h == "Divide":
+            return [(fs + (_call("Power", args[1], _MINUS),), m) for fs, m in self.terms(args[0])]
+        if h == "Power" and not matrix and isinstance(args[1], wl.Num) and args[1].raw in ("2", "3", "4", "5", "6"):
+            return crossed([self.terms(args[0])] * int(args[1].raw), at_most_one)
+        exponent = args[0] if h == "Exp" else args[1] if h == "Power" and args[0] == wl.Sym("E") else None
+        if exponent is not None and _head_name(exponent) == "Plus":
+            return [(tuple(_call("Exp", a) for a in exponent.args), None)]
+        if h == "Log" and len(args) == 1:
+            parts = self.log_parts(args[0])
+            if parts is not None:
+                return [((f,) if sign > 0 else (_MINUS, f), None) for sign, f in parts]
+        if h == "MatrixPower" and isinstance(args[1], wl.Num) and args[1].raw in ("2", "3", "4", "5", "6"):
+            return self.terms(_call("Dot", *[args[0]] * int(args[1].raw)))
+        if h == "Dot":
+            def joined(parts: List[Any]) -> Any:
+                flat = [f for p in parts for f in (p.args if _head_name(p) == "Dot" else (p,))]
+                return flat[0] if len(flat) == 1 else _call("Dot", *flat)
+            out = crossed([self.terms(a) for a in args], joined)
+            return out if matrix else [(fs + (m,), None) for fs, m in out]
+        if h == "KroneckerProduct":
+            return crossed([self.terms(a) for a in args], lambda parts: _call("KroneckerProduct", *parts))
+        if h == "Tr":
+            return [(fs + (_call("Tr", m),), None) for fs, m in self.terms(args[0])]
+        if h == "Transpose":
+            return [(fs, _call(h, m)) for fs, m in self.terms(args[0])]
+        if h in ("ConjugateTranspose", "Conjugate"):
+            return [(tuple(_call("Conjugate", f) for f in fs), None if m is None else _call(h, m)) for fs, m in self.terms(args[0])]
+        return alone
+
+    def log_parts(self, node: Any) -> Optional[List[Tuple[int, Any]]]:
+        """Log of a product of positive quantities as a sum of logarithms."""
+        out: List[Tuple[int, Any]] = []
+
+        def walk(n: Any, sign: int) -> bool:
+            h = _head_name(n)
+            if h == "Times":
+                return all(walk(a, sign) for a in n.args)
+            if h == "Divide":
+                return walk(n.args[0], sign) and walk(n.args[1], -sign)
+            if h == "Power" and isinstance(n.args[1], wl.Num) and n.args[1].raw == "-1":
+                return walk(n.args[0], -sign)
+            if n in self.positive or isinstance(n, wl.Num) and not n.raw.startswith("-") and float(n.raw) > 0:
+                out.append((sign, _call("Log", n)))
+                return True
+            return False
+
+        return out if walk(node, 1) and len(out) > 1 else None
+
+    # Averages that go no further.
+
+    def separate(self, one: Any, others: Set[Any]) -> bool:
+        """Whether one random quantity is independent of all the others together."""
+        for entry in self.apart:
+            mine = next((g for g in entry if one in g), None)
+            if mine is not None and others <= set().union(*entry) - mine:
+                return True
+        return not others
+
+    def once(self, node: Any, x: Any) -> int:
+        """How often x occurs, counting 2 where the average can't be taken inside."""
+        if node == x:
+            return 1
+        if not isinstance(node, (wl.Call, wl.Lst)) or x not in _names_in(node):
+            return 0
+        if _head_name(node) not in self.LINEAR:
+            return 2
+        return sum(self.once(a, x) for a in node.args)
+
+    def key(self, factors: Sequence[Any], matrix: Any) -> Any:
+        try:
+            if any(_ast_has_head(f, _MAT_HEADS | {"Boole"}) for f in factors):
+                raise ValueError
+            body = str(sp.expand(self.probe.to_sympy(_product(factors)))) if factors else ""
+        except Exception:
+            body = " ".join(sorted(map(repr, factors)))
+        return body, repr(matrix)
+
+    def mean(self, factors: Sequence[Any], matrix: Any) -> Any:
+        key = self.key(factors, matrix)
+        if key not in self.means:
+            body = _product(factors) if matrix is None else _product([*factors, matrix])
+            name = wl.Sym(f"avg{len(self.means) + 1}q")
+            self.means[key] = name
+            shape = self.shape(matrix) if matrix is not None else None
+            if shape is not None:
+                self.shapes[name] = shape
+                kind = self.sets.get(matrix)
+                self.sets[name] = kind or _call("Matrices", wl.Lst(shape), wl.Sym("Complexes"))
+                self.mean_facts.append(_call("Element", name, self.sets[name]))
+            elif self.is_real(body):
+                self.mean_facts.append(_call("Element", name, wl.Sym("Reals")))
+        return self.means[key]
+
+    def is_real(self, node: Any) -> bool:
+        reals = {n for p in self.given if _head_name(p) == "Element" and p.args[1] == wl.Sym("Reals")
+                 for n in (p.args[0].args if _head_name(p.args[0]) == "Alternatives" else (p.args[0],))}
+        reals |= {p.args[0] for p in self.given if _head_name(p) in ("Greater", "GreaterEqual", "Less", "LessEqual") and len(p.args) == 2 and _is_name(p.args[0])}
+        if node in reals or node in self.mean_reals() or isinstance(node, wl.Num) or _head_name(node) in ("Abs", "Boole"):
+            return True
+        return _head_name(node) in ("Plus", "Times", "Exp") and all(self.is_real(a) for a in node.args) \
+            or _head_name(node) == "Power" and self.is_real(node.args[0]) and isinstance(node.args[1], wl.Num) and node.args[1].raw.lstrip("-").isdigit()
+
+    def mean_reals(self) -> Set[Any]:
+        return {f.args[0] for f in self.mean_facts if f.args[1] == wl.Sym("Reals")}
+
+    def average(self, body: Any) -> Any:
+        return _total([self.term_mean(list(fs), m) for fs, m in self.terms(body)])
+
+    def term_mean(self, factors: List[Any], matrix: Any) -> Any:
+        parts = factors + ([matrix] if matrix is not None else [])
+        at = len(factors) if matrix is not None else -1
+        every = set().union(*(self.moving(p) for p in parts)) if parts else set()
+        # A quantity that the term is linear in, and that is independent of the rest, is replaced by its mean.
+        for x in sorted(every, key=str):
+            if sum(self.once(p, x) for p in parts) == 1 and self.separate(x, every - {x}):
+                stands = self.mean([], x) if x in self.shapes else self.mean([x], None)
+                parts = [_swapped(p, {x: stands}) for p in parts]
+        fixed = [i for i, p in enumerate(parts) if not self.moves(p)]
+        rest = [i for i, p in enumerate(parts) if self.moves(p)]
+        left = set().union(*(self.moving(parts[i]) for i in rest)) if rest else set()
+        # Independent two by two isn't independent all together, so one entry has to cover everything in the term.
+        best = [rest] if rest else []
+        for entry in self.apart:
+            if not left <= set().union(*entry):
+                continue
+            pieces: List[Tuple[Set[int], List[int]]] = []
+            for i in rest:
+                mine = {g for g, group in enumerate(entry) if group & self.moving(parts[i])}
+                joined = [p for p in pieces if p[0] & mine]
+                pieces = [p for p in pieces if not p[0] & mine] + [(mine.union(*(p[0] for p in joined)), [*(j for p in joined for j in p[1]), i])]
+            if len(pieces) > len(best):
+                best = [sorted(p[1]) for p in pieces]
+        out = [parts[i] for i in fixed]
+        for piece in best:
+            out.append(self.mean([parts[i] for i in piece if i != at], parts[at] if at in piece else None))
+        return _product(out)
+
+    def settled(self, node: Any) -> Any:
+        """A side with its averages taken as far as they go."""
+        if isinstance(node, wl.Lst):
+            return wl.Lst(tuple(self.settled(a) for a in node.items))
+        if not isinstance(node, wl.Call) or _is_name(node):
+            return node
+        if self.density is not None and self.over_all(node):
+            return self.average(self.settled(node.args[0]))
+        if _head_name(node) == "D" and _ast_has_head(node, {"Expectation"}) or _head_name(node) in _BOUND_HEADS and any(_ast_has_head(a, {"Expectation"}) for a in node.args):
+            raise _NoAverage()
+        args = tuple(self.settled(a) for a in node.args)
+        if _head_name(node) == "Expectation":
+            return self.average(args[0])
+        return wl.Call(node.head, args)
+
+    def rules(self) -> Tuple[Dict[Any, Any], List[Any], bool]:
+        """What the facts say averages are, the facts that say something else of them, and whether two of them clash."""
+        out: Dict[Any, Any] = {}
+        more: List[Any] = []
+        clash = False
+        names = lambda: set(self.means.values())
+        for p in self.given:
+            if not self.speaks(p):
+                continue
+            if _head_name(p) != "Equal" or len(p.args) != 2:
+                continue
+            a, b = [self.settled(x) for x in p.args]
+            for u, w in ((a, b), (b, a)):
+                inside = list(u.args) if _head_name(u) == "Plus" else [u]
+                lead = next((t for t in inside if t in names() and not any(n == t for o in inside if o is not t for n in _ast_walk(o)) and t not in _names_in(w)), None)
+                if lead is None:
+                    continue
+                value = _total([w] + [_call("Times", _MINUS, t) for t in inside if t is not lead])
+                if lead in out:
+                    clash = clash or out[lead] != value
+                    more.append(_call("Equal", out[lead], value))
+                else:
+                    out[lead] = value
+                break
+            else:
+                if a != b:
+                    more.append(_call("Equal", a, b))
+        return out, more, clash
+
+    def speaks(self, p: Any) -> bool:
+        return _ast_has_head(p, {"Expectation"}) or self.density is not None and any(self.over_all(n) for n in _ast_walk(p))
+
+    def fixed_facts(self) -> List[Any]:
+        return [p for p in self.given if not self.speaks(p) and not _ast_has_head(p, _SAID_HEADS) and not self.moves(p) and _head_name(p) != "ForAll"]
+
+    def proved(self, left: Any, right: Any, deadline: float) -> Optional[Dict[str, Any]]:
+        try:
+            sides = [self.settled(left), self.settled(right)]
+            given, more, clash = self.rules()
+        except wl.WLParseError:
+            return None
+        for _ in range(6):
+            sides = [_swapped(s, given) for s in sides]
+        more = [_swapped(p, given) for p in more]
+        sides, facts = self.renamed(sides, self.fixed_facts() + self.mean_facts + ([] if clash else more))
+        if any(self.moves(s) for s in sides):
+            return None
+        answer = _run_single_pass([], facts, [{"left": sides[0], "right": sides[1]}], deadline)[0]
+        if answer["tag"] == "SAME_TEXT":
+            answer["tag"] = "VERIFIED"
+        if answer["tag"] not in ("VERIFIED", "NUMERIC_OK"):
+            return None
+        return {**answer, "tag": "UNSURE_ASSUMPTIONS"} if clash else answer
+
+    def renamed(self, asts: Sequence[Any], facts: Sequence[Any]) -> Tuple[List[Any], List[Any]]:
+        """Values of functions known only by name, as p[a], each as one more unknown."""
+        table: Dict[Any, Any] = {}
+        same, self.sure_calls = _same_calls(n for a in list(asts) + list(facts) if _head_name(a) != "ForAll" for n in _ast_walk(a) if _is_unnamed_call(n))
+        asts, facts = [_swapped(a, same) for a in asts], [_swapped(f, same) for f in facts]
+        if any(_head_name(f) == "Equal" for f in facts) and any(len({m for m in _ast_walk(wl.Lst(tuple(asts))) if _is_unnamed_call(m) and m.head == n.head}) > 1
+                                                                for a in asts for n in _ast_walk(a) if _is_unnamed_call(n) and not all(map(_is_name, n.args))):
+            self.sure_calls = False
+        for a in list(asts) + list(facts):
+            for n in _ast_walk(a):
+                if (_is_unnamed_call(n) or _head_name(n) == "D" and _is_unnamed_call(n.args[0])) and n not in table:
+                    table[n] = wl.Sym(f"val{len(table) + 1}q")
+        self.values = table
+        return [_swapped(a, table) for a in asts], [_swapped(f, table) for f in facts if _head_name(f) != "ForAll"]
+
+    def unused(self, sides: Sequence[Any]) -> List[Any]:
+        """Facts about functions that a few values can't keep to: what holds for all x, or at a point that the step does not have."""
+        calls = [n for a in sides for n in _ast_walk(a) if _is_unnamed_call(n)]
+        heads, names = {n.head for n in calls}, {x for a in sides for x in _names_in(a)} | self.random
+        return [p for p in self.given if not _ast_has_head(p, _SAID_HEADS) and (_head_name(p) == "ForAll" or any(
+            _is_unnamed_call(n) and n.head in heads and n not in calls and not _names_in(n) <= names for n in _ast_walk(p)))]
+
+    # A few outcomes.
+
+    def model(self) -> Tuple[Dict[Any, int], int, bool, int]:
+        """Which list of outcomes each random quantity is drawn from (0: one that all the others may bear on), how many lists, whether
+        they show all the independence that is stated, and how many outcomes each has."""
+        used = {x for a in self.asts for x in self.moving(a)} | {x for p in self.given if self.speaks(p) for x in self.moving(p)}
+        entries = [e for e in ([g & used for g in entry if g & used] for entry in self.entries) if len(e) > 1]
+
+        def covers(one: Any, other: Any) -> bool:
+            return set().union(*other) <= set().union(*one) and all(sum(bool(g & group) for g in other) <= 1 for group in one)
+
+        place: Dict[Any, int] = {}
+        whole = True
+        if entries:
+            main = next((e for e in entries if all(covers(e, o) for o in entries)), None)
+            whole = main is not None
+            if main is not None:
+                place = {x: i + 1 for i, group in enumerate(main) for x in group}
+            else:
+                for x in sorted(set().union(*(g for e in entries for g in e)), key=str):
+                    taken = {place.get(y) for e in entries if any(x in g for g in e) for g in e if x not in g for y in g}
+                    place[x] = next(i for i in range(1, 20) if i not in taken)
+        count = max([1, *place.values()])
+        if count > 4:
+            raise _NoAverage()
+        return {x: place.get(x, 0 if entries else 1) for x in used}, count, whole, 3 if count <= 2 else 2
+
+    def outcomes(self) -> Tuple[List[Tuple[Any, Dict[Any, Any]]], bool]:
+        place, count, whole, kinds = self.model()
+        numbers = {2: (1, 2), 3: (1, 2, 3)}[kinds]
+        out = []
+        self.shown: Dict[str, str] = {}
+        for n, choice in enumerate(itertools.product(range(kinds), repeat=count)):
+            weight = sp.prod([sp.Rational(numbers[(k + i) % kinds], sum(numbers)) for i, k in enumerate(choice)])
+            values = {}
+            for x, at in place.items():
+                k = choice[at - 1] if at else n
+                name = f"o{sorted(place, key=str).index(x)}c{k + 1}q"
+                self.shown[name] = f"{self.written(x)} in case {k + 1}"
+                values[x] = wl.Sym(name)
+            out.append((_call("Divide", wl.Num(str(weight.p)), wl.Num(str(weight.q))), values))
+        return out, whole
+
+    def written(self, node: Any) -> str:
+        h, args = _head_name(node), getattr(node, "args", ())
+        if isinstance(node, wl.Sym):
+            return node.display or _ident_display_name(node.name)
+        if isinstance(node, wl.Num):
+            return node.raw
+        if isinstance(node, wl.Str):
+            return node.value
+        if h == "Subscript":
+            return self.written(args[0]) + "_" + ",".join(map(self.written, args[1:]))
+        if h in ("OverHat", "OverBar", "OverTilde") and args:
+            return self.written(args[0]) + h[4:].lower()
+        if h == "Alternatives":
+            return " | ".join(map(self.written, args))
+        if h == "D" and len(args) == 2:
+            return f"d{self.written(args[0])}/d{self.written(args[1])}"
+        if _is_unnamed_call(node):
+            return f"{self.written(node.head)}({', '.join(map(self.written, args))})"
+        try:
+            return self.probe.format_display(self.probe.to_sympy(node))
+        except Exception:
+            return "a value"
+
+    def spread(self, node: Any, cases: Sequence[Tuple[Any, Dict[Any, Any]]]) -> Any:
+        """An AST with each average as a sum over the outcomes."""
+        if isinstance(node, wl.Lst):
+            return wl.Lst(tuple(self.spread(a, cases) for a in node.items))
+        if not isinstance(node, wl.Call) or _is_name(node):
+            return node
+        args = tuple(self.spread(a, cases) for a in node.args)
+        if _head_name(node) == "Expectation":
+            return _total([_call("Times", w, _swapped(args[0], values)) for w, values in cases])
+        if _head_name(node) == "Boole":
+            return _call("Piecewise", wl.Lst((wl.Lst((_ONE, args[0])),)), _ZERO)
+        if _head_name(node) == "D" and _ast_has_head(node, {"Expectation"}):
+            raise _NoAverage()
+        return wl.Call(node.head, args)
+
+    def tried(self, sides: Sequence[Any], deadline: float) -> Dict[str, Any]:
+        """The step with a few outcomes. The sides may be one claim."""
+        cases, whole = self.outcomes()
+        table: Dict[Any, Any] = {}
+        facts: List[Any] = []
+        lost = self.unused(sides)
+        apart = {x: s for _, values in cases for x, s in values.items()}
+        limited = {n for p in self.given if _head_name(p) != "Element" and not self.speaks(p) and not _ast_has_head(p, _SAID_HEADS) for n in _names_in(p)}
+        for p in self.given:
+            if _ast_has_head(p, _SAID_HEADS):
+                continue
+            if self.speaks(p):
+                if any(n == wl.Sym("Infinity") for n in _ast_walk(p)):
+                    continue  # A few outcomes have every mean.
+                if any(_is_unnamed_call(n) and any(a in self.shapes or self.shape(a) is not None for a in n.args) for n in _ast_walk(p)):
+                    lost.append(p)
+                    continue
+                if _head_name(p) == "Equal" and len(p.args) == 2:
+                    done = False
+                    for a, b in (p.args, p.args[::-1]):
+                        x = a.args[0] if _head_name(a) == "Expectation" else None
+                        if x is None or x not in apart or self.moves(b) or _ast_has_head(b, {"Expectation"}) or x in table:
+                            continue
+                        if _is_name(b) and b not in table and b not in limited:
+                            table[b] = self.spread(a, cases)  # The mean is what the outcomes make it.
+                            done = True
+                        elif x not in limited or not self.nonlinear(x):
+                            # The last outcome makes up for the others.
+                            last = cases[-1][1][x]
+                            weight = [w for w, values in cases if values[x] == last]
+                            rest = [_call("Times", _MINUS, w, values[x]) for w, values in cases if values[x] != last]
+                            table[last] = _call("Times", _call("Divide", _ONE, _total(weight)), _total([b] + rest))
+                            table[x] = last
+                            done = True
+                        if done:
+                            break
+                    if done:
+                        continue
+                facts.append(self.spread(p, cases))
+            elif self.moves(p):
+                seen = []
+                for _, values in cases:
+                    one = _swapped(p, values)
+                    if one not in seen:
+                        seen.append(one)
+                facts.extend(seen)
+            elif _head_name(p) != "ForAll":
+                facts.append(p)
+        for n, s in self.sets.items():
+            if n in apart:
+                facts.extend(_call("Element", values[n], s) for _, values in cases)
+            elif n not in self.means.values():
+                facts.append(_call("Element", n, s))
+        facts = list(dict.fromkeys(facts))
+        for x in list(table):
+            if x in apart:
+                del table[x]
+        asts = [self.spread(s, cases) for s in sides]
+        for _ in range(4):
+            asts, facts = [_swapped(a, table) for a in asts], [_swapped(f, table) if _head_name(f) != "Element" or f.args[0] not in table else wl.Sym("True") for f in facts]
+        asts, facts = self.renamed(asts, facts)
+        return self.judged(asts, facts, lost, whole, deadline)
+
+    def nonlinear(self, x: Any) -> bool:
+        """Whether something is said of x that moving its values would break."""
+        return any(x in _names_in(p) and _head_name(p) not in ("Element", "HermitianMatrixQ", "SymmetricMatrixQ") and not self.speaks(p)
+                   and not _ast_has_head(p, _SAID_HEADS) for p in self.given)
+
+    def judged(self, asts: Sequence[Any], facts: Sequence[Any], lost: Sequence[Any], whole: bool, deadline: float) -> Dict[str, Any]:
+        step = {"claim": asts[0]} if len(asts) == 1 else {"left": asts[0], "right": asts[1]}
+        answer = _run_single_pass([], [f for f in facts if f != wl.Sym("True")], [step], deadline)[0]
+        tag = answer["tag"]
+        if tag in ("VERIFIED", "NUMERIC_OK", "SAME_TEXT", "BY_ASSUMPTION"):
+            self.possible = True
+            if not whole:
+                return {**answer, "tag": "INCONCLUSIVE"}
+            return {**answer, "tag": "NUMERIC_OK", "points": answer.get("points") or 1, "domainKind": "averages"}
+        if tag in _FAILING or tag == "UNREAD_ASSUMPTIONS":
+            self.possible = tag != "UNREAD_ASSUMPTIONS"
+            if not self.sure_calls:
+                return {**_blank_answer(), "tag": "INCONCLUSIVE"}
+            kept = {k: v for k, v in answer.items() if k not in ("condition", "conditionTeX", "conditionProved")}
+            if lost or tag == "UNREAD_ASSUMPTIONS":
+                said = [self.tex(p) for p in lost]
+                kept = {k: v for k, v in kept.items() if k not in ("at", "leftValue", "rightValue", "relation", "factor", "factorTeX")}
+                return {**kept, "tag": "UNREAD_ASSUMPTIONS", "unreadTeX": [s for s in said if s][:2] or [s for s in answer.get("unreadTeX", []) if not re.search(r"\bo\d+c|val\d", s)]}
+            at = kept.get("at", "")
+            # Weights are shown as the probabilities that they stand for.
+            for names in self.scaled:
+                drawn = {n: re.search(rf"\b{n} = ([-+.\de]+)", at) for n in names}
+                if all(drawn.values()):
+                    total = sum(float(m.group(1)) for m in drawn.values())
+                    for n, m in drawn.items():
+                        at = at.replace(m.group(0), f"{n} = {float(m.group(1)) / total:.6g}")
+            back = {**{s.name: self.written(n) for n, s in self.values.items()}, **self.shown}
+            for name, text in back.items():
+                at = re.sub(rf"\b{name}\b", lambda m, new=text: new, at)
+            return {**kept, "tag": "COUNTEREXAMPLE", "at": at}
+        return {**answer, "tag": tag if tag in ("CONTRADICTORY", "SHAPES", "UNDEFINED") else "INCONCLUSIVE"}
+
+    def tex(self, node: Any) -> str:
+        if _is_unnamed_call(node) and isinstance(node.head, wl.Call):
+            return rf"{self.tex(node.head)}\left({', '.join(map(self.tex, node.args))}\right)"
+        try:
+            return self.probe.format_latex(self.probe.to_sympy(node, evaluate=False))
+        except Exception:
+            return ""
+
+    def over_all(self, node: Any) -> bool:
+        """Integrate[..., x] or Integrate[..., {x, -Infinity, Infinity}] over the variable of the density."""
+        if self.density is None or _head_name(node) != "Integrate" or len(node.args) != 2:
+            return False
+        x, spec = self.density[0], node.args[1]
+        ends = (_call("Times", _MINUS, wl.Sym("Infinity")), wl.Sym("Infinity"))
+        return spec == x or isinstance(spec, wl.Lst) and len(spec.items) == 3 and spec.items[0] == x and spec.items[1:] == ends
+
+    positive: Set[Any] = frozenset()  # type: ignore[assignment]
+    sure_calls = True
+    scaled: Sequence[Sequence[str]] = ()
+
+    def answer(self, sides: Sequence[Any], deadline: float) -> Dict[str, Any]:
+        self.possible = False
+        self.shown, self.values = {}, {}
+        half = time.monotonic() + max(0.5, (deadline - time.monotonic()) / 2)
+        found = self.proved(*sides, half) if len(sides) == 2 else None
+        if found is not None:
+            # A proof from means that can't all be so proves nothing.
+            if found["tag"] in ("VERIFIED", "NUMERIC_OK") and any(self.speaks(p) and _head_name(p) == "Equal" for p in self.given):
+                tried = self.tried(sides, deadline)
+                if tried["tag"] == "CONTRADICTORY":
+                    return tried
+                if not self.possible and tried["tag"] != "UNREAD_ASSUMPTIONS" or tried["tag"] == "UNREAD_ASSUMPTIONS" and not tried.get("unreadTeX"):
+                    return {**found, "tag": "UNSURE_ASSUMPTIONS"}
+            return found
+        out = self.tried(sides, deadline)
+        inside = {x for a in self.asts for x in self.moving(a)}
+        if out["tag"] == "COUNTEREXAMPLE" and len(sides) == 2 and len(inside) > 1:
+            # Whether it would hold if they were independent.
+            self.apart = [[{x} for x in sorted(inside, key=str)]]
+            self.means, self.mean_facts = {}, []
+            if self.proved(*sides, deadline) is not None:
+                return {**out, "tag": "CONDITIONAL", "conditionTeX": r"\text{Independent}\left(" + ",".join(self.tex(x) for x in sorted(inside, key=str)) + r"\right)", "conditionProved": True}
+        return out
+
+
+class _Densities(_Averages):
+    """The same for averages that are integrals over a density known only by name."""
+
+    def __init__(self, asts: Sequence[Any], given: Sequence[Any]):
+        super().__init__(asts, given)
+        self.x, self.q = self.density
+        if not _is_unnamed_call(self.q):
+            raise _NoAverage()
+        self.asts = [self.integral(a) for a in self.asts]
+        self.given = [self.integral(p) for p in self.given]
+        self.positive = {self.q}
+        self.known: Dict[Any, Any] = {}
+        self.said_positive: List[Any] = []
+        rest = []
+        for p in self.given:
+            for part in self.opened(p):
+                part = self.related(part)
+                if _head_name(part) == "Greater" and part.args[1] == _ZERO and _is_unnamed_call(part.args[0]):
+                    self.positive.add(part.args[0])
+                    continue
+                bare = [a for a in part.args if _is_unnamed_call(a) and self.x in _names_in(a)] if _head_name(part) == "Equal" and len(part.args) == 2 else []
+                bare = [a for a in bare if a != self.q and not any(n == a for n in _ast_walk(part.args[1] if part.args[0] == a else part.args[0]))]
+                if bare:
+                    self.known[bare[0]] = part.args[1] if part.args[0] == bare[0] else part.args[0]
+                    continue
+                rest.append(part)
+        self.given = rest
+        same, _ = _same_calls(n for a in self.asts + self.given for n in _ast_walk(a) if _is_unnamed_call(n) and self.x in _names_in(n))
+        self.asts, self.given = [_swapped(a, same) for a in self.asts], [_swapped(p, same) for p in self.given]
+        self.asts = [self.slopes(self.related(a)) for a in self.asts]
+        self.given = [p if _ast_has_head(p, _SAID_HEADS) else self.slopes(self.related(p)) for p in self.given]
+        # What a logarithm is taken of is a density or another positive function.
+        for a in self.asts + self.given:
+            for n in _ast_walk(a):
+                if _head_name(n) == "Log" and len(n.args) == 1:
+                    self.positive |= {f for f in _ast_walk(n.args[0]) if _is_unnamed_call(f)}
+        self.slopes_of_one = {n for a in self.asts + self.given for n in _ast_walk(a) if _head_name(n) == "D" and n.args[0] == self.q}
+
+    def opened(self, p: Any) -> List[Any]:
+        """What is said for all x, or where the density isn't 0, holds everywhere that counts."""
+        if _head_name(p) == "ForAll" and len(p.args) == 2 and p.args[0] == self.x:
+            return [q for part in _and_parts(p.args[1]) for q in self.opened(part)]
+        if _head_name(p) == "Implies" and p.args[0] == _call("Greater", self.q, _ZERO):
+            return [q for part in _and_parts(p.args[1]) for q in self.opened(part)]
+        return [p]
+
+    def related(self, node: Any) -> Any:
+        for _ in range(6):
+            node = _swapped(node, self.known)
+        return node
+
+    def integral(self, node: Any) -> Any:
+        """Averages as integrals over the density."""
+        if isinstance(node, wl.Lst):
+            return wl.Lst(tuple(self.integral(a) for a in node.items))
+        if not isinstance(node, wl.Call) or _is_name(node):
+            return node
+        if _head_name(node) == "RandomQuantity":
+            return node
+        args = tuple(self.integral(a) for a in node.args)
+        if _head_name(node) == "Expectation":
+            return _call("Integrate", _call("Times", self.density[1], args[0]), self.density[0])
+        return wl.Call(node.head, args)
+
+    def moves(self, node: Any) -> bool:
+        return self.density[0] in _names_in(node) if self.density is not None else super().moves(node)
+
+    def slopes(self, node: Any) -> Any:
+        if isinstance(node, wl.Lst):
+            return wl.Lst(tuple(self.slopes(a) for a in node.items))
+        if not isinstance(node, wl.Call) or _is_name(node):
+            return node
+        if _head_name(node) == "D":
+            if len(node.args) != 2 or not isinstance(node.args[1], wl.Sym) or node.args[1] == self.density[0]:
+                raise _NoAverage()
+            return self.slope(self.slopes(node.args[0]), node.args[1])
+        return wl.Call(node.head, tuple(self.slopes(a) for a in node.args))
+
+    def slope(self, node: Any, t: Any) -> Any:
+        if node == t:
+            return _ONE
+        if not any(n == t for n in _ast_walk(node)):
+            return _ZERO
+        if _is_name(node):
+            raise _NoAverage()
+        if _is_unnamed_call(node):
+            return _call("D", node, t)
+        h, args = _head_name(node), getattr(node, "args", ())
+        if self.over_all(node):
+            return wl.Call(node.head, (self.slope(args[0], t), args[1]))
+        if h == "Plus":
+            return _total([s for s in (self.slope(a, t) for a in args) if s != _ZERO])
+        if h == "Times":
+            slopes = [(i, self.slope(a, t)) for i, a in enumerate(args)]
+            return _total([_product(args[:i] + (s,) + args[i + 1:]) for i, s in slopes if s != _ZERO])
+        if h == "Divide":
+            up, down = self.slope(args[0], t), self.slope(args[1], t)
+            first = _call("Divide", up, args[1])
+            return first if down == _ZERO else _call("Plus", first, _call("Times", _MINUS, args[0], down, _call("Power", args[1], wl.Num("-2"))))
+        if h == "Log" and len(args) == 1:
+            return _call("Divide", self.slope(args[0], t), args[0])
+        if h == "Exp":
+            return _call("Times", node, self.slope(args[0], t))
+        if h == "Power" and not any(n == t for n in _ast_walk(args[1])):
+            return _call("Times", args[1], _call("Power", args[0], _call("Plus", args[1], _MINUS)), self.slope(args[0], t))
+        raise _NoAverage()
+
+    def term_mean(self, factors: List[Any], matrix: Any) -> Any:
+        if matrix is not None:
+            raise _NoAverage()
+        fixed = [f for f in factors if not self.moves(f)]
+        moving = [f for f in factors if self.moves(f)]
+        if any(self.over_all(n) for f in moving for n in _ast_walk(f)):
+            raise _NoAverage()
+        table: Dict[Any, Any] = {}
+        for f in moving:
+            for n in _ast_walk(f):
+                if _is_unnamed_call(n) or _head_name(n) == "D":
+                    table.setdefault(n, self.atoms.setdefault(n, wl.Sym(f"fun{len(self.atoms) + 1}q")))
+        for n in {self.q, *self.slopes_of_one}:
+            self.atoms.setdefault(n, wl.Sym(f"fun{len(self.atoms) + 1}q"))
+        table = {n: s for n, s in table.items() if _head_name(n) == "D"} if any(_head_name(n) == "D" for n in table) else table
+        table = {**{n: self.atoms[n] for n in self.atoms}, **table}
+        body = self.probe.to_sympy(_swapped(_product(moving), table))
+        body = sp.powsimp(sp.expand(body))
+        number, body = body.as_independent(*body.free_symbols, as_Add=False) if body.free_symbols else (body, sp.Integer(1))
+        out = list(fixed)
+        if number != 1:
+            if not number.is_Rational:
+                raise _NoAverage()
+            out.append(_call("Divide", wl.Num(str(number.p)), wl.Num(str(number.q))))
+        if body == self.probe.to_sympy(self.atoms[self.q]):
+            return _product(out)  # The density integrates to 1.
+        if any(body == self.probe.to_sympy(self.atoms[d]) for d in self.slopes_of_one):
+            return _ZERO
+        key = (str(body), "")
+        if key not in self.means:
+            self.means[key] = wl.Sym(f"avg{len(self.means) + 1}q")
+        return _product(out + [self.means[key]])
+
+    def terms(self, node: Any) -> List[Tuple[Tuple[Any, ...], Any]]:
+        # Constants inside a logarithm come out of it too.
+        return super().terms(node)
+
+    def tried(self, sides: Sequence[Any], deadline: float) -> Dict[str, Any]:
+        """The density with a few points, each with a probability of its own."""
+        kinds = 3
+        facts: List[Any] = []
+        funcs = {n for a in list(sides) + self.given for n in _ast_walk(a) if (_is_unnamed_call(n) or _head_name(n) == "D") and self.moves(n)}
+        funcs -= {n.args[0] for n in funcs if _head_name(n) == "D"} - {n for a in list(sides) + self.given for n in self.outside_slopes(a)}
+        funcs.add(self.q)
+        limited = any(self.x in _names_in(p) and not _ast_has_head(p, _SAID_HEADS | {"Integrate"}) for p in self.given)
+        normal = {self.q} | self.assumed_normal
+        given = []
+        for p in self.given:
+            if _head_name(p) == "Equal" and p.args[1] == _ONE and self.over_all(p.args[0]) and p.args[0].args[0] in funcs:
+                normal.add(p.args[0].args[0])
+            else:
+                given.append(p)
+        table: List[Dict[Any, Any]] = [{} for _ in range(kinds)]
+        # Every point counts for a stretch of the same width, since a density may be more than 1.
+        width = wl.Sym("widthq")
+        self.shown, self.scaled = {"widthq": "the width that each point stands for"}, []
+        facts.append(_call("Greater", width, _ZERO))
+        for i, f in enumerate(sorted(funcs, key=str)):
+            names = [wl.Sym(f"o{i}c{k + 1}q") for k in range(kinds)]
+            if f in normal:
+                self.scaled.append([s.name for s in names])
+            for k, s in enumerate(names):
+                self.shown[s.name] = f"{self.written(f)} at point {k + 1}"
+                table[k][f] = _call("Divide", s, _call("Times", width, _total(names))) if f in normal else s
+                if f in self.positive or f in normal:
+                    facts.append(_call("Greater", s, _ZERO))
+                elif _head_name(f) != "D":
+                    facts.append(_call("Element", s, wl.Sym("Reals")))
+            if f in self.slopes_of_one:
+                table[-1][f] = _call("Times", _MINUS, _total(names[:-1]))
+        for k in range(kinds):
+            table[k][self.x] = wl.Sym(f"xc{k + 1}q")
+            self.shown[f"xc{k + 1}q"] = f"{self.written(self.x)} at point {k + 1}"
+            if not limited:
+                facts.append(_call("Element", table[k][self.x], wl.Sym("Reals")))
+
+        def spread(node: Any) -> Any:
+            if isinstance(node, wl.Lst):
+                return wl.Lst(tuple(spread(a) for a in node.items))
+            if not isinstance(node, wl.Call) or _is_name(node):
+                return node
+            if self.over_all(node):
+                body = spread(node.args[0])
+                return _call("Times", width, _total([_swapped(body, one) for one in table]))
+            if _head_name(node) == "Integrate" and self.moves(node):
+                raise _NoAverage()
+            return wl.Call(node.head, tuple(spread(a) for a in node.args)) if node not in table[0] else node
+
+        lost = [p for p in self.unused(sides) if p in given]
+        for p in given:
+            if _ast_has_head(p, _SAID_HEADS):
+                continue
+            if any(n == wl.Sym("Infinity") for n in _ast_walk(_swapped(p, {n: _ZERO for n in _ast_walk(p) if isinstance(n, wl.Lst)}))):
+                continue
+            if self.speaks(p):
+                mean = _call("Integrate", _call("Times", self.q, self.x), self.x)
+                if _head_name(p) == "Equal" and p.args[0] == mean and not self.moves(p.args[1]) and not limited and not isinstance(table[-1][self.x], wl.Call):
+                    others = [_call("Times", _MINUS, width, one[self.q], one[self.x]) for one in table[:-1]]
+                    table[-1][self.x] = _call("Divide", _total([p.args[1]] + others), _call("Times", width, table[-1][self.q]))
+                    facts = [f for f in facts if f != _call("Element", wl.Sym(f"xc{kinds}q"), wl.Sym("Reals"))]
+                else:
+                    facts.append(p)
+            elif self.x in _names_in(p):
+                facts.extend(_swapped(p, one) for one in table)
+            elif _head_name(p) != "ForAll":
+                facts.append(p)
+        facts = [spread(f) if self.speaks(f) else f for f in facts]
+        facts += [_call("Greater", f, _ZERO) for f in self.positive if not self.moves(f)]
+        asts, facts = self.renamed([spread(s) for s in sides], facts)
+        if any(self.x in _names_in(a) for a in asts):
+            raise _NoAverage()
+        out = self.judged(asts, facts, lost, True, deadline)
+        # Points say nothing of how f(x + 1) and f(x) are related under an integral, nor what the integral of a known function is.
+        inside = [n.args[0] for a in sides for n in _ast_walk(a) if self.over_all(n)]
+        if out["tag"] in _FAILING and (any(not any(m in funcs for m in _ast_walk(b)) for b in inside) or any(
+                self.moves(a) and not _is_name(a) and _head_name(a) not in ("Alternatives", "Conditioned") for f in funcs if _is_unnamed_call(f) for a in f.args)):
+            return {**_blank_answer(), "tag": "INCONCLUSIVE"}
+        if out["tag"] == "COUNTEREXAMPLE":
+            out = self.explained(out, sides, funcs, normal, deadline)
+        return out
+
+    assumed_normal: Set[Any] = frozenset()  # type: ignore[assignment]
+
+    def outside_slopes(self, node: Any) -> Iterable[Any]:
+        yield node
+        if _head_name(node) != "D":
+            for part in wl._parts_of(node):
+                yield from self.outside_slopes(part)
+
+    def explained(self, out: Dict[str, Any], sides: Sequence[Any], funcs: Set[Any], normal: Set[Any], deadline: float) -> Dict[str, Any]:
+        if self.assumed_normal:
+            return out
+        # A name that stands for several densities, as p(w) and p(w, D), means nothing until something relates them.
+        kinds: Dict[Any, Set[Any]] = {}
+        every = {n for a in sides for n in _ast_walk(a) if _is_unnamed_call(n) and all(_is_name(b) or _head_name(b) in ("Alternatives", "Conditioned") for b in n.args)}
+        for f in every:
+            kinds.setdefault(f.head, set()).add(f)
+        several = sorted((h for h, fs in kinds.items() if len(fs) > 1), key=str)
+        if several and not self.known:
+            kept = {k: v for k, v in out.items() if k not in ("at", "leftValue", "rightValue", "relation", "factor", "factorTeX")}
+            return {**kept, "tag": "UNRELATED", "namesTeX": [self.tex(h) for h in several]}
+        for f in sorted(funcs - normal, key=str):
+            if _is_unnamed_call(f) and f in self.positive and f.args == (self.x,):
+                self.assumed_normal = {f}
+                try:
+                    better = self.tried(sides, deadline)
+                finally:
+                    self.assumed_normal = frozenset()
+                if better["tag"] == "NUMERIC_OK":
+                    return {**out, "tag": "CONDITIONAL", "conditionProved": False, "conditionTeX": rf"\int {self.tex(f)} \, d{self.tex(self.x)} = 1"}
+        return out
+
+
+def _concrete_density(av: _Averages, sides: Sequence[Any], deadline: float) -> Dict[str, Any]:
+    """Averages over a density that is written out, as ordinary integrals."""
+    x, q = av.density
+    low, high = _call("Times", _MINUS, wl.Sym("Infinity")), wl.Sym("Infinity")
+    facts = []
+    for p in av.given:
+        if av.speaks(p):
+            raise _NoAverage()
+        if x not in _names_in(p):
+            facts.append(p)
+        elif _head_name(p) in ("Greater", "GreaterEqual", "Less", "LessEqual") and len(p.args) == 2 and p.args[0] == x and x not in _names_in(p.args[1]):
+            if _head_name(p).startswith("Greater"):
+                low = p.args[1]
+            else:
+                high = p.args[1]
+        elif not (_head_name(p) == "Element" and p.args[1] == wl.Sym("Reals")) and not _ast_has_head(p, _SAID_HEADS):
+            raise _NoAverage()
+    over = wl.Lst((x, low, high))
+
+    def put(node: Any) -> Any:
+        if isinstance(node, wl.Lst):
+            return wl.Lst(tuple(put(a) for a in node.items))
+        if not isinstance(node, wl.Call) or _is_name(node):
+            return node
+        if _head_name(node) == "Expectation":
+            return _call("Integrate", _call("Times", put(node.args[0]), q), over)
+        if av.over_all(node):
+            if node.args[1] != x and wl.Sym("Infinity") not in (over.items[1].args[1:] if _head_name(over.items[1]) == "Times" else ()):
+                raise _NoAverage()
+            return _call("Integrate", put(node.args[0]), over)
+        return wl.Call(node.head, tuple(put(a) for a in node.args))
+
+    whole = _run_single_pass([], facts, [{"left": _call("Integrate", q, over), "right": _ONE}], time.monotonic() + max(0.5, (deadline - time.monotonic()) / 2))[0]
+    if whole["tag"] not in ("VERIFIED", "NUMERIC_OK"):
+        raise _NoAverage("The density that the context gives does not integrate to 1, or SymPy could not tell. Nothing was tested.")
+    asts = [put(s) for s in sides]
+    return _run_single_pass([], facts, [{"claim": asts[0]} if len(asts) == 1 else {"left": asts[0], "right": asts[1]}], deadline)[0]
+
+
+def _with_averages(definitions: Sequence[str], assumptions: Sequence[str], steps: Sequence[Dict[str, Any]], deadline: float) -> Dict[int, Dict[str, Any]]:
+    """The answers for the steps with averages, and for those with integrals over the variable of a stated density."""
+    def refused(why: str = "") -> Dict[str, Any]:
+        if why == "NOTHING_RANDOM":
+            return {**_blank_answer(), "tag": "NOTHING_RANDOM"}
+        why = why or "SymPy could not work out this average. Wolfram may be able to."
+        return {**_blank_answer(), "tag": "ERROR", "error": why, "reason": why}
+
+    speaking = re.compile(r"\b(?:" + "|".join(sorted(_AVERAGE_HEADS | _SAID_HEADS)) + r")\s*\[")
+    if not any(speaking.search(c) for c in list(definitions) + list(assumptions) + [str(v) for s in steps for v in s.values()]):
+        return {}
+    rules: List[wl.Rule] = []
+    given: List[Any] = []
+    broken = unread = False
+    for c in definitions:
+        try:
+            r = wl.parse_rule_ast(c)
+            # The names of averages are built in.
+            if r is not None and not wl.says_nothing(r) and not (isinstance(r.lhs, wl.Sym) and r.lhs.name in _AVERAGE_HEADS):
+                rules.append(r)
+        except wl.WLParseError:
+            broken = True
+    broken = broken or any(r.index for r in rules) or wl.rules_are_circular(rules)
+    for c in assumptions:
+        try:
+            given.extend(_and_parts(wl.substitute_ast(wl.parse_wl(c), [] if broken else rules)))
+        except wl.WLParseError:
+            broken = broken or bool(speaking.search(c))
+            unread = True
+    densities = [n for p in given for n in _ast_walk(p) if _head_name(n) == "RandomQuantity" and len(n.args) == 2 and _is_name(n.args[0]) and n.args[0] in _names_in(n.args[1])]
+    out: Dict[int, Dict[str, Any]] = {}
+    for index, st in enumerate(steps):
+        try:
+            raw = [wl.parse_wl(st[k]) for k in (("claim",) if st.get("claim") else ("left", "right")) if st.get(k)]
+            if len(raw) == 1 and _head_name(raw[0]) == "Equal" and len(raw[0].args) == 2:
+                raw = list(raw[0].args)
+            sides = [wl.substitute_ast(a, [] if broken else rules) for a in raw]
+            told = [p for e in st.get("equations") or [] for p in _and_parts(wl.substitute_ast(wl.parse_wl(e), [] if broken else rules))]
+        except wl.WLParseError:
+            continue
+        inside = any(_ast_has_head(a, _AVERAGE_HEADS) for a in sides + told)
+        over = any(_head_name(n) == "Integrate" and len(n.args) == 2 and n.args[1] in (d.args[0],) for a in sides for n in _ast_walk(a) for d in densities)
+        if not inside and not over:
+            continue
+        if broken or st.get("tolerance") is not None or not sides:
+            if inside:
+                out[index] = refused()
+            continue
+        until = time.monotonic() + max(0.5, (deadline - time.monotonic()) / (len(steps) - index))
+        # Something said of a named distribution can't be used, so nothing that differs may count.
+        named = [p for p in given + told if _ast_has_head(p, {"Distributed"})]
+        facts = [p for p in given + told if p not in named]
+        try:
+            av = _Averages(sides, facts)
+            if av.density is not None and _is_unnamed_call(av.density[1]):
+                av = _Densities(sides, facts)
+                answer = av.answer(av.asts, until)
+            elif av.density is not None:
+                answer = _concrete_density(av, av.asts, until)
+            else:
+                answer = av.answer(av.asts, until)
+        except _NoAverage as exc:
+            if inside:
+                out[index] = refused(str(exc))
+            continue
+        except (wl.WLParseError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+            if inside:
+                out[index] = refused()
+            continue
+        if (named or unread) and answer["tag"] in _FAILING:
+            answer = {k: v for k, v in answer.items() if k not in ("at", "leftValue", "rightValue", "relation", "factor", "factorTeX", "conditionTeX")}
+            answer.update({"tag": "UNREAD_ASSUMPTIONS", "unreadTeX": [t for t in map(av.tex, named[:2]) if t]})
+        if not inside and answer["tag"] not in ("VERIFIED", "NUMERIC_OK", "COUNTEREXAMPLE"):
+            continue
+        shown = {x for a in av.asts for x in av.moving(a)}
+        answer["randomTeX"] = [av.tex(x) for x in sorted(shown, key=str)]
+        if av.density is not None:
+            answer["densityTeX"] = [av.tex(av.density[1])]
+        for k in ("usedLeft", "usedRight", "evaluated", "evaluatedResult", "workedTeX", "solvedTeX"):
+            answer[k] = ""
+        out[index] = answer
+    return out
+
+
+def _blank_answer() -> Dict[str, Any]:
+    blank = {k: "" for k in ("statement", "decided", "evaluated", "evaluatedResult", "readLeft", "readRight", "usedLeft", "usedRight", "solvedTeX", "workedTeX")}
+    return {"asWritten": False, "givenTeX": [], "seconds": 0, **blank}
+
+
+_FAILING = {"COUNTEREXAMPLE", "FALSE", "CONDITIONAL", "FAILS_AT", "NOT_FOR_ALL"}
+
+
 def _run_single_pass(
     defs_code: Sequence[str],
     assums_code: Sequence[str],
     steps_in: Sequence[Dict[str, Any]],
     deadline: float,
+    settled: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
+    """One answer for each step. The facts and the sides may be ASTs. Steps that are settled already are only written as maths here."""
     ctx = wl.WLContext()
     rng = random.Random(1)
 
@@ -5132,10 +7245,15 @@ def _run_single_pass(
         if r is not None:
             def_asts.append(r)
     assum_asts = []
+    shown_instead: Dict[int, Any] = {}
     unread: List[Tuple[Optional[Set[str]], str, str]] = []  # Assumptions that can't be used: what they are about, as maths, and why.
     for code in assums_code:
         try:
-            assum_asts.append(wl.parse_wl(code))
+            read = wl.parse_wl(code) if isinstance(code, str) else code
+            # What is said of averages bears on the steps that have one, which are settled already.
+            about_averages = _ast_has_head(read, _AVERAGE_HEADS | _SAID_HEADS)
+            shown_instead[len(assum_asts)] = read if about_averages else None
+            assum_asts.append(wl.Sym("True") if about_averages else read)
         except wl.WLParseError as exc:
             unread.append((None, "", str(exc)))
             assum_asts.append(wl.Sym("True"))  # Keeps the places of the others.
@@ -5148,13 +7266,13 @@ def _run_single_pass(
             entry["equations"] = [wl.parse_wl(e) for e in st["equations"]]
             all_raw_asts.extend(entry["equations"])
         if st.get("claim"):
-            entry["claim"] = wl.parse_wl(st["claim"])
+            entry["claim"] = wl.parse_wl(st["claim"]) if isinstance(st["claim"], str) else st["claim"]
             all_raw_asts.append(entry["claim"])
         if st.get("left"):
-            entry["left"] = wl.parse_wl(st["left"])
+            entry["left"] = wl.parse_wl(st["left"]) if isinstance(st["left"], str) else st["left"]
             all_raw_asts.append(entry["left"])
         if st.get("right"):
-            entry["right"] = wl.parse_wl(st["right"])
+            entry["right"] = wl.parse_wl(st["right"]) if isinstance(st["right"], str) else st["right"]
             all_raw_asts.append(entry["right"])
         # A claim that is an equation is checked as its two sides, as in check.wl.
         claim = entry.get("claim")
@@ -5168,6 +7286,8 @@ def _run_single_pass(
             step_asts.append(parsed(st))
         except wl.WLParseError as exc:
             step_asts.append({"tolerance": None, "error": str(exc)})
+    for i, answer in (settled or {}).items():
+        step_asts[i]["settled"] = answer
 
     # A definition of an indexed quantity holds for every index, and is written out for those that are used.
     shown_defs = len(def_asts)
@@ -5188,7 +7308,7 @@ def _run_single_pass(
             entry["right"] = ctx.normalize_subscript_key(entry["right"])
 
     # Build normalized rules
-    rules: List[wl.Rule] = [
+    shown_rules: List[wl.Rule] = [
         wl.Rule(
             lhs=ctx.normalize_subscript_key(r.lhs),
             params=r.params,
@@ -5196,6 +7316,8 @@ def _run_single_pass(
         )
         for r in def_asts
     ]
+    # f(x) = f says nothing, and would only run in a circle.
+    rules = [r for r in shown_rules if not wl.says_nothing(r)]
 
     # Normalize assumptions and promote `name == value` equations to rules when safe
     norm_assums = [ctx.normalize_subscript_key(a) for a in assum_asts]
@@ -5247,7 +7369,7 @@ def _run_single_pass(
 
     # Build defsTeX & assumTeX using raw (unsubstituted) ASTs
     defs_tex: List[str] = []
-    for r in rules[:shown_defs]:
+    for r in shown_rules[:shown_defs]:
         try:
             lhs_e = ctx.to_sympy(r.lhs, evaluate=False)
             rhs_e = ctx.to_sympy(r.rhs, evaluate=False)
@@ -5260,8 +7382,9 @@ def _run_single_pass(
             defs_tex.append("")
 
     assum_tex: List[str] = []
-    for a in norm_assums:
+    for i, a in enumerate(norm_assums):
         try:
+            a = ctx.normalize_subscript_key(shown_instead.get(i) or a)
             assum_tex.append(r",\; ".join(ctx.format_latex(ctx.to_sympy(part, evaluate=False)) for part in _and_parts(a)))
         except Exception:
             assum_tex.append("")
@@ -5664,6 +7787,8 @@ def _run_single_pass(
             except Exception:
                 given_tex.append("")
 
+        if st.get("settled"):
+            return {**st["settled"], "readLeft": read_left, "readRight": read_right, "givenTeX": given_tex}
         if circular:
             return make_answer("CIRCULAR")
         if assum_state == "clash":
@@ -6090,6 +8215,15 @@ def _run_single_pass(
 
         lhs_expr = ctx.to_sympy(lhs_sub_ast, evaluate=True)
         rhs_expr = ctx.to_sympy(rhs_sub_ast, evaluate=True)
+
+        def zeros(like: Any) -> Any:
+            return [zeros(a) for a in like] if isinstance(like, list) else sp.Integer(0)
+
+        # A list set equal to 0 is a list of zeros.
+        if isinstance(lhs_expr, list) and rhs_expr == 0:
+            rhs_expr = zeros(lhs_expr)
+        elif isinstance(rhs_expr, list) and lhs_expr == 0:
+            lhs_expr = zeros(rhs_expr)
         used_left = ctx.format_display(lhs_expr)
         used_right = ctx.format_display(rhs_expr)
 
@@ -6144,8 +8278,10 @@ def _run_single_pass(
                 eval_out = "False"
                 values, both = ruled["differs"]
                 heads = list(dict.fromkeys(k.func for k, _ in values if not k.is_Symbol))
+                # Outside the f-string, since Python before 3.12 takes no backslash there.
+                shown = [(re.sub(r"__rsub_(.*?)__[(](.*)[)]", r"\1_\2", ctx.format_display(k)), v) for k, v in values]
                 return make_answer("NOT_FOR_ALL", {
-                    "at": ", ".join(f"{re.sub(r'__rsub_(.*?)__[(](.*)[)]', r'\1_\2', ctx.format_display(k))} = {v if v.is_Integer else _format_mp(_mp_eval(v))}" for k, v in values),
+                    "at": ", ".join(f"{name} = {v if v.is_Integer else _format_mp(_mp_eval(v))}" for name, v in shown),
                     **_format_pair(_mp_eval(both[0]), _mp_eval(both[1])),
                     "namesTeX": [ctx.format_latex(ctx.get_symbol(re.sub(r"^__rsub_(.*)__$", r"\1", h.__name__))) for h in heads],
                     "withTeX": [],
@@ -6157,6 +8293,28 @@ def _run_single_pass(
                 return make_answer("NUMERIC_OK", {
                     "points": ruled["agrees"], "only": ruled["only"], "domainKind": "terms",
                     "sizesTeX": [", ".join(f"{ctx.format_latex(k)}={v}" for k, v in size) for size in ruled["sizes"] if size],
+                })
+
+        # A rule for derivatives of unnamed functions must hold for the simplest ones too.
+        if tol is None and isinstance(lhs_eval, sp.Expr) and isinstance(rhs_eval, sp.Expr) and not _atoms_of([lhs_eval, rhs_eval], sp.Integral, sp.Sum, sp.Product, sp.Limit) \
+                and any(d.atoms(sp.core.function.AppliedUndef) for d in _atoms_of([lhs_eval, rhs_eval], sp.Derivative)):
+            if assum_state == "fine" and _with_timeout(min(3.0, max(0.5, (deadline - time.monotonic()) / 4)), lambda: _by_slopes(lhs_eval - rhs_eval, assum_parts), default=False):
+                eval_out = "True"
+                return make_answer("VERIFIED")
+            seen = _with_timeout(min(5.0, max(0.5, (deadline - time.monotonic()) / 4)), lambda: _by_example(lhs_eval, rhs_eval, assum_parts, assump_map, rng))
+            if seen is not None and assum_state != "clash":
+                eval_out = "False"
+                with_tex, used = [], set()
+                for f, body in seen["functions"]:
+                    # Written with the arguments that the function has in the step.
+                    here = min((a for a in seen["applied"] if a.func == f.func), key=lambda a: len(str(a)))
+                    with_tex.append(f"{ctx.format_latex(here)} = {ctx.format_latex(body.subs(dict(zip(f.args, here.args)), simultaneous=True))}")
+                    used.add(f.func)
+                return make_answer("NOT_FOR_ALL", {
+                    "at": ", ".join(f"{ctx.format_display(k)} = {_format_mp(_mp_eval(sp.sympify(v)))}" for k, v in sorted(seen["point"].items(), key=str)),
+                    **_format_pair(*seen["values"]),
+                    "namesTeX": sorted(ctx.latex_names.get(f.__name__) or _ident_latex_name(f.__name__) for f in used),
+                    "withTeX": with_tex,
                 })
 
         # Away from its point a delta function is 0 on both sides, whatever stands in front of it, so numbers show nothing.
@@ -6518,8 +8676,6 @@ def _run_single_pass(
         eval_out = "Undecided"
         return make_answer("INCONCLUSIVE")
 
-    failing = {"COUNTEREXAMPLE", "FALSE", "CONDITIONAL", "FAILS_AT", "NOT_FOR_ALL"}
-
     def about(st: Dict[str, Any]) -> Set[str]:
         """What a step speaks of, through its definitions too."""
         names: Set[str] = set()
@@ -6529,10 +8685,8 @@ def _run_single_pass(
         return names
 
     def left_open(message: str, tag: str = "ERROR") -> Dict[str, Any]:
-        blank = {k: "" for k in ("statement", "decided", "evaluated", "evaluatedResult", "readLeft", "readRight", "usedLeft",
-                                 "usedRight", "solvedTeX", "workedTeX")}
         said = {"error": message[:300]} if message else {}
-        return {"tag": tag, "asWritten": False, "givenTeX": [], "seconds": 0, **said, **blank}
+        return {"tag": tag, **said, **_blank_answer()}
 
     def by_size(st: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """A step that stays open, tried at a few small sizes."""
@@ -6572,6 +8726,8 @@ def _run_single_pass(
         """One step. Whatever goes wrong in it leaves only that step open."""
         if "error" in st:
             return left_open(st["error"])
+        if st.get("settled"):
+            return check_one(st)
         names = about(st)
         for lost, why in lost_defs:
             if not lost or lost & names:
@@ -6595,7 +8751,7 @@ def _run_single_pass(
         # An assumption that can't be used may be broken by the very values at which the step fails. At small sizes every one that could
         # be read was judged.
         missed = [u for u in unread if (u[0] is None or u[0] & names) and (not sized or u[2])]
-        if out.get("tag") in failing and missed:
+        if out.get("tag") in _FAILING and missed:
             out = {k: v for k, v in out.items() if k not in ("at", "leftValue", "rightValue", "relation", "factor", "factorTeX")}
             out.update({"tag": "UNREAD_ASSUMPTIONS", "decided": "", "unreadTeX": [u[1] for u in missed if u[1]][:2]})
         why = next((u[2] for u in missed if u[2]), "")
@@ -6788,6 +8944,15 @@ def _stands_apart(definitions: Sequence[str], facts: Sequence[str], claim: str, 
     return False
 
 
+def _run_pass(p: Dict[str, Any], deadline: float) -> List[Dict[str, Any]]:
+    definitions, assumptions, steps = p.get("definitions", []), p.get("assumptions", []), p.get("steps", [])
+    early = deadline - 0.2 * max(0.0, deadline - time.monotonic())
+    settled = _with_averages(definitions, assumptions, steps, early)
+    if not settled:
+        settled = _in_components(definitions, assumptions, steps, early) or _in_motion(definitions, assumptions, steps, early)
+    return _run_single_pass(definitions, assumptions, steps, deadline, settled)
+
+
 def run_check(payload: Dict[str, Any], time_limit: int = 90) -> Any:
     deadline = time.monotonic() + max(5.0, float(time_limit) - 5.0)
     if "passes" in payload:
@@ -6807,16 +8972,6 @@ def run_check(payload: Dict[str, Any], time_limit: int = 90) -> Any:
             # The passes after this one get their time too.
             left = max(0.0, deadline - time.monotonic())
             share = 1.0 if n == len(payload["passes"]) - 1 else 0.6
-            out.append(_run_single_pass(
-                p.get("definitions", []),
-                p.get("assumptions", []),
-                p.get("steps", []),
-                deadline=time.monotonic() + left * share,
-            ))
+            out.append(_run_pass(p, time.monotonic() + left * share))
         return out
-    return _run_single_pass(
-        payload.get("definitions", []),
-        payload.get("assumptions", []),
-        payload.get("steps", []),
-        deadline=deadline,
-    )
+    return _run_pass(payload, deadline)

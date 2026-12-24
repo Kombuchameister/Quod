@@ -1,5 +1,7 @@
 # Quod Improvement Roadmap & Handoff Spec
 
+> This plan is finished and kept for reference. For how Quod works now see [ARCHITECTURE.md](ARCHITECTURE.md), and for open problems see [GAPS.md](GAPS.md).
+
 Active implementation plan for the selected **Tier 1** improvements and all **Tier 2** features. Future strategic items (Tier 3) and deferred brainstorm items live in [FUTURE_PHASES.md](FUTURE_PHASES.md).
 
 ## Architecture Overview

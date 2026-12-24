@@ -7,7 +7,7 @@ import QuodCore
 // Checks a selection without the app: quodcheck <paper.pdf> <page> <x,y,w,h as fractions of the page from its top left> [provider] [model]
 //                                     QUOD_PLOT=out.png quodcheck <paper.pdf> <page> <x,y,w,h>   to plot instead
 //                                     quodcheck --models <provider>
-//                                     quodcheck --replay <jobs.json> <results.json>   to repeat recorded checks; asks no model
+//                                     quodcheck --replay <jobs.json> <results.json> [wolfram|sympy]   to repeat recorded checks; asks no model
 //                                     quodcheck --crop <paper.pdf> <page> <x,y,w,h> <out.png>   to see what a selection holds
 //                                     quodcheck --app <name> <x,y,w,h as fractions of its frontmost window> [--find]
 let arguments = CommandLine.arguments
@@ -32,7 +32,9 @@ if arguments.count == 3, arguments[1] == "--models", let provider = ModelProvide
     do { for choice in try await ModelCatalog.choices(for: provider) { print(choice.id, "|", choice.name, "|", choice.levels.joined(separator: " ")) } } catch { print("FAILED", error.localizedDescription) }
     exit(0)
 }
-if arguments.count == 4, arguments[1] == "--replay" {
+if [4, 5].contains(arguments.count), arguments[1] == "--replay" {
+    // Never "automatic": a replay that changed engines halfway would compare nothing.
+    guard let engine: MathBackendPreference = ["wolfram": .wolfram, "sympy": .sympy][arguments.count > 4 ? arguments[4] : "wolfram"] else { print("The engine is wolfram or sympy."); exit(2) }
     struct Job: Codable { var name: String, paper: String, page: Int, box: [Double], recording: Recording }
     struct Outcome: Codable { var name: String, report: Report?, error: String?, seconds: Double }
     var (papers, outcomes): ([String: Paper], [Outcome]) = ([:], [])
@@ -43,7 +45,7 @@ if arguments.count == 4, arguments[1] == "--replay" {
                 throw QuodError("The paper could not be opened: \(job.paper)")
             }
             papers[job.paper] = paper
-            let report = try await Engine(provider: .codex, backend: .wolfram).replaying(job.recording).check(Selection(image: image.part, window: image.whole, paper: paper))
+            let report = try await Engine(provider: .codex, backend: engine).replaying(job.recording).check(Selection(image: image.part, window: image.whole, paper: paper))
             outcomes.append(Outcome(name: job.name, report: report, error: nil, seconds: Date().timeIntervalSince(start)))
         } catch {
             outcomes.append(Outcome(name: job.name, report: nil, error: error.localizedDescription, seconds: Date().timeIntervalSince(start)))

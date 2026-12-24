@@ -6,7 +6,8 @@ whenever the checker changes.
   papers.py crops                     PaperTests/crops.html, to see that each box holds its equation
   papers.py record [names] --yes      asks the model for equations with no recording, or one made with older instructions (--again: all).
                                       Each takes one to three requests, on your plan or API key. Without --yes it only says how many.
-  papers.py replay [names]            checks the recorded answers again, and a false version of every step. Asks no model.
+  papers.py replay [names] [--sympy]  checks the recorded answers again, and a false version of every step. Asks no model. Uses Wolfram, and
+                                      writes report.md and results.json; with --sympy, SymPy, report-sympy.md and results-sympy.json.
 
 PaperTests/cases.json lists the equations: name, paper (a PDF on this Mac), page, box (x, y, width, height as fractions of the page from
 its top left), maths, and expected (holds, fails or defines). QUOD_MODEL chooses the model, codex:gpt-6.1-terra unless set."""
@@ -60,16 +61,16 @@ def falsified(recording):
             step["claim_wl"] = re.sub(r">=|<=|(?<![-:|<>=])>(?!=)|<(?![>|=])", lambda m: {">=": "<", "<=": ">", ">": "<=", "<": ">="}[m.group()], claim); changed.append(number)
     return made, changed
 
-def run(jobs, label):
+def run(jobs, label, engine):
     """Two at a time, since a Wolfram licence often allows two kernels. Equations of one paper stay together, so it is opened once."""
     jobs = sorted(jobs, key=lambda j: j["paper"]); halves = [[], []]
     for paper in dict.fromkeys(j["paper"] for j in jobs): min(halves, key=len).extend(j for j in jobs if j["paper"] == paper)
     def one(index):
         if not halves[index]: return []
-        source, result = f"{HOME}/work-{label}-{index}.json", f"{HOME}/work-{label}-{index}-out.json"
+        source, result = f"{HOME}/work-{engine}-{label}-{index}.json", f"{HOME}/work-{engine}-{label}-{index}-out.json"
         save(source, halves[index])
         if os.path.exists(result): os.remove(result)
-        done = subprocess.run([TOOL, "--replay", source, result], capture_output=True, text=True, timeout=1800)
+        done = subprocess.run([TOOL, "--replay", source, result, engine], capture_output=True, text=True, timeout=1800)
         if done.returncode: print("quodcheck stopped:", done.stderr[-300:])
         return load(result, [])
     with ThreadPoolExecutor(2) as pool: return {r["name"]: r for part in pool.map(one, range(2)) for r in part}
@@ -101,16 +102,18 @@ def issues(case, recording, result, prompt):
     if result["seconds"] > 30: found.append(("slow", f"{result['seconds']:.0f} s"))
     return found
 
-def replay(cases):
+def replay(cases, engine="wolfram"):
+    # Each engine keeps its own results, so that one is never compared with the other.
+    end = "" if engine == "wolfram" else "-" + engine
     start, prompt = time.time(), current_prompt()
     recorded = {c["name"]: load(tape(c["name"])) for c in cases}
     cases = [c for c in cases if recorded[c["name"]]]
     if not cases: return print("Nothing has been recorded yet.")
     def job(case, recording): return dict(name=case["name"], paper=os.path.expanduser(case["paper"]), page=case["page"], box=case["box"], recording=recording)
-    true = run([job(c, recorded[c["name"]]) for c in cases], "true")
+    true = run([job(c, recorded[c["name"]]) for c in cases], "true", engine)
     made = {c["name"]: falsified(recorded[c["name"]]) for c in cases if c["expected"] != "fails"}
-    false = run([job(c, made[c["name"]][0]) for c in cases if c["name"] in made and made[c["name"]][1]], "false")
-    before, summary, lines, kinds, caught, missed = load(HOME + "/results.json", {}), {}, [], Counter(), 0, []
+    false = run([job(c, made[c["name"]][0]) for c in cases if c["name"] in made and made[c["name"]][1]], "false", engine)
+    before, summary, lines, kinds, caught, missed = load(f"{HOME}/results{end}.json", {}), {}, [], Counter(), 0, []
     for case in cases:
         name = case["name"]; result = true.get(name); report = (result or {}).get("report") or {}
         found = issues(case, recorded[name], result, prompt)
@@ -131,9 +134,9 @@ def replay(cases):
             f"Of {checked} steps made false, {caught} were called false and {len(missed)} passed.",
             "Equations with each kind of issue: " + (", ".join(f"{k} {n}" for k, n in kinds.most_common()) or "none") + "."]
     # A run on a few equations leaves the others' results in place.
-    save(HOME + "/results.json", {**before, **summary})
-    open(HOME + "/report.md", "w").write("# Quod on real papers\n\n" + "\n".join("- " + h for h in head) + "\n" + "".join(lines))
-    print("\n" + "\n".join(head) + f"\n{time.time() - start:.0f} s, no model asked. Details: PaperTests/report.md")
+    save(f"{HOME}/results{end}.json", {**before, **summary})
+    open(f"{HOME}/report{end}.md", "w").write(f"# Quod on real papers, checked with {'SymPy' if end else 'Wolfram'}\n\n" + "\n".join("- " + h for h in head) + "\n" + "".join(lines))
+    print("\n" + "\n".join(head) + f"\n{time.time() - start:.0f} s, no model asked. Details: PaperTests/report{end}.md")
 
 if __name__ == "__main__":
     options = [a for a in sys.argv[2:] if a.startswith("--")]; names = [a for a in sys.argv[2:] if not a.startswith("--")]
@@ -145,5 +148,5 @@ if __name__ == "__main__":
         for c in cases: subprocess.run([TOOL, "--crop", os.path.expanduser(c["paper"]), str(c["page"]), ",".join(map(str, c["box"])), f"{HOME}/crops/{c['name']}.png"], check=True, capture_output=True)
         open(HOME + "/crops.html", "w").write("".join(f"<p>{c['name']}<br><img style='max-width:700px' src='crops/{c['name']}.png'></p>" for c in cases))
     elif command == "record": record(cases, "--again" in options, "--yes" in options)
-    elif command == "replay": replay(cases)
+    elif command == "replay": replay(cases, "sympy" if "--sympy" in options else "wolfram")
     else: print(__doc__)

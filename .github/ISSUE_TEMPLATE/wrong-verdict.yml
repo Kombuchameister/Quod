@@ -1,0 +1,47 @@
+name: Wrong or missing verdict
+description: A step was judged wrongly, or could not be checked although it should be.
+labels: [verdict]
+body:
+  - type: markdown
+    attributes:
+      value: Everything here is public. Do not post text or pictures from unpublished or confidential documents.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What went wrong?
+      options:
+        - A correct step was called wrong
+        - A wrong step passed
+        - A step could not be checked
+        - The page was misread
+        - Something else
+    validations: { required: true }
+  - type: input
+    id: paper
+    attributes:
+      label: Paper and equation
+      description: A link to the published paper, with the page and equation number. If it is not public, write the step out in a form that you may share.
+    validations: { required: true }
+  - type: textarea
+    id: script
+    attributes:
+      label: Script
+      description: Choose Copy Script in the result window. The script holds the exact expressions and assumptions that were checked.
+      render: text
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes:
+      label: What should the verdict be, and why?
+    validations: { required: true }
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Math engine
+      options: [Wolfram, SymPy]
+    validations: { required: true }
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Quod (About Quod in the menu), macOS, the engine, and the model that read the page.

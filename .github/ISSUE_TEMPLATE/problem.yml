@@ -1,0 +1,25 @@
+name: Problem with the app
+description: Setup, capture, finding the paper, plotting, or anything else that does not work.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Everything here is public. Do not post API keys, or text or pictures from unpublished or confidential documents.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include any message that Quod showed.
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can it be repeated?
+      description: Name the app that showed the paper, such as Preview, Zotero or Safari.
+    validations: { required: true }
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Quod (About Quod in the menu), macOS, and whether the Mac has Apple silicon or Intel.
+    validations: { required: true }

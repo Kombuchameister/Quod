@@ -130,7 +130,7 @@ final class CheckModel: ObservableObject {
 
     /// Asks the model anew about the same selection.
     func again() {
-        guard let selection else { return }
+        guard let selection, SendingNotice.accepted() else { return }
         run { model in
             let report = try await model.ask(selection)
             try Task.checkCancellation()
@@ -163,7 +163,7 @@ final class CheckModel: ObservableObject {
     /// Updates the current check with a natural-language or LaTeX instruction.
     func refine(_ instruction: String) {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let current = report else { return }
+        guard !trimmed.isEmpty, let current = report, SendingNotice.accepted() else { return }
         task?.cancel()
         refineProblem = ""
         phase = .working("Updating with \(ModelProvider.current.label)…")

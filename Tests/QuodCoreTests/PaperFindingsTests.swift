@@ -227,7 +227,6 @@ final class PaperFindingsTests: XCTestCase {
             ("Variance[A + B]", "Variance[A] + Variance[B]", .conditional),
             ("Probability[Conditioned[A > 1, B > 1]] Probability[B > 1]", "Probability[A > 1 && B > 1]", .verified)], given: two)
         try await expect([("Variance[NormalDistribution[0, s]]", "s^2", .verified)], given: ["s > 0"])
-        XCTAssertTrue(["Probability[x > 1]", "Variance[x]", "Covariance[x, y]"].allSatisfy(Checker.speaksOfAverages))
     }
 
     // MARK: Averages over a stated density (the evidence bound of a Bayesian neural network)

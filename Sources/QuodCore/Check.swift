@@ -334,14 +334,12 @@ public enum Checker {
 
     public static func run(steps: [PlannedStep], context: [ContextItem], missing: [MissingContext],
                            with runner: SymPyRunner) async throws -> (results: [StepResult], answer: SymPyRunner.Answer?, shown: [String: String], standaloneScript: String) {
-        func hasAverage(_ step: PlannedStep) -> Bool { speaksOfAverages(step.code(context)) }
         func unchecked(_ step: PlannedStep) -> StepResult {
-            StepResult(step: step, verdict: .unchecked, finding: hasAverage(step) ? "Averages can only be checked with Wolfram, not with SymPy."
-                       : step.note.isEmpty ? "There is nothing here SymPy can check." : step.note)
+            StepResult(step: step, verdict: .unchecked, finding: step.note.isEmpty ? "There is nothing here SymPy can check." : step.note)
         }
-        let checkable = steps.filter { ($0.claim != nil || (!$0.left.isEmpty && !$0.right.isEmpty) || !$0.equations.isEmpty) && !hasAverage($0) }
+        let checkable = steps.filter { $0.claim != nil || (!$0.left.isEmpty && !$0.right.isEmpty) || !$0.equations.isEmpty }
         guard !checkable.isEmpty else { return (steps.map(unchecked), nil, [:], "") }
-        let enabled = context.filter { $0.isEnabled && !speaksOfAverages($0.code) }
+        let enabled = context.filter(\.isEnabled)
         let routine = Routine.items(in: enabled, for: checkable)
         let grounded = enabled.filter { $0.grounding.isGrounded || routine[$0.id] != nil }
 
@@ -431,11 +429,6 @@ public enum Checker {
         }
         let standalone = all[0]["standaloneScript"]?.stringValue ?? ""
         return (steps.map { results[$0.id] ?? unchecked($0) }, answer, shown, standalone)
-    }
-
-    /// Averages, and what is random or independent, which only the Wolfram checker knows.
-    static func speaksOfAverages(_ code: String) -> Bool {
-        code.range(of: #"\b(Expectation|Independent|RandomQuantity|Probability|Variance|Covariance|StandardDeviation)\s*\["#, options: .regularExpression) != nil
     }
 
     static func parse(_ text: String, count: Int) throws -> [JSONValue] {
@@ -596,6 +589,8 @@ public enum Checker {
             result.finding = "The two sides have different dimensions."
         case "UNSOLVED":
             result.finding = "\(backendName) couldn't solve the equations for the quantity, so nothing was tested."
+        case "ERROR" where !text("reason").isEmpty:
+            result.finding = text("reason")
         case "ERROR":
             result.finding = text("ignoredTeX").isEmpty ? "\(backendName) could not work with this step, so nothing was tested."
                 : "The condition $\(tidy(text("ignoredTeX")))$ is written where \(backendName) does not use it, so the step would be tested without it. Nothing was tested."
