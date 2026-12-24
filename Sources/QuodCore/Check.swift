@@ -699,7 +699,23 @@ let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(
             guard let range = Range(match.range, in: result), let value = Double(result[range]) else { continue }
             result.replaceSubrange(range, with: String(format: "%.6g", value))
         }
-        return result.replacingOccurrences(of: " -> ", with: " = ").replacingOccurrences(of: "*^", with: "e")
+        return subscripted(result.replacingOccurrences(of: " -> ", with: " = ").replacingOccurrences(of: "*^", with: "e"))
+    }
+
+    /// Names such as Subscript[F, 0] written as maths, $F_{0}$, for the messages, where Wolfram's way of writing them says little.
+    /// Whatever else stands in such a name is left as it is.
+    static func subscripted(_ text: String) -> String {
+        let expression = try! NSRegularExpression(pattern: #"Subscript\[((?:"?[\p{L}\d]+"?)(?:, "?[\p{L}\d]+"?)+)\]"#)
+        var result = text
+        for match in expression.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            guard let range = Range(match.range, in: result), let inside = Range(match.range(at: 1), in: result) else { continue }
+            let parts = result[inside].components(separatedBy: ", ").map { part in
+                let plain = part.replacingOccurrences(of: "\"", with: "")
+                return plain.count > 1 && !plain.allSatisfy(\.isNumber) ? "\\text{\(plain)}" : plain
+            }
+            result.replaceSubrange(range, with: "$\(parts[0])_{\(parts.dropFirst().joined(separator: ","))}$")
+        }
+        return result
     }
 
     /// Wolfram's TeX with its odd way of writing numbers such as 6.6*^-34 put right.

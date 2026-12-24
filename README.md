@@ -6,7 +6,9 @@ Quod is a macOS menu bar app for checking derivations and plotting formulas whil
 
 > **Early version.** Checks work best with Wolfram. SymPy support is experimental ([how they compare](#math-engines)). Open problems are listed in [docs/GAPS.md](docs/GAPS.md).
 
-<!-- Demo GIF goes here -->
+[![Quod checks an equation in a paper and finds that it is off by a factor of 2](docs/demo/quod-check.gif)](docs/demo/quod-trailer.mp4)
+
+*Real results on a [made-up paper](TestPapers/resonance-and-ripples.pdf) and a drawn desktop, with the waiting time shortened. [Watch the full trailer](docs/demo/quod-trailer.mp4), which also shows a verified step, a 2D plot and a 3D plot.*
 
 ## Why Quod
 
