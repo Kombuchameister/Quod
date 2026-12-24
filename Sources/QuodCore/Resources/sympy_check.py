@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import cmath
+import itertools
 import math
 import random
 import re
@@ -643,7 +644,9 @@ def _check_noncommutative_step(
                     "leftValue": str(np.round(sub_l[:2, :2], 5).tolist()),
                     "rightValue": str(np.round(sub_r[:2, :2], 5).tolist()),
                 })
-        return make_answer("NUMERIC_OK", {"points": ok, "domainKind": "operators", "only": ""}) if ok > 0 else make_answer("INCONCLUSIVE")
+        # The numbers are drawn whatever the conditions say of them, so they don't cover conditions with several cases.
+        covered = _parts_of(scalar_assum_parts, s_vars, [], assump_map, rng, deadline, few=True) is None
+        return make_answer("NUMERIC_OK", {"points": ok, "domainKind": "operators", "only": ""}) if ok > 0 and covered else make_answer("INCONCLUSIVE")
 
     # Extract adjoint rules
     for a in assums_cc:
@@ -890,6 +893,34 @@ def _ident_latex_name(name: str) -> str:
     return wl._ident_to_latex(name)
 
 
+def _names_of(node: Any) -> Set[str]:
+    """The paper's names in an expression."""
+    if isinstance(node, wl.Sym):
+        return set() if node.name in wl.DOMAIN_NAMES or node.name in wl.BUILTIN_FUNCS or node.name in ("I", "E", "Pi") else {node.name}
+    if isinstance(node, wl.Call):
+        return _names_of(node.head).union(*(_names_of(a) for a in node.args))
+    if isinstance(node, wl.Lst):
+        return set().union(*(_names_of(a) for a in node.items))
+    return set()
+
+
+def _and_parts(node: Any) -> List[Any]:
+    if isinstance(node, wl.Call) and node.head == wl.Sym("And"):
+        return [part for a in node.args for part in _and_parts(a)]
+    return [node]
+
+
+def _plain_tex(node: Any) -> str:
+    """An assumption SymPy has no form for, as text."""
+    if isinstance(node, wl.Call) and node.head == wl.Sym("Distributed") and len(node.args) == 2:
+        return rf"{_plain_tex(node.args[0])} \sim {_plain_tex(node.args[1])}"
+    if isinstance(node, wl.Call):
+        return rf"{_plain_tex(node.head)}({', '.join(_plain_tex(a) for a in node.args)})"
+    if isinstance(node, wl.Sym):
+        return _ident_latex_name(node.name)
+    return str(getattr(node, "raw", ""))
+
+
 def _check_matrix_step(
     lhs_ast: Optional[Any],
     rhs_ast: Optional[Any],
@@ -904,6 +935,7 @@ def _check_matrix_step(
     deadline: float,
     assum_state: str,
     make_answer: Any,
+    scalar_equations: Sequence[Any] = (),
 ) -> Dict[str, Any]:
     """Engine B: Symbolic matrix canonicalization + class-aware randomized NumPy testing."""
     if np is None:
@@ -927,6 +959,9 @@ def _check_matrix_step(
         if ra == rb:
             return True
         if isinstance(ra, int) and isinstance(rb, int):
+            return False
+        # A length given as a letter is never taken to be 1, or much that is false of longer vectors would pass.
+        if ra == 1 or rb == 1:
             return False
         if isinstance(ra, int):
             dsu[rb] = ra
@@ -1140,9 +1175,17 @@ def _check_matrix_step(
                     if cur is None:
                         cur = nxt
                     elif nxt is not None:
-                        if not unify(cur[1], nxt[0]):
-                            shape_ok = False
-                        cur = (cur[0], nxt[1])
+                        if find_r(cur[0]) == 1 and find_r(cur[1]) == 1 and find_r(nxt[0]) != 1:
+                            cur = nxt  # A number, as from x . y, times what follows.
+                        elif find_r(cur[1]) == 1 and find_r(cur[0]) != 1 and find_r(nxt[0]) != 1:
+                            # A vector on the left stands as a row, and what comes out is a vector again.
+                            if not unify(cur[0], nxt[0]):
+                                shape_ok = False
+                            cur = (nxt[1], cur[1])
+                        else:
+                            if not unify(cur[1], nxt[0]):
+                                shape_ok = False
+                            cur = (cur[0], nxt[1])
                 return cur
             if h == "Plus":
                 cur = None
@@ -1543,7 +1586,12 @@ def _check_matrix_step(
                     if acc is None or nxt is None:
                         return None
                     if isinstance(acc, np.ndarray) and isinstance(nxt, np.ndarray):
-                        acc = acc @ nxt
+                        if acc.shape == (1, 1) and nxt.shape[0] > 1:
+                            acc = acc[0, 0] * nxt
+                        elif acc.ndim == 2 and acc.shape[0] > 1 and acc.shape[1] == 1 and nxt.shape[0] > 1:
+                            acc = (acc.T @ nxt).T
+                        else:
+                            acc = acc @ nxt
                     else:
                         acc = squeeze1(acc) * squeeze1(nxt)
                 return acc
@@ -1600,14 +1648,82 @@ def _check_matrix_step(
                     return abs(lc - rc) > 1e-7 * max(1.0, abs(lc), abs(rc))
         return None
 
-    def run_trials(field_override: Optional[str] = None, extra_prop: Optional[str] = None, force_commute: bool = False, max_trials: int = 7, int_mode: bool = False) -> Tuple[int, Optional[Tuple[Any, Any, Any]], List[Dict[Any, int]]]:
+    def asked_of(ast: Any) -> Set[str]:
+        """The quantities something is about: all its names but sizes."""
+        return {s for s in wl._collect_ast_symbols(ast, ctx, set()) if s not in dim_syms and s not in wl.DOMAIN_NAMES and s not in ("I", "Pi", "E")}
+
+    # What the assumptions and equations demand of the quantities of the step, directly or through each other.
+    demands: List[Any] = [a for a in list(mat_assum_asts) + list(scalar_equations)
+                          if not (isinstance(a, wl.Call) and isinstance(a.head, wl.Sym) and a.head.name == "Element")]
+    bearing: Set[str] = set()
+    for one in (lhs_ast, rhs_ast, claim_ast):
+        if one is not None:
+            bearing |= asked_of(one)
+    relevant: List[Any] = []
+    grew = True
+    while grew:
+        grew = False
+        for a in list(demands):
+            if asked_of(a) & bearing:
+                demands.remove(a)
+                relevant.append(a)
+                bearing |= asked_of(a)
+                grew = True
+    related = [p for p in scalar_assum_parts if {s.name for s in getattr(p, "free_symbols", ())} & (bearing - dim_syms)]
+
+    def equal_mat(node: Any, vals: Dict[str, Any]) -> Optional[bool]:
+        l, r = squeeze1(eval_mat(node.args[0], vals)), squeeze1(eval_mat(node.args[1], vals))
+        if l is None or r is None:
+            return None
+        if isinstance(l, np.ndarray) != isinstance(r, np.ndarray):
+            # A matrix set equal to the number 0 is the zero matrix. No other number stands for one.
+            array, number = (l, r) if isinstance(l, np.ndarray) else (r, l)
+            if complex(number) != 0:
+                return None
+            l, r = array, np.zeros_like(array)
+        a, b = np.asarray(l, dtype=np.complex128), np.asarray(r, dtype=np.complex128)
+        if a.shape != b.shape:
+            return None
+        return float(np.max(np.abs(a - b))) <= 1e-7 * max(1.0, float(np.max(np.abs(a))), float(np.max(np.abs(b))))
+
+    def not_met(vals: Dict[str, Any]) -> List[Any]:
+        """The assumptions and equations that the drawn values are not seen to satisfy."""
+        out: List[Any] = []
+        for a in relevant:
+            try:
+                same = isinstance(a, wl.Call) and isinstance(a.head, wl.Sym) and a.head.name == "Equal" and len(a.args) == 2
+                held = equal_mat(a, vals) if same else eval_mat(a, vals)
+            except Exception:
+                held = None
+            if held is None or not bool(held):
+                out.append(a)
+        for p in related:
+            try:
+                names = {s: vals.get(s.name) for s in p.free_symbols}
+                held = None if any(v is None for v in names.values()) else _eval_pred(p, {s: mpmath.mpmathify(v) for s, v in names.items()})
+            except Exception:
+                held = None
+            if held is not True:
+                out.append(p)
+        return out
+
+    def said(a: Any) -> str:
+        try:
+            return ctx.format_latex(a if isinstance(a, sp.Basic) else ctx.to_sympy(a, evaluate=False))
+        except Exception:
+            return ""
+
+    def run_trials(field_override: Optional[str] = None, extra_prop: Optional[str] = None, force_commute: bool = False, max_trials: int = 7, int_mode: bool = False,
+                   placed: Optional[Dict[str, Any]] = None) -> Tuple[int, Optional[Tuple[Any, Any, Any]], List[Dict[Any, int]]]:
         sizes_list = choose_sizes()
         ok = 0
         used: List[Dict[Any, int]] = []
         tol_eff = 1e-7 if tolerance is None else tolerance
+        # Values that don't satisfy what is assumed can't show the step to be wrong.
+        unread: List[Any] = []
         for i in range(max_trials):
             dmap = sizes_list[i % len(sizes_list)]
-            vals = draw_values(dmap, i, field_override, extra_prop, force_commute, int_mode)
+            vals = {**draw_values(dmap, i, field_override, extra_prop, force_commute, int_mode), **(placed or {})}
             try:
                 if is_equation and lhs_ast is not None and rhs_ast is not None:
                     lv = squeeze1(eval_mat(lhs_ast, vals))
@@ -1624,21 +1740,59 @@ def _check_matrix_step(
                         ok += 1
                         used.append(dmap)
                     else:
-                        return ok, (vals, lv, rv), used
+                        broken = not_met(vals)
+                        if not broken:
+                            return ok, (vals, lv, rv), used
+                        unread = unread or broken
                 elif claim_ast is not None:
                     cv = eval_mat(claim_ast, vals)
                     if cv is True:
                         ok += 1
                         used.append(dmap)
                     elif cv is False:
-                        return ok, (vals, False, True), used
+                        broken = not_met(vals)
+                        if not broken:
+                            return ok, (vals, False, True), used
+                        unread = unread or broken
             except (np.linalg.LinAlgError, ValueError, ZeroDivisionError):
                 continue
+        return ok, ("unread", unread, None) if unread else None, used
+
+    def scalar_parts() -> Optional[_Parts]:
+        said = list(scalar_assum_parts)
+        for e in scalar_equations:
+            try:
+                said.append(ctx.to_sympy(e, evaluate=True))
+            except Exception:
+                pass
+        numbers = {v.name for v in scalar_vars}
+        said = [p for p in said if isinstance(p, sp.Basic) and all(v.name in numbers for v in p.free_symbols)]
+        return _parts_of(said, [v for v in scalar_vars if v.name in bearing], [], assump_map, rng, deadline)
+
+    pieces = scalar_parts()
+
+    def run_all(field_override: Optional[str], extra_prop: Optional[str], force_commute: bool, max_trials: int, int_mode: bool) -> Tuple[int, Any, List[Dict[Any, int]]]:
+        """The same, and then with numbers from each part of what the conditions allow them."""
+        ok, bad, used = run_trials(field_override, extra_prop, force_commute, max_trials, int_mode)
+        if pieces is None or bad is not None:
+            return ok, bad, used
+        if not pieces.all:
+            return 0, None, used
+        for point in pieces.points:
+            placed = {v.name: (lambda z: z.real if z.imag == 0 else z)(complex(x.evalf(17))) for v, x in point.items()}
+            more, bad, _ = run_trials(field_override, extra_prop, force_commute, 1, int_mode, placed)
+            if bad is not None:
+                return ok, bad, used
+            if more == 0:
+                return 0, None, used
+            ok += more
         return ok, None, used
 
-    ok, bad, used_sizes = run_trials(None, None, bool(comm_pairs), 7, False)
-    if bad is not None and bad[0] == "shapes":
+    ok, bad, used_sizes = run_all(None, None, bool(comm_pairs), 7, False)
+    if bad is not None and isinstance(bad[0], str) and bad[0] == "shapes":
         return make_answer("SHAPES")
+    if bad is not None and isinstance(bad[0], str):
+        return make_answer("UNREAD_ASSUMPTIONS", {"unreadTeX": [t for t in map(said, bad[1][:2]) if t]})
     if bad is None:
         if not all_dim_keys:
             sizes_label = ""
@@ -1652,7 +1806,7 @@ def _check_matrix_step(
     # Try small integer 2x2 counterexample when polynomial/rational
     if is_equation and not has_rect and not any(_ast_has_head(a, {"MatrixExp", "MatrixLog"}) for a in all_asts):
         _, bad_int, _ = run_trials(None, None, bool(comm_pairs), 6, True)
-        if bad_int is not None and bad_int[0] != "shapes":
+        if bad_int is not None and not isinstance(bad_int[0], str):
             bad = bad_int
 
     def fmt_val(v: Any) -> str:
@@ -1708,7 +1862,7 @@ def _check_matrix_step(
     untyped = [s for s in sorted(mat_syms | vec_syms) if mat_field.get(s, "untyped") == "untyped"]
     sq_mats = [s for s in sorted(mat_syms) if find_r(mat_dims[s][0]) == find_r(mat_dims[s][1])]
     if untyped:
-        ok_r, bad_r, _ = run_trials("real", None, bool(comm_pairs), 4, False)
+        ok_r, bad_r, _ = run_all("real", None, bool(comm_pairs), 4, False)
         if ok_r >= 3 and bad_r is None:
             is_cond = True
             s0 = untyped[0]
@@ -1718,21 +1872,21 @@ def _check_matrix_step(
             extra["conditionTeX"] = rf"{_ident_latex_name(s0)} \in \mathbb{{R}}^{{{_ident_display_name(str(d0[0]))}\times {_ident_display_name(str(d0[1]))}}}"
             extra["conditionProved"] = False
     if not is_cond and len(sq_mats) >= 2 and not comm_pairs:
-        ok_c, bad_c, _ = run_trials(None, None, True, 4, False)
+        ok_c, bad_c, _ = run_all(None, None, True, 4, False)
         if ok_c >= 3 and bad_c is None:
             p1, p2 = sq_mats[0], sq_mats[1]
             extra["condition"] = f"{_ident_display_name(p1)} . {_ident_display_name(p2)} == {_ident_display_name(p2)} . {_ident_display_name(p1)}"
             extra["conditionTeX"] = rf"{_ident_latex_name(p1)} \cdot {_ident_latex_name(p2)} = {_ident_latex_name(p2)} \cdot {_ident_latex_name(p1)}"
             extra["conditionProved"] = False
     if not is_cond and "condition" not in extra and sq_mats and not any(mat_props.get(s, set()) & {"hermitian", "symmetric"} for s in sq_mats):
-        ok_h, bad_h, _ = run_trials(None, "hermitian", False, 4, False)
+        ok_h, bad_h, _ = run_all(None, "hermitian", False, 4, False)
         if ok_h >= 3 and bad_h is None:
             p1 = sq_mats[0]
             extra["condition"] = f"ConjugateTranspose[{_ident_display_name(p1)}] == {_ident_display_name(p1)}"
             extra["conditionTeX"] = rf"{_ident_latex_name(p1)}^{{\dagger}} = {_ident_latex_name(p1)}"
             extra["conditionProved"] = False
     if not is_cond and "condition" not in extra and sq_mats and not any(mat_props.get(s, set()) & {"unitary", "orthogonal"} for s in sq_mats):
-        ok_u, bad_u, _ = run_trials(None, "unitary", False, 4, False)
+        ok_u, bad_u, _ = run_all(None, "unitary", False, 4, False)
         if ok_u >= 3 and bad_u is None:
             p1 = sq_mats[0]
             d1 = _ident_display_name(str(find_r(mat_dims[p1][0])))
@@ -1756,7 +1910,9 @@ def _with_timeout(seconds: float, fn: Any, default: Any = None) -> Any:
         return default
     old = signal.signal(signal.SIGALRM, _alarm_handler)
     begun = time.monotonic()
-    outer = signal.setitimer(signal.ITIMER_REAL, max(0.05, seconds))[0]
+    # A limit that was already running still counts.
+    running = signal.getitimer(signal.ITIMER_REAL)[0]
+    outer = signal.setitimer(signal.ITIMER_REAL, max(0.05, min(seconds, running) if running > 0 else seconds))[0]
     try:
         try:
             return fn()
@@ -1771,6 +1927,488 @@ def _with_timeout(seconds: float, fn: Any, default: Any = None) -> Any:
             signal.setitimer(signal.ITIMER_REAL, max(0.01, outer - (time.monotonic() - begun)))
 
 
+_CALCULUS = ("D", "Integrate", "NIntegrate", "Sum", "NSum", "Product", "Limit", "Series")
+
+
+def _ties_variables(step_asts: Sequence[Any], eq_asts: Sequence[Any], ctx: wl.WLContext) -> bool:
+    """Whether a derivative or integral is taken of a symbol that an equation ties to its variable, as D[y, x] with y == x^2.
+    Worked out, it treats the two as free of each other."""
+    # Only an equation that differentiates nothing says how one symbol depends on another.
+    names = [wl._collect_ast_symbols(e, ctx, set()) for e in eq_asts
+             if not _ast_has_head(e, {"Derivative", "Dt", *_CALCULUS})]
+
+    def linked(start: Set[str]) -> Set[str]:
+        known = set(start)
+        while True:
+            grown = known.union(*[n for n in names if n & known])
+            if grown == known:
+                return known
+            known = grown
+
+    def visit(node: Any) -> bool:
+        if isinstance(node, wl.Lst):
+            return any(visit(x) for x in node.items)
+        if not isinstance(node, wl.Call):
+            return False
+        head = node.head.name if isinstance(node.head, wl.Sym) else ""
+        if head == "Dt":
+            return True
+        if head in _CALCULUS and len(node.args) > 1:
+            by: Set[str] = set()
+            for spec in node.args[1:]:
+                if isinstance(spec, wl.Lst) and spec.items:
+                    spec = spec.items[0]
+                elif isinstance(spec, wl.Call) and isinstance(spec.head, wl.Sym) and spec.head.name == "Rule":
+                    spec = spec.args[0]
+                if isinstance(spec, wl.Sym):
+                    by.add(spec.name)
+            of = wl._collect_ast_symbols(node.args[0], ctx, set())
+            if (of - by) & linked(by):
+                return True
+        return visit(node.head) or any(visit(a) for a in node.args)
+
+    return any(visit(a) for a in list(step_asts) + list(eq_asts))
+
+
+_DECLARED = ("positive", "negative", "nonnegative", "nonpositive", "real", "integer", "nonzero")
+
+
+def _declared_excludes(symbol: Any, value: Any, assump_map: Dict[str, Dict[str, Any]]) -> bool:
+    """Whether a value, a number or a formula, surely lacks what is declared of a symbol."""
+    props = assump_map.get(getattr(symbol, "name", ""), {})
+    return any(props.get(k) and getattr(value, f"is_{k}", None) is False for k in _DECLARED)
+
+
+def _surely_leads(gap: Any, symbol: Any) -> bool:
+    """Whether "gap == 0", over its denominators a polynomial in the symbol, keeps its degree at all values, so that solving it misses
+    nothing. A factor of the leading coefficient may vanish only where the rest of the equation then can't hold."""
+    lead = sp.Poly(sp.fraction(sp.together(gap))[0], symbol).LC()
+    for factor in sp.Mul.make_args(sp.factor(lead)):
+        base = factor.base if isinstance(factor, sp.Pow) and factor.exp.is_positive else factor
+        if base.is_zero is False:
+            continue
+        if not isinstance(base, sp.Symbol):
+            return False
+        rest = gap.subs(base, 0)
+        if sp.factor(rest).is_zero is not False and not rest.has(sp.zoo, sp.nan):
+            return False
+    return True
+
+
+def _stated_of(symbol: Any, conditions: Sequence[Any]) -> Dict[str, Any]:
+    """What conditions such as x > 0 or Element[x, Reals] declare of a symbol."""
+    props: Dict[str, Any] = {}
+    for c in conditions:
+        if isinstance(c, sp.core.function.AppliedUndef) and c.func.__name__ == "Element" and c.args[0] == symbol:
+            if str(c.args[1]) in ("Reals", "Integers"):
+                props["real" if str(c.args[1]) == "Reals" else "integer"] = True
+        if not isinstance(c, (sp.StrictGreaterThan, sp.GreaterThan, sp.StrictLessThan, sp.LessThan)):
+            continue
+        low, high = c.lts, c.gts
+        strict = isinstance(c, (sp.StrictGreaterThan, sp.StrictLessThan))
+        if high == symbol and low.is_number and low.is_nonnegative:
+            props["positive" if strict or low.is_positive else "nonnegative"] = True
+        if low == symbol and high.is_number and high.is_nonpositive:
+            props["negative" if strict or high.is_negative else "nonpositive"] = True
+    return props
+
+
+def _under_equations(
+    equations: Sequence[sp.Equality],
+    assum_parts: Sequence[Any],
+    lhs: Any,
+    rhs: Any,
+    assump_map: Dict[str, Dict[str, Any]],
+    tol: Optional[float],
+    ctx: wl.WLContext,
+    rng: random.Random,
+    deadline: float,
+    name: Any = None,
+    start: Any = None,
+    counted: Any = (),
+    holding: Any = (),
+) -> Tuple[str, Dict[str, Any]]:
+    """A step checked with equations, whose left side isn't a name to solve for. It is proved from them, or compared at values that
+    meet every one of them and every assumption: some are drawn, and the rest follow from the equations. Where no such values are
+    found it stays open. As underEquations in check.wl. With "name", the left side is a name that the equations may leave several
+    values, such as the two signs of a root. With "start", a point at which the step fails and the two values there, only the signs that it
+    lacks are looked for, beside those in "holding". Those in "counted" are whole numbers up to which a sum runs."""
+    if not all(isinstance(x, sp.Expr) for x in (lhs, rhs)):
+        return "INCONCLUSIVE", {}
+    conditions = [c for c in list(equations) + list(assum_parts) if c is not sp.true and c is not True]
+    if any(c is sp.false or c is False or not isinstance(c, sp.Basic) for c in conditions):
+        return "INCONCLUSIVE", {}
+
+    # A function's value or a derivative is one more quantity.
+    def calls_in(exprs: Sequence[Any]) -> Set[Any]:
+        # Element[x, Reals] says where a value lies, though SymPy reads it as a function.
+        return {n for x in exprs for n in x.atoms(sp.core.function.AppliedUndef, sp.Derivative)
+                if not (isinstance(n, sp.core.function.AppliedUndef) and n.func.__name__ == "Element")}
+
+    def function_of(node: Any) -> Any:
+        return (node.expr if isinstance(node, sp.Derivative) else node).func
+
+    given_calls, side_calls = calls_in(conditions), calls_in([lhs, rhs])
+    # What the equations say of f at x they may say of f elsewhere too, and a value of it that they don't name can't be drawn.
+    named = {function_of(n) for n in given_calls if not function_of(n).__name__.startswith("__rsub_")}
+    if any(function_of(n) in named for n in side_calls - given_calls):
+        return "INCONCLUSIVE", {}
+    def stand_in(place: int, call: Any) -> Any:
+        try:
+            return sp.Dummy(f"quantity {place}", **_stated_of(call, conditions))
+        except Exception:
+            return sp.Dummy(f"quantity {place}")
+
+    # What is stated of a function's value holds for its stand-in.
+    stands = {n: stand_in(k, n) for k, n in enumerate(sorted(given_calls | side_calls, key=str))}
+    back = {v: k for k, v in stands.items()}
+    assump_map = {**assump_map, **{v.name: _stated_of(k, conditions) for k, v in stands.items()}}
+    conditions = [c for c in (c.xreplace(stands) for c in conditions) if c is not sp.true]
+    if any(c is sp.false for c in conditions):
+        return "INCONCLUSIVE", {}
+    l, r = lhs.xreplace(stands), rhs.xreplace(stands)
+    equal = [c for c in conditions if isinstance(c, sp.Equality)]
+    other = [c for c in conditions if not isinstance(c, sp.Equality)]
+    atoms = _free_vars(conditions + [l, r])
+    eq_vars = _free_vars(equal)
+
+    # Which quantities the equations give: every choice that can be solved, so that no case of them is missed by one choice.
+    solutions: List[Tuple[Tuple[Any, ...], List[Dict[Any, Any]]]] = []
+    complete = True
+    proofs: List[List[Dict[Any, Any]]] = []
+    choices = [c for k in range(min(len(equal), len(eq_vars)), 0, -1) for c in itertools.combinations(eq_vars, k)] if equal else [()]
+    for choice in choices[:30]:
+        if len(solutions) >= 6 or time.monotonic() > deadline:
+            break
+        if not choice:
+            solutions.append(((), [{}]))
+            continue
+        try:
+            found = _with_timeout(min(4.0, max(0.5, deadline - time.monotonic())), lambda: sp.solve(equal, list(choice), dict=True))
+        except Exception:
+            continue
+        if not found or not all(set(s) == set(choice) and not any(v.free_symbols & set(choice) for v in s.values()) for s in found):
+            continue
+        solutions.append((choice, found))
+        polynomial = all(sp.fraction(sp.together(q.lhs - q.rhs))[0].is_polynomial(*choice) for q in equal)
+        complete = complete and polynomial
+        # A proof needs every solution for every value of the rest: no coefficient that could vanish.
+        if polynomial:
+            try:
+                if len(choice) == 1 and len(equal) == 1:
+                    sound = _surely_leads(equal[0].lhs - equal[0].rhs, choice[0])
+                else:
+                    matrix, _ = sp.linear_eq_to_matrix([q.lhs - q.rhs for q in equal], list(choice))
+                    minors = (matrix.extract(list(rows), list(range(len(choice)))).det()
+                              for rows in itertools.combinations(range(matrix.rows), len(choice)))
+                    sound = any(bool(d.is_number and d != 0) for d in itertools.islice(minors, 20))
+            except Exception:
+                sound = False
+            if sound:
+                proofs.append(found)
+
+    def zero(diff: Any) -> bool:
+        return _simplify_zero(diff, timeout_s=min(4.0, max(0.5, deadline - time.monotonic()))) is True
+
+    # A case that the declarations rule out needs no proof.
+    proofs = [[s for s in found if not any(_declared_excludes(k, v, assump_map) for k, v in s.items())] for found in proofs]
+    if start is None and tol is None and (zero(l - r) or any(found and all(zero((l - r).xreplace(s)) for s in found) for found in proofs)):
+        return "VERIFIED", {}
+    # Values from every part of what the equations and assumptions allow, where they have cases.
+    open_to_any = [v for v in atoms if v not in counted and not any(assump_map.get(v.name, {}).get(k) for k in
+                                                                    ("positive", "negative", "nonnegative", "nonpositive", "real", "integer"))]
+    pieces = _parts_of(conditions + [sp.Ge(c, 1) for c in counted], [v for v in atoms if v in l.free_symbols | r.free_symbols],
+                       open_to_any, assump_map, rng, deadline)
+    if not solutions and (pieces is None or not pieces.points):
+        return "UNSOLVED", {}
+
+    any_complex = any(x.has(sp.I) for x in conditions + [l, r])
+
+    def fits(symbol: Any, value: Any) -> bool:
+        """Whether a value has what is declared of a symbol."""
+        props = assump_map.get(symbol.name, {})
+        re, im = value.as_real_imag()
+        real = abs(im) < sp.Float("1e-20")
+        if any(props.get(k) for k in ("positive", "negative", "nonnegative", "nonpositive", "real", "integer")) and not real:
+            return False
+        if props.get("integer") and abs(re - sp.Integer(int(round(float(re))))) > sp.Float("1e-20"):
+            return False
+        return not (props.get("positive") and not re > 0 or props.get("negative") and not re < 0
+                    or props.get("nonnegative") and re < 0 or props.get("nonpositive") and re > 0 or props.get("nonzero") and value == 0)
+
+    def not_negative(value: Any) -> bool:
+        re, im = value.evalf(40).as_real_imag()
+        return bool(abs(im) < sp.Float("1e-20") and re >= 0)
+
+    def hundredths(value: Any) -> Any:
+        return sp.Rational(int(round(float(value) * 100)), 100)
+
+    def meets_all(point: Dict[Any, Any]) -> bool:
+        """Whether every equation and assumption is seen to hold at a point."""
+        for q in equal:
+            a, b = _eval_numeric(q.lhs, point, dps=50), _eval_numeric(q.rhs, point, dps=50)
+            if a is None or b is None or isinstance(a, list) or isinstance(b, list):
+                return False
+            if not abs(a - b) <= mpmath.mpf("1e-20") * (1 + max(abs(a), abs(b))):
+                return False
+        return all(_claim_truth(c, point) is True for c in other)
+
+    def also_fits(point: Dict[Any, Any]) -> bool:
+        """Whether the formula gives another of the values that the equations allow the name, where it doesn't give the one drawn. The
+        step is then neither proved nor wrong."""
+        if name is None or l in r.free_symbols:
+            return False
+        moved = r.xreplace(point)
+        try:
+            return bool(moved.is_number and fits(l, moved.evalf(40)) and meets_all({**point, l: moved}))
+        except Exception:
+            return False
+
+    def wrong_at(failure: Tuple[Dict[Any, Any], Any, Any]) -> Tuple[str, Dict[str, Any]]:
+        return ("ONE_OF_SEVERAL", {}) if also_fits(failure[0]) else ("COUNTEREXAMPLE", shown(failure))
+
+    def attempt(choice: Tuple[Any, ...], branch: Dict[Any, Any], flipped: Set[Any], turned: Set[Any],
+                held: Sequence[Any], nought: Sequence[Any] = ()) -> Optional[Tuple[bool, Dict[Any, Any], Any, Any]]:
+        """One point: whether the sides agree there, or None where it doesn't meet the equations or has no value, or where one of the
+        quantities "held" is not a number that isn't negative, whether it was drawn or follows from the equations."""
+        drawn = _draw_point([v for v in atoms if v not in choice], assump_map, rng, flipped=frozenset(flipped), turned=frozenset(turned))
+        if any(v in choice for v in nought):
+            return None
+        point = {}
+        for k, v in drawn.items():
+            if k in nought:
+                if not fits(k, sp.Integer(0)):
+                    return None
+                point[k] = sp.Integer(0)
+                continue
+            re, im = v.as_real_imag()
+            point[k] = v if v.is_Integer else (hundredths(re) or sp.Rational(1, 100)) + sp.I * hundredths(im)
+        for symbol in choice:
+            value = branch[symbol].xreplace(point)
+            number = value.evalf(40)
+            if not number.is_number or number.has(sp.nan, sp.zoo, sp.oo, -sp.oo):
+                return None
+            if not any_complex and not turned and abs(number.as_real_imag()[1]) > sp.Float("1e-20") or not fits(symbol, number):
+                return None
+            point[symbol] = value
+        return compared(point, held) or None
+
+    def compared(point: Dict[Any, Any], held: Sequence[Any]) -> Any:
+        """Whether the sides agree at a point, None where it isn't one to compare them at, or False where they have no number there."""
+        if not all(not_negative(point[v]) for v in held):
+            return None
+        if not meets_all(point):
+            return None
+        lv, rv = _eval_numeric(l, point), _eval_numeric(r, point)
+        ok = _compare_numeric(lv, rv, tolerance=tol)
+        if ok is None:
+            return None if _has_no_value([l, r], point) else False
+        return ok, point, lv, rv
+
+    # The quantities that may have either sign, and among them those whose sign or range nothing states.
+    signable = [v for v in atoms if v not in counted and not any(assump_map.get(v.name, {}).get(k)
+                                            for k in ("positive", "negative", "nonnegative", "nonpositive"))]
+    bounded = set().union(*[c.free_symbols for c in other
+                            if isinstance(c, sp.core.relational.Relational) and not isinstance(c, sp.Unequality)])
+    unstated = [v for v in signable if v not in bounded]
+    negatives = False
+    drawn_ones, missed = 0, pieces is not None and not pieces.all
+    # How many of the points that agreed in the last test have all the held quantities above zero.
+    inner = 0
+
+    def inside(point: Dict[Any, Any], held: Sequence[Any]) -> bool:
+        return all(point[v].evalf(20).as_real_imag()[0] > 0 for v in held)
+
+    def test(held: Sequence[Any], turned: Sequence[Any]) -> Tuple[int, Optional[Tuple[Dict[Any, Any], Any, Any]]]:
+        """How many points agreed, and the first that didn't or None. The held quantities are kept from being negative, the turned
+        ones take complex values, and the rest take either sign where they may have it."""
+        nonlocal negatives, drawn_ones, missed, inner
+        inner = 0
+        flips = [v for v in signable if v not in held and v not in turned]
+        agreed = 0
+        several: List[Tuple[Dict[Any, Any], Any, Any]] = []
+        until = min(deadline, time.monotonic() + 6.0)
+        for tries in range(40 * len(solutions)):
+            if agreed >= 8 and tries >= 4 + 2 * len(flips) or len(several) >= 12 or time.monotonic() > until:
+                break
+            flipped = ([] if tries == 0 else [flips[tries - 1]] if tries <= len(flips)
+                       else rng.sample(flips, rng.randint(0, len(flips))))
+            choice, branches = solutions[tries % len(solutions)]
+            for branch in branches:
+                try:
+                    got = _with_timeout(2.0, lambda: attempt(choice, branch, set(flipped), set(turned), held))
+                except Exception:
+                    got = None
+                if got is None:
+                    continue
+                if got[0]:
+                    agreed += 1
+                    inner += inside(got[1], held)
+                    negatives = negatives or any(got[1][v].evalf(20).as_real_imag()[0] < 0 for v in signable)
+                elif also_fits(got[1]):
+                    several.append((got[1], got[2], got[3]))
+                else:
+                    return agreed, (got[1], got[2], got[3])
+        drawn_ones += agreed
+        if pieces is not None:
+            until = min(deadline, time.monotonic() + 6.0)
+            for point in pieces.turned if turned else pieces.points + pieces.far:
+                got = False
+                if time.monotonic() < until:
+                    try:
+                        got = _with_timeout(2.0, lambda: compared(point, held), default=False)
+                    except Exception:
+                        got = False
+                if got is False:
+                    missed = True
+                elif got is not None and got[0]:
+                    agreed += 1
+                    inner += inside(point, held)
+                    negatives = negatives or any(point[v].evalf(20).as_real_imag()[0] < 0 for v in signable if v in point)
+                elif got is not None and also_fits(point):
+                    several.append((point, got[2], got[3]))
+                elif got is not None:
+                    return agreed, (point, got[2], got[3])
+        return agreed, several[0] if several else None
+
+    def shown(failure: Tuple[Dict[Any, Any], Any, Any]) -> Dict[str, Any]:
+        point, lv, rv = failure
+        values = {back.get(k, k): v for k, v in point.items()}
+        sides = lhs.free_symbols | rhs.free_symbols
+        at = ", ".join(f"{ctx.format_display(k)} = {_format_mp(_eval_numeric(v, {}))}" for k, v in values.items()
+                       if (k in side_calls) or (k in sides and k not in stands))
+        return {"at": at, **_format_pair(lv, rv)}
+
+    def conditional(failure: Tuple[Dict[Any, Any], Any, Any], display: str, tex: str, proved: bool) -> Tuple[str, Dict[str, Any]]:
+        return "CONDITIONAL", {**shown(failure), "condition": display, "conditionTeX": tex, "conditionProved": proved}
+
+    def holds_at(zeros: Sequence[Any], held: Sequence[Any]) -> bool:
+        """Whether the step is seen to hold where these are zero, and never seen to fail there."""
+        seen: List[bool] = []
+        until = min(deadline, time.monotonic() + 3.0)
+        for _ in range(12):
+            for choice, branches in solutions:
+                for branch in branches:
+                    if time.monotonic() > until:
+                        return False
+                    try:
+                        got = _with_timeout(1.0, lambda: attempt(choice, branch, set(), set(), held, zeros))
+                    except Exception:
+                        got = None
+                    if got is not None:
+                        seen.append(got[0])
+        return len(seen) >= 2 and all(seen)
+
+    def proved_for(held: Sequence[Any], strict: Sequence[Any]) -> bool:
+        """Whether the sides are the same for every value of those signs: put in what the equations give for other quantities."""
+        if tol is not None:
+            return False
+        signed = {v: sp.Symbol(v.name, positive=True) if v in strict else sp.Symbol(v.name, nonnegative=True) for v in held}
+        try:
+            if zero((l - r).xreplace(signed)):
+                return True
+            return any(found and not any(set(s) & set(held) for s in found) and all(zero((l - r).xreplace(s).xreplace(signed)) for s in found)
+                       for found in proofs)
+        except Exception:
+            return False
+
+    def signs(failure: Tuple[Dict[Any, Any], Any, Any]) -> Tuple[str, Dict[str, Any]]:
+        """The fewest quantities of unstated sign that, kept from being negative, leave the step holding: added from where it fails,
+        then dropped again where it holds without them, those that the right side doesn't name first."""
+        held: List[Any] = [stands.get(v, v) for v in holding]
+        last = failure
+        while True:
+            blamed = [v for v in unstated if v not in held and not not_negative(last[0][v])]
+            if not blamed:
+                return wrong_at(last)
+            held = held + blamed
+            agreed, found = test(held, [])
+            if found is None:
+                break
+            last = found
+        # Where no values at all have those signs, or only some with zeros among them, the step doesn't hold with them. Too few to tell
+        # by leaves it open.
+        if inner == 0:
+            return wrong_at(failure)
+        if agreed < 4:
+            return "INCONCLUSIVE", {}
+        for q in sorted(held, key=lambda v: v in r.free_symbols):
+            if len(held) > 1 and not holding:
+                fewer = [v for v in held if v != q]
+                agreed, found = test(fewer, [])
+                if found is None and agreed >= 4 and inner:
+                    held = fewer
+        held.sort(key=lambda v: (v not in r.free_symbols, str(back.get(v, v))))
+        # Zero is allowed only where the step is seen to hold at it.
+        strict = [v for v in held if not holds_at([v], held)]
+        if not strict and len(held) > 1 and not holds_at(held, held):
+            strict = held
+        parts = [(sp.Gt if v in strict else sp.Ge)(back.get(v, v), 0, evaluate=False) for v in held]
+        condition = sp.And(*parts, evaluate=False) if len(parts) > 1 else parts[0]
+        tag, extra = conditional(failure, ctx.format_display(condition), ctx.format_latex(condition), proved_for(held, strict))
+        return tag, {**extra, "_held": held}
+
+    # A failure with every unstated sign positive is the step's own.
+    _, failed = test(unstated, [])
+    if failed is not None:
+        return wrong_at(failed)
+    if start is not None:
+        return signs(({stands.get(k, k): v for k, v in start[0].items()}, start[1], start[2]))
+    count, failed = test([], [])
+    if failed is not None:
+        return signs(failed)
+    # Complex values for what has no domain stated: a mismatch there means that it is taken to be real.
+    open_to_any = [v for v in unstated if v in open_to_any]
+    if open_to_any:
+        turned, failed = test([], open_to_any)
+        if failed is not None:
+            if not count:
+                return wrong_at(failed)
+            named = [back.get(v, v) for v in open_to_any]
+            return conditional(failed, ", ".join(f"Element[{ctx.format_display(v)}, Reals]" for v in named),
+                               ", ".join(rf"{ctx.format_latex(v)} \in \mathbb{{R}}" for v in named), False)
+        count += turned
+        if not drawn_ones and not turned:
+            count = 0
+    # Where solving may have left solutions out, or a part was not reached, agreement shows nothing.
+    if (complete if pieces is None else pieces.all) and not missed and count:
+        # What the equations keep from being negative was not left out.
+        either = [v for v in signable if not any(v in choice and all(b[v].is_nonnegative for b in branches) for choice, branches in solutions)]
+        return "NUMERIC_OK", {"points": count, "only": "positive" if either and not negatives else ""}
+    return "INCONCLUSIVE", {}
+
+
+def _slopes_by_term(ast: Any, facts: Sequence[Any] = ()) -> bool:
+    """Whether a derivative by one term, x[j], is taken of others, x[i]. SymPy takes them for unrelated, though i may be j."""
+    if isinstance(ast, wl.Lst):
+        return any(_slopes_by_term(x, facts) for x in ast.items)
+    if not isinstance(ast, wl.Call):
+        return False
+
+    def apart(x: Any, y: Any) -> bool:
+        return isinstance(x, wl.Num) and isinstance(y, wl.Num) and x != y or any(
+            isinstance(f, wl.Call) and f.head == wl.Sym("Unequal") and list(f.args) in ([x, y], [y, x]) for f in facts)
+
+    def others(node: Any, term: Any) -> bool:
+        if isinstance(node, wl.Lst):
+            return any(others(x, term) for x in node.items)
+        if not isinstance(node, wl.Call):
+            return False
+        same = node.head == term.head and len(node.args) == len(term.args) and node != term
+        if same and not any(apart(x, y) for x, y in zip(node.args, term.args)):
+            named = isinstance(term.head, wl.Sym) and term.head.name == "Subscript"
+            if not named or node.args[0] == term.args[0]:
+                return True
+        return others(node.head, term) or any(others(x, term) for x in node.args)
+
+    if isinstance(ast.head, wl.Sym) and ast.head.name == "D" and len(ast.args) > 1:
+        for by in ast.args[1:]:
+            by = by.items[0] if isinstance(by, wl.Lst) and by.items else by
+            if isinstance(by, wl.Call) and others(ast.args[0], by):
+                return True
+    return _slopes_by_term(ast.head, facts) or any(_slopes_by_term(x, facts) for x in ast.args)
+
+
 def _is_plain_symbol(expr: Any) -> bool:
     return isinstance(expr, sp.Symbol)
 
@@ -1782,6 +2420,9 @@ def _is_domain_symbol(sym: sp.Symbol) -> bool:
 def _free_vars(exprs: Sequence[Any]) -> List[sp.Symbol]:
     seen: Dict[str, sp.Symbol] = {}
     for e in exprs:
+        if isinstance(e, (list, tuple)):
+            for v in _free_vars(e):
+                seen.setdefault(v.name, v)
         if hasattr(e, "free_symbols"):
             for s in sorted(e.free_symbols, key=lambda x: x.name):
                 if isinstance(s, sp.Symbol) and not _is_domain_symbol(s) and s.name not in seen:
@@ -1825,6 +2466,27 @@ def _extract_symbol_assumptions(assum_asts: Sequence[Any], ctx: wl.WLContext) ->
         "NonPositiveIntegers": {"integer": True, "nonpositive": True},
     }
 
+    def number(ast: Any) -> Any:
+        try:
+            value = ctx.to_sympy(ast, evaluate=True)
+            return value if value.is_number and value.is_real else None
+        except Exception:
+            return None
+
+    def between(low: Any, strict: bool, high: Any) -> None:
+        """low < high. Names on either side of it are real, and one has a sign where a number on the other settles it."""
+        if (one := sym_key(low)) and (other := sym_key(high)):
+            mark(one, real=True)
+            mark(other, real=True)
+        if (k := sym_key(high)) and (bound := number(low)) is not None:
+            mark(k, real=True)
+            if bound.is_nonnegative:
+                mark(k, **{"positive" if strict or bound.is_positive else "nonnegative": True})
+        if (k := sym_key(low)) and (bound := number(high)) is not None:
+            mark(k, real=True)
+            if bound.is_nonpositive:
+                mark(k, **{"negative" if strict or bound.is_negative else "nonpositive": True})
+
     def visit(ast: Any) -> None:
         if not isinstance(ast, wl.Call) or not isinstance(ast.head, wl.Sym):
             return
@@ -1833,6 +2495,15 @@ def _extract_symbol_assumptions(assum_asts: Sequence[Any], ctx: wl.WLContext) ->
             for a in ast.args:
                 visit(a)
             return
+        sides = list(ast.args)
+        if h in ("Less", "LessEqual", "Greater", "GreaterEqual"):
+            sides = [x for a in ast.args for x in (a, wl.Sym(h))][:-1]
+        if h in ("Less", "LessEqual", "Greater", "GreaterEqual", "Inequality"):
+            for a, op, b in zip(sides[::2], sides[1::2], sides[2::2]):
+                if isinstance(op, wl.Sym) and op.name in ("Less", "LessEqual"):
+                    between(a, op.name == "Less", b)
+                elif isinstance(op, wl.Sym) and op.name in ("Greater", "GreaterEqual"):
+                    between(b, op.name == "Greater", a)
         if h == "Element" and len(ast.args) == 2 and isinstance(ast.args[1], wl.Sym):
             kw = domain_map.get(ast.args[1].name)
             if kw:
@@ -1939,7 +2610,10 @@ def _eval_numeric(expr: Any, subs: Dict[sp.Symbol, Any], dps: int = 35) -> Any:
         return [[_eval_numeric(expr[r, c], subs, dps=dps) for c in range(expr.cols)] for r in range(expr.rows)]
 
     # The point goes in as fractions: as decimals of 20 digits, Cosh[20] - Sinh[20] would already come out wrong.
-    subbed = expr.subs({k: _as_fractions(v) for k, v in subs.items()}) if hasattr(expr, "subs") else expr
+    try:
+        subbed = expr.subs({k: _as_fractions(v) for k, v in subs.items()}) if hasattr(expr, "subs") else expr
+    except (TypeError, ValueError):
+        return None  # A step, a delta function or a comparison has no value at a complex number.
     with mpmath.workdps(dps):
         try:
             return _mp_eval(subbed)
@@ -2326,6 +3000,16 @@ def _check_assumptions_consistency(
             if len(eqs) > 1 and any(abs(ev - e2) > 0 for e2 in eqs):
                 return "clash", []
 
+    # One sum over an unknown function that nothing else speaks of can be given the value it is said to have.
+    totals = {t for p in parts if hasattr(p, "atoms") for t in p.atoms(sp.Sum, sp.Product) if t.atoms(sp.core.function.AppliedUndef)}
+    if len(totals) == 1:
+        total = next(iter(totals))
+        named = {f.func for f in total.atoms(sp.core.function.AppliedUndef)}
+        rest = [p for p in parts if not (isinstance(p, sp.Equality) and (p.lhs == total and p.rhs.is_number or p.rhs == total and p.lhs.is_number))]
+        if len(rest) == len(parts) - 1 and not any(f.func in named for p in rest if hasattr(p, "atoms") for f in p.atoms(sp.core.function.AppliedUndef)):
+            state, trusted = _check_assumptions_consistency(rest, rng, assump_map)
+            return state, list(parts) if state == "fine" else trusted
+
     # Check if there are any unknown function applications or special functions in assumptions
     has_unknown_funcs = any(bool(p.atoms(sp.core.function.AppliedUndef)) for p in parts if hasattr(p, "atoms"))
     has_transcendental = any(
@@ -2352,6 +3036,21 @@ def _check_assumptions_consistency(
         pt = _draw_point(vars_list, assump_map, rng)
         if all(_eval_pred(p, pt) is True for p in parts):
             return "fine", list(parts)
+
+    # Functions that are constant are the simplest that could meet what is said.
+    funcs = sorted({f.func for p in parts if hasattr(p, "atoms") for f in p.atoms(sp.core.function.AppliedUndef) if f.func.__name__ not in ("Element", "ForAll")}, key=str)
+    if 0 < len(funcs) <= 3:
+        for values in itertools.product((1, 0, 2, -1), repeat=len(funcs)):
+            table = dict(zip(funcs, map(sp.Integer, values)))
+            try:
+                flat = [p.args[1] if isinstance(p, sp.core.function.AppliedUndef) and p.func.__name__ == "ForAll" and len(p.args) == 2 else p for p in parts]
+                flat = [p.replace(lambda n: isinstance(n, sp.core.function.AppliedUndef) and n.func in table, lambda n: table[n.func]).doit() for p in flat]
+            except Exception:
+                continue
+            for _ in range(5):
+                pt = _draw_point(vars_list, assump_map, rng)
+                if all(p is sp.true or p is not sp.false and _eval_pred(p, pt) is True for p in flat):
+                    return "fine", list(parts)
 
     # Collect individually satisfiable parts as trusted
     trusted: List[Any] = []
@@ -2479,6 +3178,30 @@ def _simplify_zero(diff: Any, timeout_s: float = 5.0) -> Any:
         return None
 
     return _with_timeout(timeout_s, work, default=None)
+
+
+def _atoms_of(expr: Any, *kinds: Any) -> Set[Any]:
+    if isinstance(expr, (list, tuple)):
+        return {a for e in expr for a in _atoms_of(e, *kinds)}
+    return set(expr.atoms(*kinds)) if hasattr(expr, "atoms") else set()
+
+
+def _deltas_agree(diff: Any, assump_map: Dict[str, Dict[str, Any]]) -> bool:
+    """Whether terms with delta functions of one real variable cancel once each delta is taken at its own point."""
+    if not hasattr(diff, "expand"):
+        return False
+    if sp.expand(diff) == 0:
+        return True
+    symbols = {s for d in diff.atoms(sp.DiracDelta) for s in d.args[0].free_symbols}
+    for x in symbols:
+        others = symbols - {x}
+        if all(assump_map.get(s.name, {}).get("real") or assump_map.get(s.name, {}).get("positive") for s in others):
+            try:
+                if sp.expand(diff.expand(diracdelta=True, wrt=x)) == 0:
+                    return True
+            except Exception:
+                continue
+    return False
 
 
 def _surely_nonzero(expr: Any, point: Dict[sp.Symbol, Any]) -> bool:
@@ -2612,6 +3335,565 @@ def _search_for_failure(claim: Any, starts: Sequence[Dict[sp.Symbol, Any]], vars
                 if max(steps) < 1e-7:
                     break
     return None
+
+
+_CASE_HEADS = (sp.Abs, sp.sign, sp.Max, sp.Min)
+_TAME_HEADS = _CASE_HEADS + (sp.exp, sp.log, sp.sin, sp.cos, sp.tan, sp.sinh, sp.cosh, sp.tanh, sp.asin, sp.acos, sp.atan)
+
+
+def _has_cases(c: Any) -> bool:
+    """Whether a condition may hold in several separate parts, as |x| == |y|, x^2 == 4 or p || q. A linear one leaves one piece, and so
+    does one that only leaves something out."""
+    if isinstance(c, sp.And):
+        return any(_has_cases(a) for a in c.args)
+    if not isinstance(c, sp.core.relational.Relational):
+        return isinstance(c, sp.logic.boolalg.BooleanFunction)
+    if isinstance(c, sp.Unequality):
+        return False
+    gap = c.lhs - c.rhs
+    if gap.atoms(*_CASE_HEADS):
+        return True
+    if any(not isinstance(f, _TAME_HEADS) for f in gap.atoms(sp.Function)):
+        return False
+    try:
+        return sp.Poly(gap, *sorted(gap.free_symbols, key=str)).total_degree() > 1
+    except Exception:
+        return True
+
+
+class _TooMany(Exception):
+    """Conditions with too many cases to go through."""
+
+
+class _Parts:
+    """Values from every part of what the conditions allow. A condition with several cases holds in parts that random values with their
+    signs turned may never reach, and agreement in one part says nothing of the others. The conditions are taken apart at "or", at
+    absolute values, at factors and at roots, and values are drawn in each part, with either sign of the quantities in "own" wherever
+    the part has it. As quodParts in check.wl.
+
+    points: real values. far: large ones. turned: complex values, for quantities in "loose". all: whether each part was reached or
+    shown to be empty."""
+
+    def __init__(self, conditions: Sequence[Any], own: Sequence[Any], loose: Sequence[Any], assump_map: Dict[str, Dict[str, Any]],
+                 rng: random.Random, until: float, few: bool = False) -> None:
+        self.rng, self.until, self.few, self.assump_map = rng, until, few, assump_map
+        self.points: List[Dict[Any, Any]] = []
+        self.far: List[Dict[Any, Any]] = []
+        self.turned: List[Dict[Any, Any]] = []
+        self.all = True
+        self.big = False
+        numbers = {abs(r) for c in conditions for r in c.atoms(sp.Rational) if r != 0 and abs(r) < 10**6}
+        self.written = sorted(float(r) for r in numbers)[:8]
+        self.conditions = list(conditions)
+        whole = _free_vars(list(conditions) + list(own))
+        self.own, self.loose = [v for v in whole if v in set(own)], set(loose)
+        groups: List[Tuple[List[Any], List[Any]]] = []
+        left = list(whole)
+        while left:
+            known = {left[0]}
+            while True:
+                grown = known.union(*[c.free_symbols & set(whole) for c in conditions if c.free_symbols & known])
+                if grown == known:
+                    break
+                known = grown
+            groups.append(([v for v in whole if v in known], [c for c in conditions if c.free_symbols & known]))
+            left = [v for v in left if v not in known]
+        drawn: List[Tuple[List[Any], List[Any], List[Any]]] = []
+        for names, given in groups:
+            if not given:
+                drawn.append(([_draw_point(names, assump_map, rng, flipped=frozenset(v for v in names if self.either(v) and rng.random() < 0.5))
+                               for _ in range(8)], [], []))
+                continue
+            cased = any(_has_cases(c) for c in given)
+            got = self.reach(names, given, [v for v in names if v in self.own] if cased else [])
+            if got is None or not got[0]:
+                self.all = False
+                return
+            drawn.append(got)
+        most = max(len(g[0]) for g in drawn)
+        # Each point of each group at least once, and with others of the other groups.
+        count = max(most, min(40, most * (2 if sum(len(g[0]) > 1 for g in drawn) > 1 else 1)))
+        columns = []
+        for points, _, _ in drawn:
+            points = rng.sample(points, len(points))
+            columns.append([points[k % len(points)] for k in range(count)])
+        self.points = [{k: v for part in row for k, v in part.items()} for row in zip(*columns)]
+        for place, (_, far, _) in enumerate(drawn):
+            for point in far[:24]:
+                self.far.append({k: v for i, g in enumerate(drawn) for k, v in (point if i == place else rng.choice(g[0])).items()})
+        if any(g[2] for g in drawn):
+            self.turned = [{k: v for g in drawn for k, v in rng.choice(g[2] or g[0]).items()} for _ in range(min(12, 2 * max(len(g[2]) for g in drawn)))]
+
+    def props(self, v: Any) -> Dict[str, Any]:
+        return self.assump_map.get(v.name, {})
+
+    def either(self, v: Any) -> bool:
+        return not any(self.props(v).get(k) for k in ("positive", "negative", "nonnegative", "nonpositive"))
+
+    def met(self, c: Any, point: Dict[Any, Any]) -> bool:
+        if isinstance(c, sp.Equality):
+            a, b = _eval_numeric(c.lhs, point, dps=50), _eval_numeric(c.rhs, point, dps=50)
+            if a is not None and b is not None and not isinstance(a, list) and not isinstance(b, list):
+                return bool(abs(a - b) <= mpmath.mpf("1e-20") * (1 + max(abs(a), abs(b))))
+        return _claim_truth(c, point) is True or _eval_pred(c, point) is True if not isinstance(c, (sp.Equality, *_INEQUALITIES)) \
+            else _claim_truth(c, point) is True or _claim_truth(c, point, True) is True
+
+    # Taking the conditions apart. A case is a list of (expression, sort): the expression is zero, "=", or positive, ">", or not negative, ">=".
+
+    def cases(self, c: Any) -> List[List[Tuple[Any, str]]]:
+        if c is sp.true:
+            return [[]]
+        if c is sp.false:
+            return []
+        if isinstance(c, sp.And):
+            return self.both([self.cases(a) for a in c.args])
+        if isinstance(c, sp.Or):
+            return [case for a in c.args for case in self.cases(a)]
+        if isinstance(c, sp.Not) and isinstance(c.args[0], sp.core.relational.Relational):
+            return self.cases(c.args[0].negated)
+        if isinstance(c, sp.logic.boolalg.BooleanFunction):
+            plain = sp.to_nnf(c, simplify=False)
+            if isinstance(plain, (sp.And, sp.Or)):
+                return self.cases(plain)
+            raise _TooMany
+        if isinstance(c, sp.Equality):
+            return self.smooth(c.lhs - c.rhs, "=")
+        if isinstance(c, _INEQUALITIES):
+            return self.smooth(c.gts - c.lts, ">" if isinstance(c, (sp.StrictGreaterThan, sp.StrictLessThan)) else ">=")
+        # What else is said, as Element[x, Integers] or x != 0, is only looked at in the values.
+        return [[]]
+
+    def both(self, lists: Sequence[List[List[Tuple[Any, str]]]]) -> List[List[Tuple[Any, str]]]:
+        out: List[List[Tuple[Any, str]]] = [[]]
+        for one in lists:
+            out = [a + b for a in out for b in one if not self.clash(a + b)]
+            if len(out) > 300 or time.monotonic() > self.until:
+                raise _TooMany
+        return out
+
+    @staticmethod
+    def clash(case: Sequence[Tuple[Any, str]]) -> bool:
+        return any(e.is_number and not (e == 0 if s == "=" else e > 0 if s == ">" else e >= 0) for e, s in case if e.is_number and e.is_real)
+
+    def smooth(self, gap: Any, sort: str) -> List[List[Tuple[Any, str]]]:
+        """The cases of an expression with absolute values, signs and the like."""
+        nodes = [n for n in gap.atoms(*_CASE_HEADS) if not any(a.atoms(*_CASE_HEADS) for a in n.args)]
+        if not nodes:
+            return self.factors(gap, sort)
+        node = min(nodes, key=str)
+        if isinstance(node, (sp.Abs, sp.sign)):
+            of = node.args[0]
+            if of.is_real is not True and any(s.is_real is not True for s in of.free_symbols):
+                raise _TooMany
+            picks = [([(of, ">")], of if isinstance(node, sp.Abs) else sp.Integer(1)), ([(-of, ">")], -of if isinstance(node, sp.Abs) else sp.Integer(-1)),
+                     ([(of, "=")], sp.Integer(0))]
+        else:
+            way = 1 if isinstance(node, sp.Max) else -1
+            picks = [([(way * (a - b), ">=") for b in node.args if b != a], a) for a in node.args]
+        out = []
+        for extra, value in picks:
+            for more in self.smooth(gap.xreplace({node: value}), sort):
+                if not self.clash(extra + more):
+                    out.append(extra + more)
+        if len(out) > 300:
+            raise _TooMany
+        return out
+
+    def factors(self, gap: Any, sort: str) -> List[List[Tuple[Any, str]]]:
+        gap = sp.nsimplify(gap, rational=True) if gap.atoms(sp.Float) else gap
+        if gap.is_number:
+            return [] if self.clash([(gap, sort)]) else [[]]
+        over, under = sp.fraction(sp.factor(sp.together(gap)))
+        if sort == "=":
+            bases = [f.base if isinstance(f, sp.Pow) and f.exp.is_positive else f for f in sp.Mul.make_args(over)]
+            for k, b in enumerate(bases):
+                if isinstance(b, sp.Add) and len(b.args) == 2:
+                    # e^x == e^y holds only where x == y.
+                    ratio = sp.powsimp(-b.args[0] / b.args[1])
+                    bases[k] = ratio.exp if isinstance(ratio, sp.exp) and ratio.exp.is_real else b
+            return [[(b, "=")] for b in dict.fromkeys(bases) if not b.is_number and b.is_zero is not False and not self.rootless(b)]
+        # Each way for the factors to have the sign that is asked for together.
+        sign, odd, even = 1, [], []
+        for f in sp.Mul.make_args(over) + sp.Mul.make_args(under):
+            if f.is_positive or f.is_negative:
+                sign *= 1 if f.is_positive else -1
+            elif isinstance(f, sp.Pow) and f.exp.is_Integer:
+                (even if f.exp % 2 == 0 else odd).append(f.base)
+            elif f.is_nonnegative or f.is_nonpositive:
+                sign *= 1 if f.is_nonnegative else -1
+                even.append(f)
+            else:
+                odd.append(f)
+        nought = [[(b, "=")] for b in dict.fromkeys(even)] if sort == ">=" else []
+        if not odd:
+            return [[]] if sign > 0 else nought
+        if len(odd) > 4:
+            return [[(gap, sort)]] + nought
+        out = []
+        for signs in itertools.product((1, -1), repeat=len(odd)):
+            if math.prod(signs) == sign:
+                out.append([(f if s > 0 else -f, sort) for f, s in zip(odd, signs)])
+        return out + nought
+
+    @staticmethod
+    def rootless(e: Any) -> bool:
+        """Whether a polynomial of one quantity has no real root."""
+        try:
+            return len(e.free_symbols) == 1 and e.is_polynomial() and sp.Poly(e).count_roots() == 0
+        except Exception:
+            return False
+
+    # Values in a part.
+
+    def solved(self, zeros: Sequence[Any], order: Sequence[Any]) -> List[Dict[Any, Any]]:
+        """What the equations of a case give for some quantities in terms of the others, for each root."""
+        zeros = [z for z in zeros if z != 0]
+        if not zeros:
+            return [{}]
+        if any(z.is_number for z in zeros):
+            return []
+        gap = min(zeros, key=lambda z: len(z.free_symbols))
+        best = None
+        for v in reversed([v for v in order if v in gap.free_symbols]):
+            try:
+                poly = sp.Poly(gap, v)
+                rank = (poly.degree(), not poly.LC().is_number)
+                if poly.degree() > 2 and gap.free_symbols != {v}:
+                    rank = (9, True)
+            except Exception:
+                rank = (9, True)
+            if best is None or rank < best[0]:
+                best = (rank, v)
+        rank, v = best
+        if rank[0] == 9 and not self.once(gap, v):
+            # Solving such an equation may leave some of its solutions out.
+            self.all = False
+        others = [w for w in order if w != v]
+        if rank[0] == 2:
+            poly = sp.Poly(gap, v)
+            under = sp.factor(poly.discriminant())
+            if under.is_nonpositive and not under.is_negative:
+                # As x^2 + y^2 == 0: only where the root is a double one.
+                double = -poly.coeff_monomial(v) / (2 * poly.LC())
+                out = []
+                for rest in self.solved([sp.numer(sp.together(z.xreplace({v: double}))).expand() for z in zeros if z is not gap] + [-under], others):
+                    out.append({**rest, v: sp.simplify(double.xreplace(rest))})
+                return out
+        try:
+            roots = _with_timeout(max(0.1, min(2.0, self.until - time.monotonic())), lambda: sp.real_roots(sp.Poly(gap, v), multiple=False) if 2 < rank[0] < 9 else sp.solve(gap, v))
+            roots = [root.evalf(45) if root.atoms(sp.CRootOf) else root for root in (r[0] if isinstance(r, tuple) else r for r in roots)]
+        except Exception:
+            roots = None
+        if roots is None:
+            self.all = False
+            return []
+        out = []
+        for root in roots:
+            if root.has(sp.I) or v in root.free_symbols or root.is_real is False:
+                continue
+            for rest in self.solved([sp.together(z.xreplace({v: root})).as_numer_denom()[0].expand() for z in zeros if z is not gap], others):
+                out.append({**rest, v: root.xreplace(rest)})
+        return out
+
+    @staticmethod
+    def once(gap: Any, v: Any) -> bool:
+        """Whether an equation has one real solution at most, as e^(2 x) == a or x^(1/2) == a."""
+        nodes = [n for n in gap.atoms(sp.exp, sp.log, sp.sinh, sp.tanh, sp.atan, sp.Pow) if v in n.free_symbols]
+        outer = [n for n in nodes if not any(n in o.atoms(type(n)) for o in nodes if o != n)]
+        if len(outer) != 1:
+            return False
+        node, mark = outer[0], sp.Dummy("mark")
+        inner, rest = node.args[0], gap.xreplace({node: mark})
+        if isinstance(node, sp.Pow) and not (node.exp.is_Rational and (node.exp.q > 1 or node.exp.p % 2)):
+            return False
+        return v not in rest.free_symbols and rest.is_polynomial(mark) and sp.degree(rest, mark) == 1 and inner.is_polynomial(v) and sp.degree(inner, v) == 1
+
+    def size(self) -> float:
+        if self.big:
+            return self.rng.choice([37.0, 413.0] + [1.5 * w + 0.1 for w in self.written if 4 < w < 1e5])
+        low, high = self.rng.choices([(0.35, 4.65), (0.02, 0.98), (4.0, 20.0)], weights=[2, 1, 1])[0]
+        return self.rng.uniform(low, high)
+
+    def pick(self, free: Sequence[Any], bounds: Sequence[Tuple[Any, Any, List[Any], bool]]) -> Optional[Dict[Any, Any]]:
+        """Values for the free quantities one after the other, each within what the bounds leave it."""
+        at: Dict[Any, Any] = {}
+        order = self.rng.sample(list(free), len(free))
+        waiting = list(bounds)
+        for n, v in enumerate(order):
+            ranges = [(-math.inf, math.inf)]
+            known = set(order[:n + 1])
+            for bound in [b for b in waiting if v in b[0].free_symbols and b[0].free_symbols <= known]:
+                waiting.remove(bound)
+                f, call, names, _ = bound
+                def value(x: Any) -> Any:
+                    y = call(*[x if s == v else float(at[s]) for s in names])
+                    return y if isinstance(y, (int, float)) and math.isfinite(y) else None
+                degree = sp.degree(f, v) if f.is_polynomial(v) else 9
+                if degree > 2:
+                    continue
+                c, p, m = value(0.0), value(1.0), value(-1.0)
+                if None in (c, p, m):
+                    return None
+                a, b = ((p + m) / 2 - c if degree == 2 else 0.0), (p - m) / 2
+                if abs(a) < 1e-12:
+                    allowed = [(-c / b, math.inf)] if b > 1e-12 else [(-math.inf, -c / b)] if b < -1e-12 else [(-math.inf, math.inf)] if c >= -1e-12 else []
+                else:
+                    under = b * b - 4 * a * c
+                    if under <= 0:
+                        allowed = [(-math.inf, math.inf)] if a > 0 else []
+                    else:
+                        one, two = sorted(((-b - math.sqrt(under)) / (2 * a), (-b + math.sqrt(under)) / (2 * a)))
+                        allowed = [(-math.inf, one), (two, math.inf)] if a > 0 else [(one, two)]
+                ranges = [(max(p1, q1), min(p2, q2)) for p1, p2 in ranges for q1, q2 in allowed if max(p1, q1) <= min(p2, q2)]
+            if not ranges:
+                return None
+            low, high = self.rng.choice(ranges)
+            if self.props(v).get("integer"):
+                least = math.ceil(low - 1e-9) if low > -math.inf else (math.floor(high) - 6 if high < math.inf else -7)
+                most = math.floor(high + 1e-9) if high < math.inf else least + (6 if low > -math.inf else 14)
+                if least > most:
+                    return None
+                at[v] = sp.Integer(self.rng.randint(least, most))
+                continue
+            if low == -math.inf and high == math.inf:
+                x, room = self.size() * self.rng.choice((1, -1)), 1.0
+            elif high == math.inf:
+                room = self.size()
+                x = low + room
+            elif low == -math.inf:
+                room = self.size()
+                x = high - room
+            else:
+                room = high - low
+                x = low + room * self.rng.uniform(0.04, 0.96)
+            at[v] = sp.Rational(x).limit_denominator(max(20, min(10**9, int(20 / max(room, 1e-8)))))
+        return at
+
+    def empty(self, case: Sequence[Tuple[Any, str]]) -> bool:
+        """Whether a case is shown to hold nowhere: not even with each product and each function in it taken for a quantity of its own."""
+        rows: List[Tuple[Dict[Any, Any], Any, str]] = []
+        seen: Set[Any] = set()
+
+        def linear(e: Any) -> Tuple[Dict[Any, Any], Any]:
+            row: Dict[Any, Any] = {}
+            alone = sp.Integer(0)
+            for term, factor in sp.expand(e).as_coefficients_dict().items():
+                if term.is_number:
+                    alone += factor * term
+                    continue
+                row[term] = row.get(term, 0) + factor
+                if term not in seen:
+                    seen.add(term)
+                    for sort, way, said in ((">", 1, term.is_positive), (">", -1, term.is_negative), (">=", 1, term.is_nonnegative), (">=", -1, term.is_nonpositive)):
+                        if said:
+                            rows.append(({term: sp.Integer(way)}, sp.Integer(0), sort))
+                            break
+            return row, alone
+
+        for e, sort in case:
+            row, alone = linear(e)
+            rows.append((row, alone, sort))
+            if sort == "=":
+                rows.append(({t: -f for t, f in row.items()}, -alone, ">="))
+        if any(not f.is_rational for row, alone, _ in rows for f in [alone, *row.values()]):
+            return False
+        # Fourier and Motzkin: one quantity after the other is taken out, until only numbers are left.
+        while True:
+            if any(not row and not (alone > 0 if sort == ">" else alone >= 0) for row, alone, sort in rows):
+                return True
+            rows = [r for r in rows if r[0]]
+            if not rows or len(rows) > 400 or time.monotonic() > self.until:
+                return False
+            term = min({t for row, _, _ in rows for t in row},
+                       key=lambda t: (sum(bool(r[0].get(t, 0) > 0) for r in rows) * sum(bool(r[0].get(t, 0) < 0) for r in rows), str(t)))
+            above, below = [r for r in rows if r[0].get(term, 0) > 0], [r for r in rows if r[0].get(term, 0) < 0]
+            rows = [r for r in rows if term not in r[0]]
+            for one, first, sort1 in above:
+                for two, second, sort2 in below:
+                    f, g = -two[term], one[term]
+                    row = {t: f * one.get(t, 0) + g * two.get(t, 0) for t in {**one, **two} if t != term}
+                    rows.append(({t: x for t, x in row.items() if x != 0}, f * first + g * second, ">" if ">" in (sort1, sort2) else ">="))
+
+    def reach(self, names: Sequence[Any], given: Sequence[Any], mine: Sequence[Any]) -> Optional[Tuple[List[Any], List[Any], List[Any]]]:
+        """Points in every part of one group of conditions, with either sign of the quantities in "mine"."""
+        def real(v: Any) -> Any:
+            props = {k: True for k in ("positive", "negative", "nonnegative", "nonpositive", "integer", "nonzero") if self.props(v).get(k)}
+            return sp.Dummy(v.name, **(props or {}), **({} if props.get("integer") or any(k in props for k in ("positive", "negative", "nonnegative", "nonpositive")) else {"real": True}))
+        stand = {v: real(v) for v in names}
+        back = {d: v for v, d in stand.items()}
+        order = [stand[v] for v in mine] + [stand[v] for v in names if v not in mine]
+        try:
+            cases = self.both([self.cases(c.xreplace(stand) if hasattr(c, "xreplace") else c) for c in given])
+        except _TooMany:
+            return None
+        points: List[Any] = []
+        far: List[Any] = []
+        turned: List[Any] = []
+        declared = [(d, ">") if d.is_positive else (-d, ">") if d.is_negative else (d, ">=") if d.is_nonnegative else (-d, ">=") if d.is_nonpositive else None for d in order]
+        for case in cases:
+            case = [(e, s) for e, s in dict.fromkeys(case) if not e.is_number] + [d for d in declared if d is not None]
+            if time.monotonic() > self.until:
+                return None
+            found_any = False
+            roots = self.solved([e for e, s in case if s == "="], order)
+            for root in roots:
+                free = [d for d in order if d not in root]
+                rest = [(sp.together(e.xreplace(root)), s) for e, s in case if s != "="]
+                # A root is real where what stands under it isn't negative.
+                rest += [(p.base, ">=") for x in root.values() for p in x.atoms(sp.Pow) if p.exp.is_Rational and p.exp.q % 2 == 0 and not p.base.is_nonnegative]
+                if self.clash(rest):
+                    continue
+                turnable = [d for d in order if d in {stand[v] for v in mine} and not d.is_nonnegative and not d.is_nonpositive
+                            and not (d in root and root[d].is_number)]
+                if len(turnable) <= 4:
+                    wants = [dict(zip(turnable, s)) for s in itertools.product((1, -1), repeat=len(turnable))]
+                else:
+                    wants = [dict.fromkeys(turnable, 1), dict.fromkeys(turnable, -1)] + [{**dict.fromkeys(turnable, 1), d: -1} for d in turnable] + [
+                        {d: self.rng.choice((1, -1)) for d in turnable} for _ in range(8)]
+                for want in wants:
+                    got, large = self.draw(root, free, rest + [(sp.together(root.get(d, d)) * s, ">") for d, s in want.items()], given, back, order)
+                    if got:
+                        found_any = True
+                        points += got
+                        far += large
+                    elif not free and not root:
+                        continue
+                if turned is not None and any(back[d] in self.loose for d in order):
+                    turned += self.turn(root, free, given, back, order, points[-2:] if found_any else [])
+            # A part of which nothing was found is empty only where that is shown.
+            if not found_any and not self.empty(case):
+                got = []
+                for root in roots:
+                    free = [d for d in order if d not in root]
+                    got += self.draw(root, free, [(sp.together(e.xreplace(root)), s) for e, s in case if s != "="], given, back, order)[0]
+                if got:
+                    points += got
+                else:
+                    self.all = False
+        unique = list({tuple(sorted(((k.name, v) for k, v in p.items()), key=lambda x: x[0])): p for p in points}.values())
+        return unique, far, turned
+
+    def draw(self, root: Dict[Any, Any], free: Sequence[Any], case: Sequence[Tuple[Any, str]], given: Sequence[Any], back: Dict[Any, Any],
+             order: Sequence[Any]) -> Tuple[List[Any], List[Any]]:
+        if self.clash(case):
+            return [], []
+        case = [(e, s) for e, s in case if not e.is_number]
+        # Over a denominator the sign is that of the product.
+        bounds = []
+        for e, sort in case:
+            over, under = sp.fraction(e)
+            e = over if under.is_positive else -over if under.is_negative else sp.expand(over * under)
+            names = sorted(e.free_symbols, key=lambda s: s.name)
+            if not set(names) <= set(free):
+                return [], []
+            bounds.append((e, sp.lambdify(names, e, modules="math"), names, sort == ">"))
+        got: List[Any] = []
+        large: List[Any] = []
+
+        def one() -> Optional[Dict[Any, Any]]:
+            try:
+                at = self.pick(free, bounds)
+                if at is None or any(value < -1e-12 or strict and value <= 0 for value, strict in ((call(*[float(at[s]) for s in names]), strict) for _, call, names, strict in bounds)):
+                    return None
+            except (ValueError, OverflowError, ZeroDivisionError, TypeError):
+                return None
+            point = {back[d]: at[d] if d in at else root[d].xreplace(at) for d in order}
+            if any(x.has(sp.zoo, sp.nan, sp.oo) for x in point.values()):
+                return None
+            for v, x in point.items():
+                props = self.props(v)
+                if props.get("integer") and x.is_integer is not True or any(props.get(k) for k in ("nonzero", "positive", "negative")) and x.is_zero is not False:
+                    return None
+            return point if all(self.met(c, point) for c in given) else None
+
+        # Where a condition was not used to draw by, as a remainder, more tries are needed.
+        odd = any(not isinstance(c, (sp.Equality, sp.Unequality, sp.And, sp.Or, *_INEQUALITIES)) or
+                  any(not isinstance(f, _TAME_HEADS) for f in c.atoms(sp.Function)) for c in given)
+        for tries in range(1 if not free else 80 if odd else 40):
+            if len(got) >= (1 if self.few else 2) or time.monotonic() > self.until:
+                break
+            point = one()
+            if point is not None and point not in got:
+                got.append(point)
+        if got and free and not self.few:
+            self.big = True
+            point = one()
+            self.big = False
+            if point is not None:
+                large.append(point)
+        return got, large
+
+    def turn(self, root: Dict[Any, Any], free: Sequence[Any], given: Sequence[Any], back: Dict[Any, Any], order: Sequence[Any], found: Sequence[Any]) -> List[Any]:
+        """Complex values: a real point turned by phases, or the equations of a part at complex values of the rest."""
+        def phase() -> Any:
+            angle = self.rng.uniform(-3, 3)
+            return sp.Rational(round(math.cos(angle) * 100), 100) + sp.I * sp.Rational(round(math.sin(angle) * 100), 100)
+
+        def unit() -> Any:
+            m, n = self.rng.randint(1, 9), self.rng.randint(1, 9)
+            return (sp.Integer(m * m - n * n) + 2 * m * n * sp.I * self.rng.choice((1, -1))) / (m * m + n * n)
+
+        got = []
+        for point in found:
+            same = unit()
+            got.append({v: sp.expand(x * same) if v in self.loose else x for v, x in point.items()})
+            got.append({v: sp.expand(x * unit()) if v in self.loose else x for v, x in point.items()})
+        if found:
+            for _ in range(2):
+                at = {d: sp.expand(sp.Rational(round(self.size() * 100), 100) * phase()) if back[d] in self.loose else self.rng.choice(found)[back[d]] for d in free}
+                got.append({back[d]: at[d] if d in at else sp.expand(root[d].xreplace(at)) for d in order})
+        return [p for p in got if any(x.has(sp.I) for x in p.values()) and not any(x.has(sp.zoo, sp.nan) for x in p.values()) and all(self.met(c, p) for c in given)]
+
+
+def _parts_of(conditions: Sequence[Any], own: Sequence[Any], loose: Sequence[Any], assump_map: Dict[str, Dict[str, Any]], rng: random.Random,
+              deadline: float, few: bool = False, sides: Sequence[Any] = ()) -> Optional[_Parts]:
+    """The parts of what the conditions allow the quantities in "own", or None where no condition on them has cases, so that random
+    values will do. A sum, an integral or a function's value counts as one more quantity, that of the step where "sides" name it."""
+    beside = _atoms_of(list(sides), sp.core.function.AppliedUndef, sp.Derivative, sp.Integral, sp.Sum, sp.Product, sp.Limit)
+    flat = [p for c in conditions for p in _flatten_and(c) if isinstance(p, sp.Basic)]
+    calls = sorted({n for c in flat for n in c.atoms(sp.core.function.AppliedUndef, sp.Derivative, sp.Integral, sp.Sum, sp.Product, sp.Limit)
+                    if not (isinstance(n, sp.core.function.AppliedUndef) and n.func.__name__ == "Element")}, key=lambda n: -sp.count_ops(n))
+    stands = {n: sp.Dummy(f"value {k}", **_stated_of(n, flat)) for k, n in enumerate(calls)}
+    known = {**assump_map, **{d.name: _stated_of(n, flat) for n, d in stands.items()}}
+    flat = [c for c in (c.xreplace(stands) for c in flat) if c is not sp.true]
+    linked = set(own) | {d for n, d in stands.items() if n in beside}
+    while True:
+        grown = linked.union(*[c.free_symbols for c in flat if c.free_symbols & linked])
+        if grown == linked:
+            break
+        linked = grown
+    if not any(_has_cases(c) and c.free_symbols & linked for c in flat):
+        return None
+    limit = min(6.0, max(0.5, deadline - time.monotonic()))
+    parts: List[_Parts] = []
+
+    def work() -> bool:
+        parts.append(_Parts(flat, own, loose, known, rng, time.monotonic() + 0.8 * limit, few))
+        return True
+
+    try:
+        done = _with_timeout(limit, work, default=False)
+    except Exception:
+        done = False
+    if not done or not parts:
+        blank = object.__new__(_Parts)
+        blank.points, blank.far, blank.turned, blank.all = [], [], [], False
+        return blank
+    made = set(stands.values())
+    for kind in (parts[0].points, parts[0].far, parts[0].turned):
+        for k, point in enumerate(kind):
+            kind[k] = {v: x for v, x in point.items() if v not in made}
+    return parts[0]
+
+
+def _has_no_value(expr: Any, point: Dict[Any, Any]) -> bool:
+    """Whether an expression is undefined at a point, as 1/x at 0."""
+    if isinstance(expr, (list, tuple)):
+        return any(_has_no_value(e, point) for e in expr)
+    try:
+        return bool(expr.subs(point).has(sp.nan, sp.zoo, sp.oo, -sp.oo))
+    except Exception:
+        return False
 
 
 def _symbol_assumptions_clash(assump_map: Dict[str, Dict[str, Any]]) -> bool:
@@ -2796,6 +4078,598 @@ def _check_equations_non_vanishing(
     return None
 
 
+class _NoRule(Exception):
+    """The rules for sums and integrals of unnamed terms don't reach this step."""
+
+
+class _Rules:
+    """Sums, products and integrals of terms and functions known only by name, as `quodRules` in check.wl.
+
+    Both sides are brought to one form by rules that hold for all such terms. A finite sum is taken apart term by term and written with
+    its value up to each of its two ends, its index moved so that a term is plain a(i). An integral likewise, with parts integrated so
+    that derivatives leave the first function. An integral is taken apart only over a finite range and where all that is known in it is
+    continuous. Else, as for infinite ranges, it is used only whole, since its parts may not exist: f(x + 1) - f(x) over all x need not
+    give 0. So "proved" holds wherever what is written exists. Where that shows nothing, sums are written out for a few whole numbers
+    with random numbers for the terms.
+    """
+
+    IX = [sp.Dummy(f"ix{i}") for i in range(4)]
+    LG = sp.Function("lg__")  # A logarithm in name only: products are kept as sums of these.
+
+    def __init__(self, left: Any, right: Any, facts: Sequence[Any], rng: random.Random):
+        self.rng = rng
+        self.tokens: Dict[Any, Any] = {}  # Symbol -> (kinds, body, ends), or ("whole", kind, body, lo, hi).
+        self.names: Dict[Any, Any] = {}
+        self.raised: Dict[str, Tuple[str, int]] = {}  # Derivatives of functions, as functions of their own.
+        self.powers: Dict[Any, Tuple[bool, Any]] = {}  # Symbol -> (is it positive, the logarithm).
+        self.said = [f for fact in facts for f in _flatten_and(fact)]
+        self.sides = [self.renamed(self.plain(e)) for e in (left, right)]
+        if not any(self.is_call(c) for e in self.sides for b in _atoms_of(e, sp.Sum, sp.Integral, sp.Product) for c in b.function.atoms(sp.Function)):
+            raise _NoRule
+        self.free: Set[Any] = set().union(*(e.free_symbols for e in self.sides))
+        self.heads = {c.func for e in self.sides for c in e.atoms(sp.Function) if self.is_call(c)}
+        self.general = [self.about(f) for f in self.said]
+        self.positive = {g[:2] for g in self.general if g and g[2] == "positive"}
+        self.real = {g[:2] for g in self.general if g}
+        # Limits of sums are whole numbers. One of which nothing more is said is taken to be at least 1.
+        ends = [x for e in self.sides for b in _atoms_of(e, sp.Sum, sp.Product) for lim in b.limits for x in lim[1:]]
+        bound = {v for e in self.sides for b in _atoms_of(e, sp.Sum, sp.Product, sp.Integral) for v in b.variables}
+        self.usual = sorted(set().union(*(x.free_symbols for x in ends)) - bound, key=lambda s: s.name) if ends else []
+        spoken = set().union(set(), *(f.free_symbols for f in self.said if isinstance(f, sp.core.relational.Relational)))
+        self.whole_numbers = {s: sp.Dummy(s.name, integer=True, **({"positive": True} if s not in spoken else {
+            k: True for k in ("positive", "nonnegative") if getattr(s, "is_" + k)})) for s in self.usual}
+        self.gaps = []  # Whole numbers known to be 0 or more.
+        for f in self.said:
+            if isinstance(f, (sp.StrictGreaterThan, sp.GreaterThan, sp.StrictLessThan, sp.LessThan)) and f.free_symbols <= set(self.usual) and not f.atoms(sp.Function):
+                gap = (f.gts - f.lts).subs(self.whole_numbers)
+                if gap.is_integer:
+                    self.gaps.append(sp.expand(gap - (1 if isinstance(f, (sp.StrictGreaterThan, sp.StrictLessThan)) else 0)))
+
+    # Reading
+
+    def is_call(self, e: Any) -> bool:
+        return isinstance(e, sp.core.function.AppliedUndef) and e.func.__name__ not in ("lg__", "Element", "ForAll")
+
+    def plain(self, e: Any) -> Any:
+        """Derivatives of unnamed functions become functions of their own."""
+        if not isinstance(e, sp.Basic) or isinstance(e, sp.MatrixBase) or _atoms_of(e, sp.Limit, sp.Piecewise, sp.DiracDelta, sp.Heaviside, sp.Order):
+            raise _NoRule
+        if not e.args:
+            return e
+        if isinstance(e, sp.Subs) and len(e.variables) == 1:
+            inner = self.plain(e.expr)
+            if _atoms_of(inner, sp.Sum, sp.Integral, sp.Product):
+                raise _NoRule
+            return inner.xreplace({e.variables[0]: self.plain(e.point[0])})
+        if isinstance(e, sp.Derivative):
+            f = e.expr
+            if isinstance(f, sp.core.function.AppliedUndef) and len(f.args) == 1 and len(e.variable_count) == 1 and e.variable_count[0][1].is_Integer:
+                if f.args[0] == e.variable_count[0][0]:
+                    base, order = self.raised.get(f.func.__name__, (f.func.__name__, 0))
+                    return self.derived(base, order + int(e.variable_count[0][1]))(f.args[0])
+            worked = e.doit()
+            if isinstance(worked, sp.Derivative):
+                raise _NoRule
+            return self.plain(worked)
+        return e.func(*[a if isinstance(a, sp.Tuple) and not isinstance(e, (sp.Sum, sp.Integral, sp.Product)) else self.plain(a) for a in e.args])
+
+    def derived(self, base: str, order: int) -> Any:
+        if order == 0:
+            return sp.Function(base)
+        name = f"{base}__d{order}"
+        self.raised[name] = (base, order)
+        return sp.Function(name)
+
+    def renamed(self, e: Any) -> Any:
+        """Every variable of a sum or an integral gets a name of its own."""
+        if not e.args:
+            return e
+        if not isinstance(e, (sp.Sum, sp.Integral, sp.Product)):
+            return e.func(*[self.renamed(a) for a in e.args])
+        body, lims = self.renamed(e.function), []
+        for lim in e.limits:
+            if len(lim) != 3:
+                raise _NoRule
+            new = sp.Dummy("t")
+            body = body.xreplace({lim[0]: new})
+            lims = [(v, a.xreplace({lim[0]: new}), b.xreplace({lim[0]: new})) for v, a, b in lims]
+            lims.append((new, self.renamed(lim[1]), self.renamed(lim[2])))
+        return e.func(body, *lims)
+
+    def about(self, fact: Any) -> Optional[Tuple[Any, int, str, bool]]:
+        """What is said of p(i), where i stands for no value in the step, is said for every i."""
+        over = None
+        if isinstance(fact, sp.core.function.AppliedUndef) and fact.func.__name__ == "ForAll" and len(fact.args) == 2:
+            over, fact = {fact.args[0]}, fact.args[1]
+        calls = {c for c in fact.atoms(sp.core.function.AppliedUndef) if self.is_call(c)}
+        if len(calls) != 1:
+            return None
+        call = calls.pop()
+        if len(set(call.args)) != len(call.args) or not all(a.is_Symbol and (a in over if over is not None else a not in self.free) for a in call.args):
+            return None
+        if isinstance(fact, sp.core.function.AppliedUndef) and fact.func.__name__ == "Element" and fact.args[0] == call:
+            kind = str(fact.args[1])
+            return (call.func, len(call.args), "real" if kind == "Reals" else "positive", kind in ("Reals", "PositiveReals")) if kind in ("Reals", "PositiveReals", "PositiveIntegers") else None
+        if isinstance(fact, (sp.StrictGreaterThan, sp.StrictLessThan)) and fact.gts == call and fact.lts.is_nonnegative:
+            return call.func, len(call.args), "positive", fact.lts == 0
+        return None
+
+    # Tokens
+
+    def token(self, key: Any) -> Any:
+        if key not in self.names:
+            self.names[key] = sp.Dummy(f"q{len(self.names)}")
+            self.tokens[self.names[key]] = key
+        return self.names[key]
+
+    def has(self, e: Any, v: Any) -> bool:
+        return any(s == v or s in self.tokens and any(self.has(x, v) for x in self.parts(s)) or s in self.powers and self.has(self.powers[s][1], v)
+                   for s in e.free_symbols)
+
+    def parts(self, s: Any) -> List[Any]:
+        key = self.tokens[s]
+        return list(key[2:]) if key[0] == "whole" else [key[1], *key[2]]
+
+    def tokens_in(self, e: Any) -> List[Any]:
+        return [s for s in e.free_symbols if s in self.tokens]
+
+    def unusual(self, e: Any) -> bool:
+        return any(s in self.powers or s in self.tokens and self.tokens[s][0] == "whole" for s in e.free_symbols)
+
+    # Facts
+
+    def infinite(self, *ends: Any) -> bool:
+        return any(x.has(sp.oo, -sp.oo, sp.zoo, sp.nan) for x in ends)
+
+    def long_enough(self, lo: Any, hi: Any) -> bool:
+        size = sp.expand((hi - lo + 1).subs(self.whole_numbers))
+        tries = [size] + [sp.expand(size - g) for g in self.gaps] + [sp.expand(size - g - h) for g, h in itertools.combinations(self.gaps, 2)]
+        return any(t.is_nonnegative for t in tries)
+
+    def is_positive(self, x: Any) -> bool:
+        table = {c: sp.Dummy(positive=True) for c in x.atoms(sp.core.function.AppliedUndef) if (c.func, len(c.args)) in self.positive}
+        return bool(x.xreplace(table).subs(self.whole_numbers).is_positive)
+
+    def is_zero(self, e: Any) -> bool:
+        e = sp.expand(e)
+        for f in self.said:
+            if isinstance(f, sp.Equality):
+                for a, b in ((f.lhs, f.rhs), (f.rhs, f.lhs)):
+                    if self.is_call(a) and b.is_number:
+                        e = e.xreplace({a: b})
+        return e == 0 or _with_timeout(2.0, lambda: sp.simplify(sp.expand(e)) == 0, default=False) is True
+
+    def tame(self, e: Any, v: Any) -> bool:
+        """Continuous wherever its unnamed functions are."""
+        if e == v or not self.has(e, v) or e in self.tokens:
+            return True
+        if isinstance(e, (sp.Add, sp.Mul, sp.sin, sp.cos, sp.sinh, sp.cosh, sp.exp)) or self.is_call(e):
+            return all(self.tame(a, v) for a in e.args)
+        if isinstance(e, sp.Pow):
+            return self.tame(e.exp, v) if not self.has(e.base, v) and e.base.is_positive else bool(e.exp.is_Integer and e.exp > 0) and self.tame(e.base, v)
+        return False
+
+    # The common form
+
+    def form(self, e: Any) -> Any:
+        if not e.args:
+            return e
+        if isinstance(e, (sp.Sum, sp.Integral, sp.Product)):
+            body = self.form(e.function)
+            for v, lo, hi in e.limits:
+                body = self.one(type(e), body, v, sp.expand(self.form(lo)), sp.expand(self.form(hi)))
+            return body
+        args = [self.form(a) for a in e.args]
+        if isinstance(e, sp.log):
+            return self.log_of(args[0])
+        return self.joined(e.func(*args))
+
+    def power(self, positive: bool, logs: Any) -> Any:
+        s = sp.Dummy("power", positive=True if positive else None)
+        self.powers[s] = (positive, sp.expand(logs))
+        return s
+
+    def joined(self, e: Any) -> Any:
+        """Products of products are one, and so is a power of one."""
+        out = []
+        for t in sp.Add.make_args(sp.expand(e)):
+            logs, sure, rest = sp.Integer(0), True, []
+            for f in sp.Mul.make_args(t):
+                b, k = f.as_base_exp()
+                if b in self.powers and (k.is_Integer or self.powers[b][0] and k.is_real):
+                    logs += k * self.powers[b][1]
+                    sure = sure and self.powers[b][0]
+                else:
+                    rest.append(f)
+            out.append(t if len(rest) == len(sp.Mul.make_args(t)) else sp.Mul(*rest) * self.power(sure, logs))
+        return sp.Add(*out)
+
+    def log_of(self, x: Any) -> Any:
+        """The logarithm of a product of positive numbers is a sum."""
+        out = []
+        for f in sp.Mul.make_args(x):
+            b, k = f.as_base_exp()
+            if b in self.powers and self.powers[b][0] and k.is_real:
+                out.append(k * self.powers[b][1])
+            elif isinstance(f, sp.exp) and f.args[0].is_real:
+                out.append(f.args[0])
+            elif k.is_real and self.is_positive(b):
+                out.append(k * self.LG(b))
+            else:
+                return sp.log(x)
+        return sp.expand(sp.Add(*out))
+
+    def one(self, kind: Any, b: Any, v: Any, lo: Any, hi: Any) -> Any:
+        if kind is sp.Product:
+            if self.infinite(lo, hi) or not self.long_enough(lo, hi):
+                raise _NoRule
+            logs, sure = self.log_of(b), True
+            if logs == sp.log(b):
+                logs, sure = sp.Integer(0), False
+                for f in sp.Mul.make_args(b):
+                    base, k = f.as_base_exp()
+                    if base in self.powers and k.is_Integer:
+                        logs += k * self.powers[base][1]
+                    elif isinstance(f, sp.exp):
+                        logs += f.args[0]
+                    else:
+                        logs += k * self.LG(base) if k.is_Integer else self.LG(f)
+            return self.power(sure, self.one(sp.Sum, sp.expand(logs), v, lo, hi))
+        if self.infinite(lo, hi) or (not self.long_enough(lo, hi) if kind is sp.Sum else not self.tame(b, v)):
+            return self.whole(kind, b, v, lo, hi)
+        return sp.expand(sp.Add(*[self.term(kind, t, v, lo, hi) for t in sp.Add.make_args(sp.expand(b))]))
+
+    def term(self, kind: Any, t: Any, v: Any, lo: Any, hi: Any) -> Any:
+        fs = sp.Mul.make_args(t)
+        out = sp.Mul(*[f for f in fs if not self.has(f, v)])
+        inside = sp.Mul(*[f for f in fs if self.has(f, v)])
+        if inside == 1:
+            return out * (hi - lo + (1 if kind is sp.Sum else 0))
+        if self.unusual(inside) or any(self.has(end, v) for s in self.tokens_in(inside) for end in self.tokens[s][2]):
+            raise _NoRule
+        if not self.tokens_in(inside) and not any(self.is_call(c) or c.func == self.LG for c in inside.atoms(sp.Function)):
+            work = (lambda: sp.summation(inside, (v, lo, hi))) if kind is sp.Sum else (lambda: sp.integrate(inside, (v, lo, hi)))
+            found = _with_timeout(1.5, work)
+            if isinstance(found, sp.Expr) and not found.has(sp.Sum, sp.Integral, sp.Piecewise, sp.nan, sp.zoo, sp.oo):
+                return sp.expand(out * found)
+            return out * self.make(kind, inside, v, lo, hi)
+        new, total = sp.Dummy("t"), []
+        # What holds a sum already keeps its variable, whose place in it is settled when the two are put together.
+        nested = any(self.has(x, v) for s in self.tokens_in(inside) for x in self.parts(s))
+        body, a, z = (self.put(inside, v, new), lo, hi) if nested else self.simplest(kind, inside, v, lo, hi)
+        for x in sp.Add.make_args(sp.expand(body.xreplace({self.IX[0]: new}))):
+            c = sp.Mul(*[f for f in sp.Mul.make_args(x) if not self.has(f, new)])
+            total.append(c * self.make(kind, sp.Mul(*[f for f in sp.Mul.make_args(x) if self.has(f, new)]), new, a, z))
+        return sp.expand(out * sp.Add(*total))
+
+    def tidy(self, e: Any) -> Any:
+        return e.replace(lambda c: isinstance(c, sp.core.function.AppliedUndef), lambda c: c.func(*[sp.expand(a) for a in c.args]))
+
+    def moved(self, kind: Any, inside: Any, v: Any, lo: Any, hi: Any) -> List[Any]:
+        """Forms of a sum or an integral in which an unnamed term has the variable itself as its argument."""
+        u, forms = self.IX[0], []
+        args = {a for c in inside.atoms(sp.core.function.AppliedUndef) if self.is_call(c) for a in c.args
+                if self.has(a, v) and not any(self.is_call(x) for x in a.atoms(sp.Function)) and not self.tokens_in(a)}
+        endless = self.infinite(lo, hi)
+        for g in sorted(args, key=sp.default_sort_key):
+            rate = sp.expand(sp.diff(g, v))
+            rest = sp.expand(g - rate * v)
+            if not self.has(rate, v) and not self.has(rest, v):
+                if kind is sp.Sum and rate not in (1, -1) or endless and not (rate.is_positive or rate.is_negative) or rate == 0:
+                    continue
+                body = self.tidy(inside.xreplace({v: (u - rest) / rate})) / (1 if kind is sp.Sum else rate)
+
+                def end(x: Any) -> Any:
+                    return (x if rate.is_positive else -x) if self.infinite(x) else sp.expand(rate * x + rest)
+
+                if kind is sp.Sum and rate == -1:
+                    forms.append((body, end(hi), end(lo)))
+                elif endless and rate.is_negative:
+                    forms.append((-body, end(hi), end(lo)))
+                else:
+                    forms.append((body, end(lo), end(hi)))
+            elif kind is sp.Integral and not endless and self.tame(g, v):
+                swapped = inside.replace(lambda c: self.is_call(c) and g in c.args, lambda c: c.func(*[u if a == g else a for a in c.args]))
+                body = _with_timeout(1.0, lambda: sp.simplify(swapped / rate).subs(g, u))
+                if isinstance(body, sp.Expr) and not self.has(body, v):
+                    forms.append((body, sp.expand(g.subs(v, lo)), sp.expand(g.subs(v, hi))))
+        return forms
+
+    def simplest(self, kind: Any, inside: Any, v: Any, lo: Any, hi: Any) -> Any:
+        forms = [(sp.expand(b), a, z) for b, a, z in self.moved(kind, inside, v, lo, hi)]
+        if not forms:
+            return inside.xreplace({v: self.IX[0]}), lo, hi
+        return min(forms, key=lambda f: (sp.count_ops(f[0]) + len(list(sp.preorder_traversal(f[0]))), sp.srepr(self.shown(f[0])), sp.default_sort_key(f[1])))
+
+    def shown(self, e: Any) -> Any:
+        """The same expression each time, whatever numbers the dummies have."""
+        return e.xreplace({s: sp.Symbol(f"_{s.name}") for s in e.free_symbols if isinstance(s, sp.Dummy)})
+
+    def put(self, e: Any, v: Any, x: Any) -> Any:
+        table: Dict[Any, Any] = {v: x}
+        for s in self.tokens_in(e):
+            if any(self.has(y, v) for y in self.parts(s)):
+                key = self.tokens[s]
+                if key[0] == "whole":
+                    raise _NoRule
+                table[s] = self.token((key[0], self.put(key[1], v, x), tuple(self.put(end, v, x) for end in key[2])))
+        return e.xreplace(table)
+
+    def make(self, kind: Any, inside: Any, v: Any, lo: Any, hi: Any) -> Any:
+        fs = sp.Mul.make_args(inside)
+        pieces = [f for f in fs if self.tokens_in(f)]
+        rest = sp.Mul(*[f for f in fs if not self.tokens_in(f)])
+        if kind is sp.Integral and not pieces:
+            parts = self.by_parts(rest, v)
+            if parts is not None:
+                return sp.expand(parts[0].subs(v, hi) - parts[0].subs(v, lo) + sp.Add(*[self.term(kind, t, v, lo, hi) for t in sp.Add.make_args(sp.expand(parts[1]))]))
+        kinds, variables, ends, bodies = [kind.__name__], [v], [], []
+        for piece in pieces:
+            b, k = piece.as_base_exp()
+            if b not in self.tokens or not (k.is_Integer and k > 0):
+                raise _NoRule
+            inner = self.tokens[b]
+            for _ in range(int(k)):
+                new = [sp.Dummy("t") for _ in inner[0]]
+                kinds += inner[0]
+                variables += new
+                ends += inner[2]
+                bodies.append(inner[1].xreplace(dict(zip(self.IX, new))))
+        if len(variables) > 4:
+            raise _NoRule
+        everything = sp.Mul(rest, *bodies)
+
+        def at(end: Any) -> Any:
+            keys = []
+            for order in itertools.permutations(range(len(variables))):
+                all_ends = [end] + ends
+                body = everything.xreplace({variables[i]: self.IX[j] for j, i in enumerate(order)})
+                keys.append((tuple(kinds[i] for i in order), body, tuple(all_ends[i] for i in order)))
+            return self.token(min(keys, key=lambda key: (key[0], sp.srepr(self.shown(key[1])), sp.srepr(self.shown(sp.Tuple(*key[2]))))))
+
+        return at(hi) - at(sp.expand(lo - 1) if kind is sp.Sum else lo)
+
+    def by_parts(self, body: Any, v: Any) -> Any:
+        """(f, g) with the integrand equal to f' + g, where g has lower derivatives of the first function that can lose one."""
+        found = []
+        for f in sp.Mul.make_args(body):
+            b, k = f.as_base_exp()
+            if self.is_call(b) and b.args == (v,) and k.is_Integer and k > 0:
+                base, order = self.raised.get(b.func.__name__, (b.func.__name__, 0))
+                found.append((base, order, int(k), f))
+        if not found:
+            return None
+        name = min(f[0] for f in found)
+        mine = sorted((f for f in found if f[0] == name), key=lambda f: f[1])
+        top = mine[-1]
+        if top[1] < 1 or top[2] != 1:
+            return None
+        below = next((f for f in mine if f[1] == top[1] - 1), None)
+        k = below[2] if below else 0
+        rest = body / top[3] / (below[3] if below else 1)
+        if rest.has(top[3]):
+            return None
+        base = self.derived(name, top[1] - 1)(v) ** (k + 1) / (k + 1)
+        return base * rest, -base * self.plain(sp.diff(rest, v))
+
+    def whole(self, kind: Any, b: Any, v: Any, lo: Any, hi: Any) -> Any:
+        if self.tokens_in(b) or self.unusual(b):
+            raise _NoRule
+        body, a, z = self.simplest(kind, b, v, lo, hi)
+        return self.token(("whole", kind.__name__, body, a, z))
+
+    def grouped(self, e: Any) -> Any:
+        """Whole ones over one range are put together, which needs no more than that each exists."""
+        groups: Dict[Any, List[Any]] = {}
+        rest = []
+        for t in sp.Add.make_args(sp.expand(e)):
+            mine = [s for s in self.tokens_in(t) if self.tokens[s][0] == "whole"]
+            if not mine:
+                rest.append(t)
+                continue
+            c = t / mine[0]
+            if len(mine) > 1 or c.has(mine[0]):
+                return e
+            _, kind, body, lo, hi = self.tokens[mine[0]]
+            groups.setdefault((kind, lo, hi), []).append((c * body, t))
+        for (kind, lo, hi), found in groups.items():
+            total = sp.expand(sp.Add(*[f[0] for f in found]))
+            if not self.is_zero(total):
+                ends = self.highest(total, lo, hi) if kind == "Integral" else None
+                rest.append(sp.Add(*[f[1] for f in found]) if ends is None else ends)
+        return sp.expand(sp.Add(*rest))
+
+    def highest(self, total: Any, lo: Any, hi: Any) -> Any:
+        """A total derivative gives the difference of its values at the ends, taken at an infinite end from a stated limit."""
+        v = self.IX[0]
+        if not self.tame(total, v):
+            return None
+        f, rest = sp.Integer(0), total
+        for _ in range(4):
+            left = []
+            for t in sp.Add.make_args(sp.expand(rest)):
+                parts = self.by_parts(t, v)
+                left.append(t if parts is None else parts[1])
+                f += 0 if parts is None else parts[0]
+            rest = sp.expand(sp.Add(*left))
+            if rest == 0:
+                break
+        if not self.is_zero(rest):
+            return None
+
+        def value(t: Any, end: Any) -> Any:
+            if not self.infinite(end):
+                return t.subs(v, end)
+            c = sp.Mul(*[x for x in sp.Mul.make_args(t) if not self.has(x, v)])
+            for fact in self.said:
+                if isinstance(fact, sp.Equality):
+                    for a, b in ((fact.lhs, fact.rhs), (fact.rhs, fact.lhs)):
+                        if isinstance(a, sp.Limit) and a.args[2] == end and sp.expand(self.plain(a.args[0]).subs(a.args[1], v) - t / c) == 0:
+                            return c * b
+            return None
+
+        values = [(value(t, hi), value(t, lo)) for t in sp.Add.make_args(sp.expand(f))]
+        if any(x is None for pair in values for x in pair):
+            return None
+        return sp.Add(*[a - b for a, b in values])
+
+    def closed(self, e: Any) -> Any:
+        """Products written as such again."""
+        table = {}
+        for s in e.free_symbols:
+            if s in self.powers:
+                out = sp.Integer(1)
+                for t in sp.Add.make_args(sp.expand(self.powers[s][1])):
+                    logs = [f for f in sp.Mul.make_args(t) if f.func == self.LG]
+                    c = t / logs[0] if len(logs) == 1 else None
+                    out *= logs[0].args[0] ** c if c is not None and not c.has(self.LG) and not self.tokens_in(c) else sp.exp(t)
+                table[s] = out
+        return e.xreplace(table)
+
+    def stepped(self, gap: Any) -> Any:
+        """Ends that differ by a whole number: the terms between them are written out."""
+        found: Dict[Any, List[Any]] = {}
+        for s in self.tokens_in(gap):
+            key = self.tokens[s]
+            if key[0] == ("Sum",):
+                found.setdefault(key[1], []).append(key[2][0])
+        for body, ends in found.items():
+            for end in ends:
+                gaps = [(sp.expand(end - x), x) for x in ends]
+                k, base = max(((g, x) for g, x in gaps if g.is_Integer), key=lambda p: p[0])
+                if 0 < k <= 12:
+                    more = [self.tidy(body.xreplace({self.IX[0]: base + j})) for j in range(1, int(k) + 1)]
+                    gap = gap.xreplace({self.token((("Sum",), body, (end,))): self.token((("Sum",), body, (base,))) + sp.Add(*more)})
+        return sp.expand(gap)
+
+    def proved(self) -> bool:
+        try:
+            gap = sp.expand(self.closed(self.form(self.sides[0])) - self.closed(self.form(self.sides[1])))
+            return self.is_zero(self.stepped(self.grouped(gap)))
+        except _NoRule:
+            return False
+
+    # Sums written out
+
+    def written(self) -> Optional[Dict[str, Any]]:
+        """A point counts only where everything said of the terms and symbols in the step is seen to hold."""
+        spoken = [f for f, g in zip(self.said, self.general) if not (g and g[3]) and (
+            f.free_symbols & self.free or any(c.func in self.heads for c in f.atoms(sp.core.function.AppliedUndef)))]
+        # A name such as Expectation may be no function of its arguments.
+        if any(_atoms_of(e, sp.Integral) for e in self.sides) or any(len(h.__name__) > 3 and h.__name__[0].isupper() for h in self.heads):
+            return None
+        # A symbol that stands where a term has the variable of a sum is a whole number in the range of every sum.
+        sums = [b for e in self.sides for b in _atoms_of(e, sp.Sum, sp.Product)]
+        bound = {v for b in sums for v in b.variables}
+        calls = [c for e in self.sides for c in e.atoms(sp.Function) if self.is_call(c)]
+        slots = {(c.func, i) for c in calls for i, a in enumerate(c.args) if a.free_symbols & bound}
+        spots = [a for c in calls for i, a in enumerate(c.args) if (c.func, i) in slots] + [
+            x for e in self.sides for x in _atoms_of(e, sp.KroneckerDelta, sp.core.relational.Relational)]
+        indices = sorted((set().union(set(), *(a.free_symbols for a in spots)) & self.free) - set(self.usual), key=lambda s: s.name)
+        inside = [lim[1:] for b in sums for lim in b.limits if not (lim[1].free_symbols | lim[2].free_symbols) & bound]
+        others = sorted(self.free - set(self.usual) - set(indices), key=lambda s: s.name)
+        sizes = list(dict.fromkeys(tuple(2 + (t * (2 * i + 1) + i * (1 + t // 4)) % 4 for i in range(len(self.usual))) for t in range(8)))
+        if indices:
+            placed = []
+            for t, size in enumerate(sizes):
+                env = dict(zip(self.usual, map(sp.Integer, size)))
+                lo, hi = max(x[0].subs(env) for x in inside), min(x[1].subs(env) for x in inside)
+                if lo.is_Integer and hi.is_Integer and lo <= hi:
+                    placed.append(size + tuple(int(lo) + (t + 1 + 2 * k) % int(hi - lo + 1) for k in range(len(indices))))
+            sizes = placed
+        whole = self.usual + indices
+        alone = [f for f in spoken if f.free_symbols <= set(whole) and not any(self.is_call(c) for c in f.atoms(sp.Function))]
+        sizes = [size for size in sizes if not any(self.value(f, dict(zip(whole, map(sp.Integer, size))), {}, None) is sp.false for f in alone)]
+        if not sizes:
+            return None
+        agree, used, backwards, mixed = 0, [], False, False
+        for signed in (False, True):
+            if signed and not (self.heads and all((c.func, len(c.args)) in self.real for e in self.sides for c in e.atoms(sp.core.function.AppliedUndef) if self.is_call(c))
+                               and all(s.is_real for s in others)):
+                may_differ = False
+            else:
+                may_differ = True
+            # Two negative terms can hide a sign, so signs are drawn several times.
+            for size in [s for s in sizes for _ in range(6 if signed else 1)]:
+                for _ in range(20):
+                    env = dict(zip(whole, map(sp.Integer, size)))
+                    sign = (lambda: self.rng.choice((1, -1))) if signed else (lambda: 1)
+                    env.update({s: sp.Rational(self.rng.randint(1, 40), 10) * (1 if s.is_positive else sign()) for s in others})
+                    terms: Dict[Any, Any] = {}
+                    try:
+                        values = [self.value(e, env, terms, sign) for e in self.sides]
+                        said = [self.value(f, env, terms, sign) for f in spoken]
+                    except _Backwards:
+                        backwards = True
+                        break
+                    if any(x is sp.false for x in said):
+                        continue
+                    if any(x is not sp.true for x in said):
+                        return None
+                    both = [sp.N(x, 30) for x in values]
+                    if not all(x.is_number and x.is_finite for x in both):
+                        if signed:
+                            break
+                        return None
+                    if abs(both[0] - both[1]) <= sp.Float("1e-15") * (max(abs(both[0]), abs(both[1])) + sp.Float("1e-3")):
+                        agree += 1
+                        mixed = mixed or signed or all((c.func, len(c.args)) in self.positive for c in terms)
+                        used.append(size)
+                        break
+                    if not may_differ:
+                        return None
+                    return {"differs": (list(env.items()) + sorted(terms.items(), key=lambda p: sp.default_sort_key(p[0])), both)}
+        if backwards or agree < 4 or set(used) != set(sizes):
+            return None
+        return {"agrees": agree, "sizes": [list(zip(self.usual, size)) for size in dict.fromkeys(u[:len(self.usual)] for u in used)], "only": "" if mixed else "positive"}
+
+    def value(self, e: Any, env: Dict[Any, Any], terms: Dict[Any, Any], sign: Any) -> Any:
+        if e in env:
+            return env[e]
+        if not e.args:
+            return e
+        if isinstance(e, (sp.Sum, sp.Product)):
+            def run(k: int, env: Dict[Any, Any]) -> Any:
+                if k < 0:
+                    return self.value(e.function, env, terms, sign)
+                v, lo, hi = e.limits[k]
+                lo, hi = self.value(lo, env, terms, sign), self.value(hi, env, terms, sign)
+                if not (lo.is_Integer and hi.is_Integer) or hi - lo > 40:
+                    raise _NoRule
+                if hi < lo - 1:
+                    raise _Backwards
+                each = [run(k - 1, {**env, v: sp.Integer(i)}) for i in range(int(lo), int(hi) + 1)]
+                return sp.Add(*each) if isinstance(e, sp.Sum) else sp.Mul(*each)
+            return run(len(e.limits) - 1, env)
+        if isinstance(e, sp.core.function.AppliedUndef) and e.func.__name__ == "Element":
+            x, kind = self.value(e.args[0], env, terms, sign), str(e.args[1])
+            sorts = {"Reals": x.is_real, "Integers": x.is_integer, "Rationals": x.is_rational, "Complexes": x.is_complex, "PositiveReals": x.is_positive,
+                     "PositiveIntegers": bool(x.is_integer and x > 0), "NonNegativeReals": x.is_nonnegative, "NonNegativeIntegers": bool(x.is_integer and x >= 0)}
+            return sp.true if sorts.get(kind) is True else sp.false if sorts.get(kind) is False else e
+        args = [self.value(a, env, terms, sign) for a in e.args]
+        if self.is_call(e):
+            call = e.func(*args)
+            if e.func.__name__ in self.raised or not all(a.is_Integer for a in args) or len(terms) > 80:
+                raise _NoRule
+            if call not in terms:
+                terms[call] = sp.Rational(self.rng.randint(1, 40), 10) * (1 if (e.func, len(args)) in self.positive else sign())
+            return terms[call]
+        return e.func(*args)
+
+
+class _Backwards(Exception):
+    """A sum that would run backwards means nothing."""
+
+
+def _by_rules(left: Any, right: Any, facts: Sequence[Any], rng: random.Random) -> Optional[Dict[str, Any]]:
+    """{"proved": True}, {"differs": (values, sides)}, {"agrees": points, "sizes": ...} or None."""
+    try:
+        rules = _Rules(left, right, facts, rng)
+        return {"proved": True} if rules.proved() else rules.written()
+    except (_NoRule, _Backwards):
+        return None
+
+
 def _run_single_pass(
     defs_code: Sequence[str],
     assums_code: Sequence[str],
@@ -2805,16 +4679,34 @@ def _run_single_pass(
     ctx = wl.WLContext()
     rng = random.Random(1)
 
-    # Parse all ASTs first so running subscripts can be detected globally
+    # Parse all ASTs first so running subscripts can be detected globally.
+    # What can't be read costs only the steps it bears on: each keeps the message, and the rest are checked.
     def_asts = []
+    lost_defs: List[Tuple[Set[str], str]] = []  # The names a definition that can't be read is about, or none if that is unclear.
     for code in defs_code:
-        r = wl.parse_rule_ast(code)
+        try:
+            r = wl.parse_rule_ast(code)
+        except wl.WLParseError as exc:
+            lhs = code.split(":>")[0]
+            try:
+                lost_defs.append((_names_of(wl.parse_wl(lhs)) if ":>" in code else set(), str(exc)))
+            except wl.WLParseError:
+                lost_defs.append((set(), str(exc)))
+            continue
         if r is not None:
             def_asts.append(r)
-    assum_asts = [wl.parse_wl(c) for c in assums_code]
+    assum_asts = []
+    unread: List[Tuple[Optional[Set[str]], str, str]] = []  # Assumptions that can't be used: what they are about, as maths, and why.
+    for code in assums_code:
+        try:
+            assum_asts.append(wl.parse_wl(code))
+        except wl.WLParseError as exc:
+            unread.append((None, "", str(exc)))
+            assum_asts.append(wl.Sym("True"))  # Keeps the places of the others.
     step_asts: List[Dict[str, Any]] = []
     all_raw_asts: List[Any] = [r.lhs for r in def_asts] + [r.rhs for r in def_asts] + list(assum_asts)
-    for st in steps_in:
+
+    def parsed(st: Dict[str, Any]) -> Dict[str, Any]:
         entry: Dict[str, Any] = {"tolerance": st.get("tolerance")}
         if st.get("equations"):
             entry["equations"] = [wl.parse_wl(e) for e in st["equations"]]
@@ -2833,7 +4725,13 @@ def _run_single_pass(
         if isinstance(claim, wl.Call) and isinstance(claim.head, wl.Sym) and claim.head.name == "Equal" and len(claim.args) == 2 and "left" not in entry:
             del entry["claim"]
             entry["left"], entry["right"] = claim.args
-        step_asts.append(entry)
+        return entry
+
+    for st in steps_in:
+        try:
+            step_asts.append(parsed(st))
+        except wl.WLParseError as exc:
+            step_asts.append({"tolerance": None, "error": str(exc)})
 
     ctx.register_running_subscripts(all_raw_asts)
 
@@ -2893,13 +4791,17 @@ def _run_single_pass(
         # Build SymPy scalar assumption list (with definitions substituted)
         assum_parts = []
         if not circular:
-            for a in scalar_assum_asts:
+            for a in (part for whole in scalar_assum_asts for part in _and_parts(whole)):
                 sub_a = wl.substitute_ast(a, all_rules)
                 try:
                     sp_a = ctx.to_sympy(sub_a, evaluate=True)
                     assum_parts.extend(_flatten_and(sp_a))
                 except Exception:
-                    continue
+                    try:
+                        said = ctx.format_latex(ctx.to_sympy(a, evaluate=False))
+                    except Exception:
+                        said = ""
+                    unread.append((_names_of(sub_a), said or _plain_tex(a), ""))
         assum_state, trusted_parts = _check_assumptions_consistency(assum_parts, rng, scalar_assump_map) if (not circular and assum_parts) else ("fine", [])
 
     # Build defsTeX & assumTeX using raw (unsubstituted) ASTs
@@ -2919,7 +4821,7 @@ def _run_single_pass(
     assum_tex: List[str] = []
     for a in norm_assums:
         try:
-            assum_tex.append(ctx.format_latex(ctx.to_sympy(a, evaluate=False)))
+            assum_tex.append(r",\; ".join(ctx.format_latex(ctx.to_sympy(part, evaluate=False)) for part in _and_parts(a)))
         except Exception:
             assum_tex.append("")
 
@@ -3099,7 +5001,16 @@ def _run_single_pass(
         # Final check expression
         tol = st.get("tolerance")
         if eq_asts_local:
-            if "left" in st and "right" in st:
+            if "left" in st and "right" in st and not _is_plain_symbol(ctx.to_sympy(wl.substitute_ast(st["left"], all_rules), evaluate=False)):
+                eq_py = ", ".join(builder.emit_expr(ea, 0, tvm) for ea in eq_asts_local)
+                left_py = builder.emit_expr(st["left"], 0, tvm)
+                right_py = builder.emit_expr(st["right"], 0, tvm)
+                lines.append("")
+                lines.append(f"eqs = [{eq_py}]")
+                check_line = (f"all({builder.use_sympy('simplify')}((({left_py}) - ({right_py})).subs(s)) == 0 "
+                              f"for s in {builder.use_sympy('solve')}(eqs, dict=True))")
+                lines.append(f"print({check_line})" if print_expr else check_line)
+            elif "left" in st and "right" in st:
                 eq_py = ", ".join(builder.emit_expr(ea, 0, tvm) for ea in eq_asts_local)
                 left_py = builder.emit_expr(st["left"], 0, tvm)
                 right_py = builder.emit_expr(st["right"], 0, tvm)
@@ -3327,6 +5238,8 @@ def _run_single_pass(
         sub_eq_asts = [wl.substitute_ast(ea, all_rules) for ea in eq_asts]
         local_mat_assums = list(mat_assum_asts) + [ea for ea in sub_eq_asts if _ast_is_mat_or_op(ea, declared_mat_vec)]
         step_asts_list = [x for x in (sub_left, sub_right, sub_claim) if x is not None]
+        if any(_slopes_by_term(x, [p for a in norm_assums for p in _and_parts(a)]) for x in step_asts_list + sub_eq_asts):
+            return make_answer("INCONCLUSIVE")
         if step_asts_list:
             nc_assums = [a for a in local_mat_assums if _ast_has_head(a, _NC_HEADS)]
             nc_syms: Set[str] = set()
@@ -3362,6 +5275,7 @@ def _run_single_pass(
                         sub_left, sub_right, sub_claim, is_equation, tol,
                         local_mat_assums, assum_parts, assump_map,
                         ctx, rng, deadline, assum_state, make_answer,
+                        [ea for ea in sub_eq_asts if not _ast_is_mat_or_op(ea, declared_mat_vec)],
                     )
 
         # Handle equation-solving / governing-equation checks
@@ -3414,6 +5328,21 @@ def _run_single_pass(
                                     "leftValue": _format_mp(vals[0]),
                                     "rightValue": "0",
                                 })
+                pieces = _parts_of(assum_parts, vars_list, [], assump_map, rng, deadline)
+                if pieces is not None:
+                    ok = ok if pieces.all else 0
+                    for pt in pieces.points:
+                        vals = [_eval_numeric(d, pt) for d in diffs]
+                        if any(v is None or isinstance(v, list) for v in vals):
+                            ok = ok if _has_no_value(diffs, pt) else 0
+                        elif all(abs(v) <= mpmath.mpf("1e-9") for v in vals):
+                            ok += 1 if ok else 0
+                        else:
+                            wrong = next(k for k, v in enumerate(vals) if abs(v) > mpmath.mpf("1e-9"))
+                            used_left, used_right, eval_out = ctx.format_display(diffs[wrong]), "0", "False"
+                            return make_answer("COUNTEREXAMPLE", {
+                                "at": ", ".join(f"{ctx.format_display(k)} = {_format_mp(_mp_eval(v))}" for k, v in pt.items() if k in vars_list),
+                                "leftValue": _format_mp(vals[wrong]), "rightValue": "0"})
                 if ok > 0:
                     eval_out = f"True (sampled at {ok} point{'s' if ok != 1 else ''})"
                     return make_answer("NUMERIC_OK", {"points": ok, "only": ""})
@@ -3426,8 +5355,27 @@ def _run_single_pass(
                     return make_answer("SAME_TEXT")
                 lhs_raw = ctx.to_sympy(wl.substitute_ast(st["left"], all_rules), evaluate=True)
                 rhs_expr = ctx.to_sympy(wl.substitute_ast(st["right"], all_rules), evaluate=True)
-                if not _is_plain_symbol(lhs_raw):
-                    return make_answer("UNSOLVED")
+                tied = _ties_variables([wl.substitute_ast(st["left"], all_rules), wl.substitute_ast(st["right"], all_rules)],
+                                       sub_eq_asts, ctx)
+                # The left side as written: an integral that comes to a bare symbol is no name to solve for.
+                if not _is_plain_symbol(lhs_raw) or not _is_plain_symbol(ctx.to_sympy(wl.substitute_ast(st["left"], all_rules), evaluate=False)):
+                    # Nothing to solve for: the sides are compared where the equations hold.
+                    side_asts = [wl.substitute_ast(st["left"], all_rules), wl.substitute_ast(st["right"], all_rules)]
+                    # A matrix known by name is not a number.
+                    if any(wl._collect_ast_symbols(a, ctx, set()) & declared_mat_vec for a in side_asts + sub_eq_asts):
+                        return make_answer("INCONCLUSIVE")
+                    if tied:
+                        return make_answer("INCONCLUSIVE")
+                    tag, extra = _under_equations(worked_eqs + [sp.Eq(1, 0, evaluate=False)] if auto_false else worked_eqs,
+                                                  assum_parts, lhs_raw, rhs_expr, assump_map, tol, ctx, rng, deadline)
+                    if tag == "VERIFIED":
+                        statement, _ = _build_pure_sympy_block(st)
+                        asked, decided = True, "True"
+                        if assum_state != "fine":
+                            tag = "UNSURE_ASSUMPTIONS"
+                    elif tag in ("COUNTEREXAMPLE", "CONDITIONAL") and assum_state != "fine":
+                        return make_answer("INCONCLUSIVE")
+                    return make_answer(tag, extra)
                 name = lhs_raw
 
                 # Choose auxiliary unknowns to eliminate alongside `name`
@@ -3436,6 +5384,7 @@ def _run_single_pass(
                 import itertools
                 need_aux = max(0, len(worked_eqs) - 1)
                 best_sol = None
+                best_all: List[Dict[Any, Any]] = []
                 best_score = None
                 best_aux: Tuple[sp.Symbol, ...] = ()
                 for k in range(need_aux, -1, -1):
@@ -3454,6 +5403,7 @@ def _run_single_pass(
                                     best_score = score
                                     best_sol = cand
                                     best_aux = combo
+                                    best_all = [s for s in sol if name in s and not (s[name].free_symbols & set(unknowns))]
                                 if extra_count == 0:
                                     break
                     if best_score is not None and best_score[0] == 0:
@@ -3469,9 +5419,34 @@ def _run_single_pass(
                 # Check whether a free parameter can vanish and break uniqueness
                 vanishing = _check_equations_non_vanishing(name, worked_eqs, best_sol, best_aux, assum_parts, assump_map)
 
-                diff = sp.simplify(best_sol - rhs_expr)
-                agrees = _simplify_zero(diff, timeout_s=min(5.0, max(0.5, deadline - time.monotonic())))
-                if agrees is True:
+                # A solution that an assumption rules out, as a = -2 where a > 0, is not one.
+                def excluded(solution: Dict[Any, Any]) -> bool:
+                    return any(c.xreplace(solution) is sp.false for c in assum_parts if isinstance(c, sp.core.relational.Relational)) or any(
+                        _declared_excludes(k, v, assump_map) for k, v in solution.items())
+                allowed = [s for s in best_all if not excluded(s)]
+                if not allowed:
+                    return make_answer("INCONCLUSIVE")
+                agreeing = [_simplify_zero(sp.simplify(s[name] - rhs_expr), timeout_s=min(5.0, max(0.5, deadline - time.monotonic()))) is True
+                            for s in allowed]
+                agrees = all(agreeing)
+                # The Lambert function that SymPy solves with is one of two.
+                signs_of = assump_map.get(name.name, {})
+                partial = any(s[name].has(sp.LambertW) for s in allowed) and not (signs_of.get("positive") or signs_of.get("nonnegative"))
+                # Where the equations leave the name several values, they are all compared, each with the values that it goes with.
+                if partial or len(best_all) > 1 and not agrees:
+                    if tied or auto_false:
+                        return make_answer("INCONCLUSIVE")
+                    if any(wl._collect_ast_symbols(a, ctx, set()) & declared_mat_vec for a in [st["right"]] + sub_eq_asts):
+                        return make_answer("INCONCLUSIVE")
+                    tag, extra = _under_equations(worked_eqs, assum_parts, name, rhs_expr, assump_map, tol, ctx, rng, deadline, name=name)
+                    if tag == "VERIFIED":
+                        decided = "True"
+                        tag = "VERIFIED" if assum_state == "fine" else "UNSURE_ASSUMPTIONS"
+                    elif tag in ("COUNTEREXAMPLE", "CONDITIONAL") and assum_state != "fine":
+                        tag, extra = "INCONCLUSIVE", {}
+                    return make_answer(tag, {**extra, "_aux_vars": best_aux})
+                best_sol = allowed[0][name]
+                if agrees:
                     if vanishing is not None:
                         decided = "False"
                         cond_tex = rf"{ctx.format_latex(vanishing)} \neq 0"
@@ -3491,13 +5466,29 @@ def _run_single_pass(
                 used_right = ctx.format_display(rhs_expr)
                 vars_list = _free_vars([lhs_expr, rhs_expr] + assum_parts)
                 own = _free_vars([lhs_expr, rhs_expr])
-                for _ in range(10 if own else 1):
+                # What was worked out as if two symbols were free of each other says nothing at any values.
+                # It may hold only for some signs: a condition is named only where it is seen to work, with the name as one of the
+                # quantities.
+                def by_signs() -> Optional[Dict[str, Any]]:
+                    if tied or auto_false or assum_state != "fine":
+                        return None
+                    tag, extra = _under_equations(worked_eqs, assum_parts, name, rhs_expr, assump_map, tol, ctx, rng, deadline)
+                    return make_answer(tag, {**extra, "_aux_vars": best_aux}) if tag in ("CONDITIONAL", "COUNTEREXAMPLE") else None
+                for _ in range(0 if tied else 10 if own else 1):
                     pt = _draw_point(vars_list, assump_map, rng)
-                    if all(_eval_pred(p, pt) is not False for p in assum_parts):
+                    # What was solved for has the value the equations give it, not one drawn for it.
+                    solved_at = {k: v.xreplace({q: _as_fractions(w) for q, w in pt.items() if q not in allowed[0]}) for k, v in allowed[0].items()}
+                    checked_at = {**pt, **solved_at}
+                    if any(_declared_excludes(k, v, assump_map) for k, v in solved_at.items()):
+                        continue
+                    if all(_eval_pred(p, checked_at) is not False for p in assum_parts):
                         lv = _eval_numeric(lhs_expr, pt)
                         rv = _eval_numeric(rhs_expr, pt)
                         ok = _compare_numeric(lv, rv, tolerance=tol)
                         if ok is False:
+                            signed_only = by_signs()
+                            if signed_only is not None and signed_only["tag"] == "CONDITIONAL":
+                                return signed_only
                             diag = _diagnose_counterexample(lhs_expr, rhs_expr, lv, rv, own, vars_list, assump_map, assum_parts, rng, ctx)
                             extra = {
                                 "at": ", ".join(f"{ctx.format_display(k)} = {mpmath.nstr(mpmath.re(v), 6)}" for k, v in pt.items() if k in own),
@@ -3507,7 +5498,12 @@ def _run_single_pass(
                             }
                             extra.update(diag)
                             return make_answer("COUNTEREXAMPLE", extra)
-                return make_answer("FALSE", {"_aux_vars": best_aux})
+                # Wrong only at values that meet the equations and the assumptions, and none were found.
+                signed_only = by_signs()
+                if signed_only is not None:
+                    return signed_only
+                decided = ""
+                return make_answer("INCONCLUSIVE", {"_aux_vars": best_aux})
 
         # Claim step (inequality or boolean statement)
         if is_claim:
@@ -3535,6 +5531,10 @@ def _run_single_pass(
             def attempt(flips: List[sp.Symbol], held: Set[sp.Symbol]) -> Tuple[int, Optional[Tuple[Dict[sp.Symbol, Any], List[sp.Symbol]]]]:
                 """Points at which the claim holds, up to the first at which it fails."""
                 groups: List[List[sp.Symbol]] = [[f] for f in flips] + ([list(flips)] if len(flips) != 1 else [])
+                # With x > y, x is negative only where y is, though the claim does not speak of y.
+                beside = [v for v in vars_list if v not in own and sign_open(v) and (real(v) or not held)]
+                if flips and beside:
+                    groups += [g + beside for g in groups]
                 held_points: List[Dict[sp.Symbol, Any]] = []
                 until = min(deadline, time.monotonic() + 6.0)
                 def fails(pt: Dict[sp.Symbol, Any], exactly: bool = False) -> bool:
@@ -3595,14 +5595,40 @@ def _run_single_pass(
                 info = failing(bad[0])
                 blamed = [v for v in bad[1] if v in undeclared]
                 if beyond and blamed and any(counts[:-1]):
-                    cond = sp.And(*[sp.Ge(v, 0, evaluate=False) for v in blamed])
+                    def at_zero(v: sp.Symbol) -> bool:
+                        points = [{**_draw_point(vars_list, assump_map, rng), v: sp.Integer(0)} for _ in range(4)]
+                        return all(_claim_truth(claim_expr, pt, True) is True for pt in points)
+                    cond = sp.And(*[(sp.Ge if at_zero(v) else sp.Gt)(v, 0, evaluate=False) for v in blamed], evaluate=False)
                     info.update({"condition": ctx.format_display(cond), "conditionTeX": ctx.format_latex(cond), "conditionProved": False})
                     return make_answer("CONDITIONAL", info)
                 return make_answer("COUNTEREXAMPLE" if assum_state == "fine" else "INCONCLUSIVE", info)
+            pieces = _parts_of(assum_parts, own, [], assump_map, rng, deadline, sides=[claim_expr])
+            below = False
+            if pieces is not None:
+                told = []
+                for pt in pieces.points + pieces.far:
+                    truth = _with_timeout(1.0, lambda: _claim_truth(claim_expr, pt, True)) if time.monotonic() < deadline else None
+                    told.append((_claim_truth(claim_expr, pt) if truth is None else truth, pt))
+                wrong = [pt for truth, pt in told if truth is False]
+                if wrong:
+                    eval_out = "False"
+                    lacking = [[v for v in undeclared if _mp_eval(pt[v]) < 0] for pt in wrong]
+                    # Only at negative values of what nothing states a sign of: it holds where they are positive.
+                    if all(lacking) and any(counts):
+                        blamed = [v for v in undeclared if any(v in one for one in lacking)]
+                        kept = [truth for truth, pt in told if all(_mp_eval(pt[v]) > 0 for v in blamed)]
+                        if kept and all(kept) and pieces.all:
+                            cond = sp.And(*[sp.Gt(v, 0, evaluate=False) for v in blamed], evaluate=False)
+                            return make_answer("CONDITIONAL", {**failing(wrong[0]), "condition": ctx.format_display(cond),
+                                                               "conditionTeX": ctx.format_latex(cond), "conditionProved": False})
+                    # A point that meets every assumption also shows that they do not contradict each other.
+                    return make_answer("COUNTEREXAMPLE", failing(wrong[0]))
+                counts = counts + [len(told)] if any(counts) and pieces.all and all(truth for truth, _ in told) else [0]
+                below = any(_mp_eval(pt[v]) < 0 for _, pt in told for v in signed + undeclared)
             if sum(counts) > 0:
                 total = sum(counts)
                 eval_out = f"True (sampled at {total} point{'s' if total != 1 else ''})"
-                return make_answer("NUMERIC_OK", {"points": total, "only": "positive" if len(counts) > 1 and not any(counts[1:]) else ""})
+                return make_answer("NUMERIC_OK", {"points": total, "only": "positive" if not below and len(stages) > 1 and not any(counts[1:]) else ""})
             eval_out = "Undecided"
             return make_answer("INCONCLUSIVE")
 
@@ -3663,6 +5689,42 @@ def _run_single_pass(
             if isinstance(p, sp.Equality) and ((p.lhs == lhs_eval and p.rhs == rhs_eval) or (p.lhs == rhs_eval and p.rhs == lhs_eval)):
                 eval_out = "True"
                 return make_answer("BY_ASSUMPTION")
+
+        # Sums, products and integrals of what is known only by name go by general rules.
+        whole_step = [lhs_sub_ast, rhs_sub_ast]
+        if tol is None and isinstance(lhs_expr, sp.Expr) and isinstance(rhs_expr, sp.Expr) and (lhs_expr - rhs_expr).atoms(sp.Sum, sp.Integral, sp.Product) \
+                and not any(_ast_has_abstract_matrix(a, declared_mat_vec) or wl._collect_ast_symbols(a, ctx, set()) & declared_mat_vec for a in whole_step):
+            unfinished = bool(_atoms_of([lhs_eval, rhs_eval], sp.Sum, sp.Integral, sp.Product))
+            ruled = _with_timeout(min(8.0, max(0.5, deadline - time.monotonic())), lambda: _by_rules(lhs_expr, rhs_expr, assum_parts, rng)) or {}
+            if "proved" in ruled:
+                eval_out = "True"
+                return make_answer("VERIFIED" if assum_state == "fine" else "UNSURE_ASSUMPTIONS")
+            if "differs" in ruled and unfinished:
+                eval_out = "False"
+                values, both = ruled["differs"]
+                heads = list(dict.fromkeys(k.func for k, _ in values if not k.is_Symbol))
+                return make_answer("NOT_FOR_ALL", {
+                    "at": ", ".join(f"{re.sub(r'__rsub_(.*?)__[(](.*)[)]', r'\1_\2', ctx.format_display(k))} = {v if v.is_Integer else _format_mp(_mp_eval(v))}" for k, v in values),
+                    **_format_pair(_mp_eval(both[0]), _mp_eval(both[1])),
+                    "namesTeX": [ctx.format_latex(ctx.get_symbol(re.sub(r"^__rsub_(.*)__$", r"\1", h.__name__))) for h in heads],
+                    "withTeX": [],
+                })
+            if "agrees" in ruled and unfinished and _parts_of(assum_parts, _free_vars([lhs_eval, rhs_eval]), [], assump_map, rng, deadline, few=True,
+                                                              sides=[lhs_eval, rhs_eval]) is None:
+                eval_out = f"True (written out {ruled['agrees']} times)"
+                return make_answer("NUMERIC_OK", {
+                    "points": ruled["agrees"], "only": ruled["only"], "domainKind": "terms",
+                    "sizesTeX": [", ".join(f"{ctx.format_latex(k)}={v}" for k, v in size) for size in ruled["sizes"] if size],
+                })
+
+        # Away from its point a delta function is 0 on both sides, whatever stands in front of it, so numbers show nothing.
+        deltas = _atoms_of([lhs_eval, rhs_eval], sp.DiracDelta)
+        if deltas and tol is None:
+            if isinstance(lhs_eval, sp.Expr) and isinstance(rhs_eval, sp.Expr) and assum_state == "fine" and _with_timeout(
+                    3.0, lambda: _deltas_agree(lhs_eval - rhs_eval, assump_map), default=False):
+                eval_out = "True"
+                return make_answer("VERIFIED")
+            return make_answer("DELTA")
 
         rough = bool(
             (hasattr(lhs_eval, "atoms") and lhs_eval.atoms(sp.Integral, sp.Sum, sp.Product))
@@ -3763,6 +5825,10 @@ def _run_single_pass(
         def sample(flips: Sequence[sp.Symbol], turned: Sequence[sp.Symbol]) -> Tuple[int, Optional[Tuple[Dict[sp.Symbol, Any], List[sp.Symbol], Any, Any]]]:
             if flips:
                 groups: List[List[sp.Symbol]] = [[f] for f in flips] + [list(flips)]
+                # With x > y, x is negative only where y is, though the step does not speak of y.
+                beside = [v for v in vars_list if v not in own and v not in neg_only and v not in pos_only and (v in reals or any(f in open_vars for f in flips))]
+                if beside:
+                    groups += [g + beside for g in groups]
             else:
                 groups = [[]]
             target = 1 if not own else max(4 if rough else 8, len(groups))
@@ -3788,9 +5854,9 @@ def _run_single_pass(
                     if count == 1 and not rough and tol is None and isinstance(diff, sp.Expr) and _with_timeout(1.0, lambda: _surely_nonzero(diff, pt), default=False):
                         exact = _exact_value(lhs_eval, pt), _exact_value(rhs_eval, pt)
                         if None not in exact:
-                            return 0, (pt, grp, *exact)
+                            return 0, (pt, [v for v in grp if v in own], *exact)
                 else:
-                    return count, (pt, grp, lv, rv)
+                    return count, (pt, [v for v in grp if v in own], lv, rv)
             if turned or rough or not own:
                 return count, None
             t_end = time.monotonic() + min(4.0, max(0.5, deadline - time.monotonic()))
@@ -3820,11 +5886,19 @@ def _run_single_pass(
 
         def cond_info(syms: Sequence[sp.Symbol], kind: str) -> Dict[str, Any]:
             if kind == "nonneg":
-                cond = sp.And(*[sp.Ge(s, 0) for s in syms]) if len(syms) > 1 else sp.Ge(syms[0], 0)
+                # Zero is allowed only where the sides are seen to agree at it.
+                def at_zero(s: sp.Symbol) -> bool:
+                    points = [{**_draw_point(vars_list, assump_map, rng, flipped=frozenset(v for v in vars_list if v not in own and rng.random() < 0.5)),
+                               s: sp.Integer(0)} for _ in range(12)]
+                    points = [pt for pt in points if all(_eval_pred(p, pt) is not False for p in assum_parts)]
+                    return not assump_map.get(s.name, {}).get("nonzero") and bool(points) and all(_compare_numeric(_eval_numeric(lhs_eval, pt), _eval_numeric(rhs_eval, pt), tolerance=tol) for pt in points)
+                strict = [s for s in syms if not at_zero(s)]
+                parts = [sp.Gt(s, 0) if s in strict else sp.Ge(s, 0) for s in syms]
+                cond = sp.And(*parts, evaluate=False) if len(parts) > 1 else parts[0]
                 # Symbolically confirm if possible
                 proved = False
                 try:
-                    test_syms = {s: sp.Symbol(s.name, nonnegative=True) for s in syms}
+                    test_syms = {s: sp.Symbol(s.name, positive=True) if s in strict else sp.Symbol(s.name, nonnegative=True) for s in syms}
                     sl = lhs_eval.subs(test_syms)
                     sr = rhs_eval.subs(test_syms)
                     proved = _simplify_zero(sl - sr, timeout_s=1.5) is True
@@ -3840,7 +5914,83 @@ def _run_single_pass(
                 disp = ", ".join(f"Element[{ctx.format_display(s)}, Reals]" for s in syms)
                 return {"condition": disp, "conditionTeX": tex, "conditionProved": False}
 
+        def by_sign(bad: Any) -> Optional[Dict[str, Any]]:
+            """The fewest signs that nothing states and that leave the step holding, where a failure is down to them. None where it
+            fails for positive values too, or at values that a stated sign or range allows."""
+            if tol is not None or not isinstance(lhs_eval, sp.Expr) or not isinstance(rhs_eval, sp.Expr):
+                return None
+            start, held = (bad[0], bad[2], bad[3]), []
+            for _ in range(4):
+                tag, extra = _under_equations([], assum_parts, lhs_eval, rhs_eval, assump_map, tol, ctx, rng, deadline,
+                                              start=start, counted=counted, holding=held)
+                if tag != "CONDITIONAL":
+                    return None
+                held = extra.pop("_held")
+                if extra["conditionProved"]:
+                    break
+                # Not proved: tried once more at large values as well. A failure there adds the signs that it lacks.
+                some, failed = sample([v for v in open_vars + signed_vars if v not in held], [])
+                if failed is None and some:
+                    break
+                if failed is None:
+                    return None
+                start = (failed[0], failed[2], failed[3])
+            else:
+                return None
+            if all(_eval_numeric(bad[0][v], {}).real >= 0 for v in held if v in bad[0]):
+                return None
+            # The first failure is the one to show: it is among the values that the condition leaves out.
+            extra.update(point_info(bad))
+            return extra
+
+        parted: Dict[str, Any] = {}
+
+        def in_parts(turned: bool) -> Tuple[int, Optional[Tuple[Dict[sp.Symbol, Any], List[sp.Symbol], Any, Any]]]:
+            """How many points from the parts of what the conditions allow agree, and the first that doesn't."""
+            if "of" not in parted:
+                parted["of"] = _parts_of(list(assum_parts) + [sp.Ge(c, 1) for c in counted], own, open_vars, assump_map, rng, deadline,
+                                         few=rough, sides=[lhs_eval, rhs_eval])
+                parted["missed"] = parted["of"] is not None and not parted["of"].all
+                parted["below"] = False
+            pieces = parted["of"]
+            if pieces is None:
+                return 0, None
+            count = 0
+            until = min(deadline, time.monotonic() + (12.0 if rough else 5.0))
+            plain = pieces.turned if turned else pieces.points
+            for k, pt in enumerate(plain + ([] if turned or rough else pieces.far)):
+                if time.monotonic() > until:
+                    parted["missed"] = True
+                    break
+                value = _eval_numeric if k < len(plain) else _exact_value
+                lv, rv = value(lhs_eval, pt), value(rhs_eval, pt)
+                ok = _compare_numeric(lv, rv, tolerance=tol)
+                if ok is False and rough and tol is None and isinstance(diff, sp.Expr):
+                    ok = bool(abs(lv - rv) <= mpmath.mpf("1e-9") * (_term_size(lhs_eval, pt) + _term_size(rhs_eval, pt)))
+                if ok:
+                    count += 1
+                    parted["below"] = parted["below"] or not turned and any(_mp_eval(pt[v]) < 0 for v in own if v in pt)
+                elif ok is False:
+                    return count, (pt, [v for v in own if not turned and _mp_eval(pt[v]) < 0], lv, rv)
+                elif not _has_no_value([lhs_eval, rhs_eval], pt):
+                    parted["missed"] = True
+            return count, None
+
+        def fails_in_a_part(bad: Any) -> Dict[str, Any]:
+            """The answer for a real point of some part at which the sides differ."""
+            nonlocal eval_out
+            found = by_sign(bad) if ok_pos + ok_parts > 0 else None
+            if found is not None:
+                eval_out = f"False (holds for {found['condition']})"
+                return make_answer("CONDITIONAL", found)
+            eval_out = "False"
+            info = point_info(bad)
+            if not rough:
+                info.update(_diagnose_counterexample(lhs_eval, rhs_eval, bad[2], bad[3], own, vars_list, assump_map, assum_parts, rng, ctx))
+            return make_answer("COUNTEREXAMPLE", info)
+
         # Stage 1: Positive values
+        ok_parts = 0
         ok_pos, bad = sample([], [])
         if bad is not None:
             eval_out = "False"
@@ -3854,6 +6004,10 @@ def _run_single_pass(
         if signed_vars:
             ok_signed, bad = sample(signed_vars, [])
             if bad is not None:
+                found = by_sign(bad) if ok_pos > 0 else None
+                if found is not None:
+                    eval_out = f"False (holds for {found['condition']})"
+                    return make_answer("CONDITIONAL", found)
                 eval_out = "False"
                 info = point_info(bad)
                 if not rough:
@@ -3871,19 +6025,33 @@ def _run_single_pass(
                 if ok_pos + ok_signed == 0:
                     eval_out = "False"
                     return make_answer("COUNTEREXAMPLE", info)
+                found = by_sign(bad) if ok_pos > 0 else None
+                if found is None:
+                    # A condition that is not looked for in every part must not be given.
+                    ok_parts, elsewhere = in_parts(False)
+                    if elsewhere is not None:
+                        return fails_in_a_part(elsewhere)
                 blamed = [s for s in bad[1] if s in open_vars] or bad[1]
-                c_info = cond_info(blamed, "nonneg")
+                c_info = found or cond_info(blamed, "nonneg")
                 eval_out = f"False (holds for {c_info['condition']})"
                 info.update(c_info)
                 return make_answer("CONDITIONAL", info)
+
+        # Real values from every part of what the conditions allow.
+        ok_parts, bad = in_parts(False)
+        if bad is not None:
+            return fails_in_a_part(bad)
 
         # Stage 4: Complex values for open symbols
         ok_complex = 0
         if open_vars:
             ok_complex, bad = sample(signed_vars, open_vars)
+            if bad is None:
+                more, bad = in_parts(True)
+                ok_complex += more
             if bad is not None:
                 info = point_info(bad)
-                if ok_pos + ok_signed + ok_real == 0:
+                if ok_pos + ok_signed + ok_real + ok_parts == 0:
                     eval_out = "False"
                     return make_answer("COUNTEREXAMPLE", info)
                 c_info = cond_info(open_vars, "real")
@@ -3892,9 +6060,14 @@ def _run_single_pass(
                 return make_answer("CONDITIONAL", info)
 
         total_ok = ok_pos + ok_signed + ok_real + ok_complex
+        # Agreement shows nothing where a part was not reached, nor real values alone where nothing says that they are real.
+        if parted["missed"] or total_ok == 0 and open_vars:
+            total_ok = 0
+        else:
+            total_ok += ok_parts
         if total_ok > 0:
             only = ""
-            if (signed_vars and ok_signed == 0) or (open_vars and ok_real == 0):
+            if not parted["below"] and ((signed_vars and ok_signed == 0) or (open_vars and ok_real == 0)):
                 only = "positive"
             elif open_vars and ok_complex == 0:
                 only = "real"
@@ -3903,27 +6076,260 @@ def _run_single_pass(
         eval_out = "Undecided"
         return make_answer("INCONCLUSIVE")
 
-    results = [check_one(st) for st in step_asts]
+    failing = {"COUNTEREXAMPLE", "FALSE", "CONDITIONAL", "FAILS_AT", "NOT_FOR_ALL"}
+
+    def about(st: Dict[str, Any]) -> Set[str]:
+        """What a step speaks of, through its definitions too."""
+        names: Set[str] = set()
+        for part in [st.get("left"), st.get("right"), st.get("claim")] + list(st.get("equations") or []):
+            if part is not None:
+                names |= _names_of(part) | _names_of(wl.substitute_ast(part, all_rules))
+        return names
+
+    def left_open(message: str, tag: str = "ERROR") -> Dict[str, Any]:
+        blank = {k: "" for k in ("statement", "decided", "evaluated", "evaluatedResult", "readLeft", "readRight", "usedLeft",
+                                 "usedRight", "solvedTeX", "workedTeX")}
+        said = {"error": message[:300]} if message else {}
+        return {"tag": tag, "asWritten": False, "givenTeX": [], "seconds": 0, **said, **blank}
+
+    def checked(st: Dict[str, Any], still_to_come: int = 0) -> Dict[str, Any]:
+        """One step. Whatever goes wrong in it leaves only that step open."""
+        if "error" in st:
+            return left_open(st["error"])
+        names = about(st)
+        for lost, why in lost_defs:
+            if not lost or lost & names:
+                return left_open(why)
+        try:
+            # A slow step leaves some time for each of the others.
+            left = deadline - time.monotonic()
+            out = _with_timeout(max(0.5, left - still_to_come * min(5.0, left / (2 * len(step_asts)))), lambda: check_one(st))
+            if out is None:
+                return left_open("", "TIMEOUT")
+        except wl.WLBlockedError:
+            raise
+        except RecursionError:
+            return left_open("The expression is nested too deeply.")
+        except Exception as exc:
+            return left_open(str(exc) if isinstance(exc, wl.WLParseError) else f"{type(exc).__name__}: {exc}")
+        # An assumption that can't be used may be broken by the very values at which the step fails.
+        missed = [u for u in unread if u[0] is None or u[0] & names]
+        if out.get("tag") in failing and missed:
+            out = {k: v for k, v in out.items() if k not in ("at", "leftValue", "rightValue", "relation", "factor", "factorTeX")}
+            out.update({"tag": "UNREAD_ASSUMPTIONS", "decided": "", "unreadTeX": [u[1] for u in missed if u[1]][:2]})
+        why = next((u[2] for u in missed if u[2]), "")
+        if why:
+            out["error"] = why[:300]
+        return out
+
+    results = [checked(st, len(step_asts) - 1 - i) for i, st in enumerate(step_asts)]
     if results:
-        standalone = _build_standalone_check_script(results)
+        try:
+            standalone = _with_timeout(5.0, lambda: _build_standalone_check_script(results), "")
+        except wl.WLBlockedError:
+            raise
+        except Exception:
+            standalone = ""
         for r in results:
             r.pop("_aux_vars", None)
+            r.pop("_held", None)
         results[0]["defsTeX"] = defs_tex
         results[0]["assumTeX"] = assum_tex
         results[0]["standaloneScript"] = standalone
     return results
 
 
+def _stands_apart(definitions: Sequence[str], facts: Sequence[str], claim: str, premise: str, deadline: float) -> bool:
+    """Whether a premise stands apart from a claim: there are values at which the definitions and facts hold, the claim is true and
+    the premise is not. A premise that follows from the claim is the claim in another form, or part of it, and would prove it by
+    assuming it. True only when such values are found. Each unknown function may be taken to be a constant, which is one function it
+    could be, if the claim then holds whatever the other values are. Matrices and the like are not searched, so a premise about
+    them never stands apart. As quodApart in check.wl.
+
+    Values count only where every part of the claim, the premise and the facts is real and finite: a side with no value, or a
+    complex one, is not a false side. A premise that takes a root or an inverse function of the quantities never stands apart,
+    since it may differ from the claim in nothing but which branch is taken."""
+    ctx = wl.WLContext()
+    rules = [r for r in (wl.parse_rule_ast(c) for c in definitions) if r is not None]
+    fact_asts = [wl.parse_wl(c) for c in facts]
+    claim_ast, premise_ast = wl.parse_wl(claim), wl.parse_wl(premise)
+    ctx.register_running_subscripts([r.lhs for r in rules] + [r.rhs for r in rules] + fact_asts + [claim_ast, premise_ast])
+    rules = [wl.Rule(lhs=ctx.normalize_subscript_key(r.lhs), params=r.params, rhs=ctx.normalize_subscript_key(r.rhs)) for r in rules]
+    fact_asts = [ctx.normalize_subscript_key(a) for a in fact_asts]
+    claim_ast, premise_ast = ctx.normalize_subscript_key(claim_ast), ctx.normalize_subscript_key(premise_ast)
+    for a in fact_asts:
+        if isinstance(a, wl.Call) and isinstance(a.head, wl.Sym) and a.head.name == "Equal" and len(a.args) == 2:
+            lhs, rhs = a.args
+            if isinstance(lhs, wl.Sym) and lhs.name not in wl.DOMAIN_NAMES and not wl._ast_contains_sym(rhs, lhs.name):
+                rules.append(wl.Rule(lhs=lhs, params=(), rhs=rhs))
+    if wl.rules_are_circular(rules):
+        return False
+    declared = _ast_declared_mat_vec_syms(fact_asts)
+    asts = [wl.substitute_ast(a, rules) for a in [claim_ast, premise_ast] + fact_asts]
+    if any(_ast_is_mat_or_op(a, declared) for a in asts[:2]):
+        return False
+    c, e = (ctx.to_sympy(a, evaluate=True) for a in asts[:2])
+    # As written, before anything cancels: a b/b^2 has no value at b = 0.
+    written = [ctx.to_sympy(a, evaluate=False) for a in asts[:2]]
+
+    def branched(expr: Any) -> bool:
+        if not isinstance(expr, sp.Basic):
+            return False
+        for node in sp.preorder_traversal(expr):
+            if isinstance(node, sp.Pow) and node.base.free_symbols and node.exp.is_number and node.exp.doit().is_integer is not True:
+                return True
+            if isinstance(node, (sp.asin, sp.acos, sp.atan, sp.atan2, sp.acot, sp.asec, sp.acsc, sp.acosh, sp.asech, sp.LambertW, sp.arg)) and node.free_symbols:
+                return True
+        return False
+
+    if branched(written[1]) or branched(e):
+        return False
+    given: List[Any] = []
+    for a, raw in zip(asts[2:], fact_asts):
+        # What can't be read may rule any value out, unless it is about other quantities.
+        try:
+            read = _flatten_and(ctx.to_sympy(a, evaluate=True))
+        except Exception:
+            names = {s.name for s in (c.free_symbols | e.free_symbols) if isinstance(s, sp.Symbol)}
+            if any(wl._ast_contains_sym(raw, n) for n in names):
+                return False
+            continue
+        given.extend(g for g in read if g is not sp.true and g is not True)
+        written.append(ctx.to_sympy(a, evaluate=False))
+    if c is sp.false or c is False or e is sp.true or e is True:
+        return False
+
+    def constants(expr: Any, table: Dict[Any, Any]) -> Any:
+        if not isinstance(expr, sp.Basic):
+            return expr
+        return expr.replace(lambda n: _is_unknown_applied_func(n), lambda n: table[n.func]).doit()
+
+    variants = [(c, e, given, written)]
+    unknown = sorted({n.func for x in [c, e] + given if isinstance(x, sp.Basic) for n in x.atoms(sp.core.function.AppliedUndef) if _is_unknown_applied_func(n)}, key=str)
+    if unknown:
+        table = {f: sp.Rational(10 * k + 17, 10) for k, f in enumerate(unknown)}
+        fixed = constants(c, table)
+        # With a function fixed, the claim is about all values of its arguments, so none may be chosen to make it true.
+        if isinstance(fixed, sp.Equality):
+            fixed = sp.true if _with_timeout(2.0, lambda: sp.simplify(fixed.lhs - fixed.rhs)) == 0 else sp.false
+        if fixed is sp.true or fixed is True:
+            variants.append((sp.true, constants(e, table), [constants(g, table) for g in given], [constants(w, table) for w in written]))
+
+    rng = random.Random(7)
+    values = [sp.Integer(v) for v in (-3, -2, -1, 0, 1, 2, 3, 5)] + [sp.Rational(-7, 3), sp.Rational(-1, 2), sp.Rational(1, 2), sp.Rational(5, 4)]
+
+    def real(expr: Any) -> Optional[Any]:
+        """The number an expression is, where that is one real and finite number."""
+        number = sp.N(expr.doit(), 40)
+        if not number.is_number or number.has(sp.nan, sp.zoo, sp.oo, -sp.oo):
+            return None
+        re_part, im_part = number.as_real_imag()
+        return re_part if abs(im_part) < sp.Float("1e-20") else None
+
+    def defined(written: List[Any], point: Dict[sp.Symbol, Any]) -> bool:
+        for whole in written:
+            if not isinstance(whole, sp.Basic):
+                continue
+            for node in sp.preorder_traversal(whole):
+                if isinstance(node, sp.Expr) and node.free_symbols and node.free_symbols <= set(point):
+                    if real(node.xreplace(point)) is None:
+                        return False
+        return True
+
+    def differ(e: Any, point: Dict[sp.Symbol, Any]) -> bool:
+        if not isinstance(e, sp.Equality):
+            return True
+        one, two = real(e.lhs.subs(point)), real(e.rhs.subs(point))
+        return one is not None and two is not None and abs(one - two) > sp.Float("1e-20") * (1 + abs(one) + abs(two))
+
+    def witness(c: Any, e: Any, given: List[Any], written: List[Any]) -> bool:
+        if not isinstance(c, (sp.Basic, bool)) or not isinstance(e, (sp.Basic, bool)):
+            return False
+        if any(isinstance(x, sp.Basic) and x.has(sp.Derivative, sp.Integral, sp.Sum, sp.Product, sp.Limit, sp.MatrixBase, sp.MatrixExpr) for x in (c, e)):
+            return False
+        wanted = _free_vars([c, e])
+        # A fact about other quantities holds whatever these are.
+        relevant: List[Any] = []
+        while True:
+            more = [g for g in given if g not in relevant and set(_free_vars([g])) & set(wanted)]
+            if not more:
+                break
+            relevant.extend(more)
+            wanted = _free_vars([c, e] + relevant)
+
+        def holds(point: Dict[sp.Symbol, Any], claim_known: bool) -> bool:
+            if any(v.is_real is not True for v in point.values()):
+                return False
+            if any(_eval_pred(g, point) is not True for g in relevant):
+                return False
+            if not claim_known and _claim_truth(c.subs(point) if isinstance(c, sp.Basic) else c, {}, exactly=True) is not True:
+                return False
+            # The claim and the premise are written first, then the facts, of which the relevant ones count.
+            if not defined(written[:2] + [w for w in written[2:] if set(_free_vars([w])) & set(wanted)], point):
+                return False
+            return _claim_truth(e.subs(point) if isinstance(e, sp.Basic) else e, {}, exactly=True) is False and differ(e, point)
+
+        # An inequality, or a claim that always holds, is met at plain points.
+        for _ in range(60):
+            if time.monotonic() > deadline:
+                return False
+            if holds({v: rng.choice(values) for v in wanted}, claim_known=False):
+                return True
+        # An equation is met by solving it for one of its symbols.
+        if not isinstance(c, sp.Equality):
+            return False
+        for name in _free_vars([c]):
+            try:
+                solutions = _with_timeout(2.0, lambda: sp.solve(c.lhs - c.rhs, name, dict=False), default=[]) or []
+            except NotImplementedError:
+                continue
+            others = [v for v in wanted if v != name]
+            for solution in solutions[:4]:
+                if not isinstance(solution, sp.Expr) or solution.has(sp.Piecewise):
+                    continue
+                for _ in range(12):
+                    if time.monotonic() > deadline:
+                        return False
+                    point = {v: rng.choice(values) for v in others}
+                    value = solution.subs(point)
+                    if not value.is_number or value.is_real is not True:
+                        continue
+                    point[name] = value
+                    off = _with_timeout(1.0, lambda: sp.simplify(c.lhs.subs(point) - c.rhs.subs(point)))
+                    if off == 0 and holds(point, claim_known=True):
+                        return True
+        return False
+
+    for variant in variants:
+        if _with_timeout(min(5.0, max(0.0, deadline - time.monotonic())), lambda v=variant: witness(*v), default=False):
+            return True
+    return False
+
+
 def run_check(payload: Dict[str, Any], time_limit: int = 90) -> Any:
     deadline = time.monotonic() + max(5.0, float(time_limit) - 5.0)
     if "passes" in payload:
         out = []
-        for p in payload["passes"]:
+        for n, p in enumerate(payload["passes"]):
+            # A premise that only the selection states is tried only where it stands apart from the claim.
+            apart = p.get("apart")
+            if apart:
+                try:
+                    apart_from_claim = time.monotonic() < deadline - 5 and _stands_apart(
+                        apart["definitions"], apart["facts"], apart["claim"], apart["premise"], deadline - 3)
+                except Exception:
+                    apart_from_claim = False
+                if not apart_from_claim:
+                    out.append([{"tag": "NOT_APART"}])
+                    continue
+            # The passes after this one get their time too.
+            left = max(0.0, deadline - time.monotonic())
+            share = 1.0 if n == len(payload["passes"]) - 1 else 0.6
             out.append(_run_single_pass(
                 p.get("definitions", []),
                 p.get("assumptions", []),
                 p.get("steps", []),
-                deadline=deadline,
+                deadline=time.monotonic() + left * share,
             ))
         return out
     return _run_single_pass(

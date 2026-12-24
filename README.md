@@ -1,40 +1,72 @@
 # Quod
 
-Quod is a macOS menu bar app that checks the maths in whatever you are reading.
+**Verify the math in any paper without leaving the page.**
+
+Quod is a macOS menu bar app for checking derivations and plotting formulas while you read. Drag over an equation in a PDF viewer, Zotero, or a browser tab. Quod reads the surrounding paper in the background, translates the step into computer algebra code, and runs it locally in Wolfram or SymPy. You get a verdict backed by deterministic, inspectable code rather than an LLM's say-so.
 
 <!-- Demo GIF goes here -->
 
-Press **⌃⌥Q** and drag over an equation or a derivation, in a PDF viewer or a browser. An AI model reads the selection and the paper around it and writes each step out as a precise expression. A computer algebra system on your Mac, Wolfram or SymPy, then tests those expressions. The AI never decides whether a step is right.
+## Why Quod
 
-A small window shows the verdict for each step, the exact expression that was tested, and every assumption, marked with the page it came from. You can copy the script and run it yourself.
+Reading a technical paper usually means taking a derivation on faith, working it out by hand, or breaking your flow to download the PDF and paste screenshots into a chat window. Even then, asking a language model whether an equation holds leaves you checking the model's algebra yourself.
 
-Quod also plots. Press **⌃⌥P** and drag over a formula to see it drawn, with sliders for its constants.
+Quod lives in your menu bar and follows whatever you are reading. Trigger a check directly over Preview, Zotero, Skim, or a browser tab on arXiv, OpenReview, bioRxiv, medRxiv, ACL Anthology, PMLR, or NeurIPS, without downloading the PDF or switching apps.
 
-## Before you trust a green badge
+The language model reads the page and pulls definitions from earlier pages into formal expressions, while a sandboxed local computer algebra system (Wolfram or SymPy) runs the symbolic and numeric checks. The model never decides whether a step holds. Every result shows the exact code that ran, every assumption linked to its page in the paper, and inline editing so you can fix a misread symbol and click **Check Again** with no AI involved.
 
-The algebra system tests the expressions shown in the window. The AI's reading of the page is what turned the maths into those expressions, and it can misread a symbol or miss a convention. Compare them with the page. If something is off, edit it and choose **Check Again**, which runs without the AI.
+## Checking derivations (`⌃⌥Q`)
 
-Quod's accuracy has not yet been measured on published papers.
+Press `⌃⌥Q` and drag across an equation or multi-step derivation. Quod locates the full paper behind the active window, pulls in relevant definitions from earlier pages, and checks each step locally.
+
+The floating result panel displays:
+
+- A verdict for each step, with diagnostic details (such as sign flips, constant factors, or offsets) when a step fails.
+- The exact expressions and assumptions passed to the algebra engine, each linked to the page where it appeared. Click a page badge to inspect the highlighted quote in context.
+- Controls to edit any expression or assumption and re-verify without calling the AI, copy the CAS script or a Markdown summary, or pin the window for side-by-side comparison.
+
+You can also check an equation from your clipboard, from the menu bar menu.
+
+### What a green badge means
+
+The algebra engine verifies the expressions shown in the panel. Because the AI is responsible for reading the page and turning notation into code, it can still misread a symbol or miss a local convention. Always compare the translated expressions against the paper. If the reading is wrong, fix it inline and run **Check Again**.
+
+Quod's end-to-end accuracy has not yet been formally benchmarked on published papers.
 
 | Verdict | Meaning |
 |---|---|
 | Verified | Proved symbolically from the assumptions shown |
-| Numerically Consistent | Agrees at every point tested, but not proved |
+| Numerically Consistent | Agrees at every point tested, though not proved symbolically |
 | Holds as an Approximation | Holds to the order or rounding the paper keeps |
 | True by Definition | Restates a definition or a given relation |
-| Only a Definition | Names something and claims nothing |
-| Conditional | Holds only with a condition the paper does not state, which the window names |
-| Missing Context | Fails, but something it depends on was not found in the paper |
-| Couldn't Check | Neither proved nor tested; the window says why |
-| Does Not Hold | Fails; the window shows where |
+| Only a Definition | Introduces notation without making a claim |
+| Conditional | Holds only under an extra condition not stated in the paper, which the panel names (routine conditions, such as a variable being real, are noted without flagging the step) |
+| Missing Context | Fails, and depends on a symbol or definition not found in the paper |
+| Couldn't Check | Neither proved nor tested; the panel explains why |
+| Does Not Hold | Fails; the panel shows the counterexample or discrepancy |
+
+## Quick plotting (`⌃⌥P`)
+
+When you want intuition for a formula rather than a proof, press `⌃⌥P` (or press `Tab` while dragging) and select the expression. Quod reads the formula and its parameter definitions from the paper and draws it in a floating panel.
+
+You get interactive sliders for constants and parameters (with log-scale toggles and range zoom), and you can export the plot as PNG, vector PDF, LaTeX, or a script for the engine that drew it (Mathematica or Python).
+
+## How Quod finds the paper
+
+Definitions and conventions are often pages away from the equation you are reading. Quod locates the full document silently in the background without scrolling or taking focus:
+
+- Open files in macOS PDF viewers (Preview, Skim, and others).
+- Papers open in Zotero, matched against your local Zotero library.
+- Web pages backed by a PDF, including arXiv, ar5iv, alphaXiv, OpenReview, bioRxiv, medRxiv, ACL Anthology, PMLR, NeurIPS, and Hugging Face Papers.
+
+If Quod only finds part of the document, or none of it, the panel tells you. You can drag and drop the PDF onto the panel, and Quod remembers the link for next time.
 
 ## Install
 
-There is no download yet, so you build Quod yourself. You need:
+There is no prebuilt release yet, so you build Quod from source. You need:
 
 - macOS 14 or later, with the Xcode command line tools (`xcode-select --install`)
-- an AI model: either [Codex](https://developers.openai.com/codex/cli), installed and signed in, or an API key for [Claude](https://platform.claude.com/) or [Gemini](https://aistudio.google.com/apikey). Each check and plot counts against your Codex plan or is charged to your key.
-- a maths engine, SymPy or Wolfram (see below)
+- An AI provider: [Codex](https://developers.openai.com/codex/cli) (installed and signed in), or an API key for [Claude](https://platform.claude.com/) or [Gemini](https://aistudio.google.com/apikey). Each check or plot uses your Codex plan or is billed to your key.
+- A math engine: SymPy or Wolfram (see below)
 
 ```bash
 git clone https://github.com/Kombuchameister/Quod.git
@@ -43,35 +75,52 @@ cd Quod
 open dist/Quod.app
 ```
 
-Then, in Quod's settings:
+Then open Quod's settings from the menu bar:
 
-1. Allow **Screen Recording**, to read what you select, and **Accessibility**, to find which paper a window shows.
-2. Choose Codex under **Model**, or choose Claude or Gemini, paste your API key and press Return.
-3. Choose **Set Up SymPy…** under **Math Engine**, unless you use Wolfram.
+1. Grant **Screen Recording** (to capture your selection) and **Accessibility** (to identify which paper is open in the active window).
+2. Under **Model**, choose Codex, or choose Claude or Gemini, paste your API key, and press Return.
+3. Under **Math Engine**, choose **Set Up SymPy…** unless you already have Wolfram installed.
 
-### Maths engines
+### Math engines
 
-**SymPy** is free and open source. Quod installs it into its own folder.
+By default, Quod uses Wolfram when installed and falls back to SymPy otherwise.
 
-**Wolfram** is commercial. Quod uses the copy of Mathematica or Wolfram Engine on your Mac, under your own licence. The free Wolfram Engine is limited to development and personal non-commercial projects, so check [Wolfram's terms](https://www.wolfram.com/legal/terms/wolfram-engine.html) before using it for your work.
+**SymPy** is free and open source. Quod installs it into its own private environment when you choose **Set Up SymPy…** in Settings.
 
-By default, Quod uses Wolfram if it is installed and SymPy otherwise.
+**Wolfram** is commercial. Quod uses an existing Mathematica or Wolfram Engine installation on your Mac under your own license. The free Wolfram Engine is limited to development and personal non-commercial use; review [Wolfram's terms](https://www.wolfram.com/legal/terms/wolfram-engine.html) before using it for research or commercial work.
 
-## Finding the paper
+#### Installing and activating Wolfram Engine
 
-Quod looks for the whole document behind your selection, because definitions are often pages away. It can use the file open in your PDF viewer, or the PDF behind a web page, including arXiv, OpenReview, bioRxiv, ACL Anthology, PMLR and NeurIPS pages. If it finds only part of the paper, or none, the window says so and you can drop in the PDF.
+If you do not already have Mathematica installed, you can set up the free **Wolfram Engine for Developers** license:
+
+1. Go to [wolfram.com/engine](https://www.wolfram.com/engine/) and click **Download**.
+2. Sign in with a free **Wolfram ID** (or create one on the download page) to obtain your **Wolfram Engine for Developers** license, then download and run the macOS installer. This installs both Wolfram Engine and `wolframscript`.
+3. Activate your license once in Terminal:
+
+   ```bash
+   wolframscript -activate
+   ```
+
+   Enter your Wolfram ID email and password when prompted. (Alternatively, launch the **Wolfram Engine** app once from Applications and sign in there.)
+4. Verify that the local kernel responds:
+
+   ```bash
+   wolframscript -code "2 + 2"
+   ```
+
+   It should print `4`. Quod will detect the installed kernel automatically.
 
 ## Privacy
 
-**Sent to your AI provider for each check or plot:** the selection, the paper's text and pictures of its pages. If no paper is found, a picture of the window is sent instead. Do not use Quod on documents you may not share with that provider.
+**Sent to your chosen AI provider on each check or plot:** your selection, the paper's text, and images of relevant pages. If no backing paper is found, a screenshot of the window is sent instead. Do not use Quod on unpublished manuscripts or confidential documents you are not permitted to share with that provider.
 
-**Kept on your Mac:**
+**Stored locally on your Mac:**
 
-- your last 100 checks and plots, with a thumbnail of each selection, in `~/Library/Application Support/Quod`. You can clear them in the History window.
-- definitions remembered for each paper, which you can clear in Settings.
-- your API key, if you use one, in the keychain.
+- Your last 100 checks and plots (with selection thumbnails) in `~/Library/Application Support/Quod`, clearable from the History window.
+- Remembered definitions per paper, clearable in Settings.
+- Your API key, if used, in the macOS Keychain.
 
-The algebra runs in a sandbox with no network access. Quod has no server and collects nothing.
+All symbolic and numeric execution runs inside a macOS sandbox with no network access. Quod has no backend server and collects no telemetry.
 
 ## Development
 
@@ -79,8 +128,8 @@ The algebra runs in a sandbox with no network access. Quod has no server and col
 swift test
 ```
 
-The tests call no AI model. Tests for an engine you do not have are skipped. [docs/ROADMAP.md](docs/ROADMAP.md) describes the architecture.
+The test suite makes no AI calls, and tests for an engine you do not have installed are skipped. See [docs/ROADMAP.md](docs/ROADMAP.md) for an overview of the architecture.
 
-## Licence
+## License
 
-[MIT](LICENSE). Some parts come from Manicule; see [THIRD-PARTY.md](THIRD-PARTY.md).
+[MIT](LICENSE). Portions are adapted from Manicule; see [THIRD-PARTY.md](THIRD-PARTY.md).

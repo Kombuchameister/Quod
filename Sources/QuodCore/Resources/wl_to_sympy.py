@@ -77,7 +77,9 @@ SPECIAL_NAMED_TOKENS: Dict[str, Tuple[str, str]] = {
     "RuleDelayed": ("OP", ":>"),
     "Times": ("OP", "*"),
     "CenterDot": ("OP", "."),
-    "Element": ("IDENT", "Element"),
+    "Element": ("OP", "\\[Element]"),
+    "Distributed": ("OP", "\\[Distributed]"),
+    "Conditioned": ("OP", "\\[Conditioned]"),
     "And": ("OP", "&&"),
     "Or": ("OP", "||"),
     "Not": ("OP", "!"),
@@ -506,8 +508,23 @@ class _Parser:
             left = Call(Sym(head), (left, right))
         return left
 
-    def parse_rule(self) -> Any:
+    def parse_alternatives(self) -> Any:
+        """a | b, and a \\[Conditioned] b, which binds a little tighter. Both bind looser than || and tighter than ->."""
+        items = [self.parse_conditioned()]
+        while self.peek().kind == "OP" and self.peek().value == "|":
+            self.eat()
+            items.append(self.parse_conditioned())
+        return items[0] if len(items) == 1 else Call(Sym("Alternatives"), tuple(items))
+
+    def parse_conditioned(self) -> Any:
         left = self.parse_or()
+        while self.peek().kind == "OP" and self.peek().value == "\\[Conditioned]":
+            self.eat()
+            left = Call(Sym("Conditioned"), (left, self.parse_or()))
+        return left
+
+    def parse_rule(self) -> Any:
+        left = self.parse_alternatives()
         if self.peek().kind == "OP" and self.peek().value in ("->", ":>"):
             op = self.eat().value
             right = self.parse_rule()
@@ -533,7 +550,11 @@ class _Parser:
         if self.peek().kind == "OP" and self.peek().value == "!":
             self.eat()
             return Call(Sym("Not"), (self.parse_not(),))
-        return self.parse_comparison()
+        left = self.parse_comparison()
+        while self.peek().kind == "OP" and self.peek().value in ("\\[Element]", "\\[Distributed]"):
+            head = self.eat().value[2:-1]
+            left = Call(Sym(head), (left, self.parse_comparison()))
+        return left
 
     def parse_comparison(self) -> Any:
         rel_map = {
@@ -723,7 +744,20 @@ def parse_wl(source: str) -> Any:
     if not isinstance(source, str) or not source.strip():
         raise WLParseError("Empty expression.")
     tokens = tokenize(source)
-    return _Parser(tokens, source).parse()
+    return _spread_elements(_Parser(tokens, source).parse())
+
+
+def _spread_elements(node: Any) -> Any:
+    """Element[a | b, Reals] says it of each: Element[a, Reals] && Element[b, Reals]. Matrices keep it as one declaration."""
+    if isinstance(node, Lst):
+        return Lst(tuple(_spread_elements(i) for i in node.items))
+    if not isinstance(node, Call):
+        return node
+    args = tuple(_spread_elements(a) for a in node.args)
+    if node.head == Sym("Element") and len(args) == 2 and isinstance(args[1], Sym) \
+            and isinstance(args[0], Call) and args[0].head == Sym("Alternatives"):
+        return Call(Sym("And"), tuple(Call(Sym("Element"), (a, args[1])) for a in args[0].args))
+    return Call(_spread_elements(node.head), args)
 
 
 # --- AST inspection & substitution ---
@@ -953,6 +987,9 @@ class _WLLatexPrinter(LatexPrinter):
             res = rf"\left\{{{self._print(args[0])}, {self._print(args[1])}\right\}}"
         elif fname == "KroneckerProduct" and len(args) == 2:
             res = rf"{self._print(args[0])} \otimes {self._print(args[1])}"
+        elif fname.startswith("__rsub_") and args:
+            # x[i] read as a function of its index.
+            res = rf"{_ident_to_latex(fname[7:-2])}_{{{', '.join(self._print(a) for a in args)}}}"
         else:
             return super()._print_Function(expr, exp=exp)
         if exp is not None:
@@ -1085,6 +1122,7 @@ class WLContext:
         # Restore subscripts & WL Greek names in longest-first order
         for internal, orig in sorted(self.reverse_subscripts.items(), key=lambda kv: -len(kv[0])):
             text = text.replace(internal, orig)
+        text = re.sub(r"__rsub_(\w+?)__\(([^()]*)\)", r"\1_\2", text)
         text = re.sub(r"\bcap([A-Z])\b", r"\1", text)
         text = re.sub(r"\bWL_([A-Za-z]+)\b", r"\1", text)
         return text[:3000]
@@ -1136,6 +1174,14 @@ class WLContext:
                     self.to_sympy(items[3], evaluate=evaluate),
                 )
         raise WLParseError("Invalid range specification.")
+
+    def _parse_ranges(self, nodes: Sequence[Any], evaluate: bool) -> List[Any]:
+        """Wolfram's first range is the outermost one, SymPy's the innermost."""
+        ranges = [self._parse_range(r, evaluate=evaluate) if isinstance(r, Lst) else self.to_sympy(r, evaluate=evaluate) for r in nodes]
+        for r in ranges:
+            if not (isinstance(r, sp.Symbol) or isinstance(r, tuple) and isinstance(r[0], sp.Symbol)):
+                raise WLParseError("Invalid range specification.")
+        return ranges[::-1]
 
     def _extract_option(self, args: Sequence[Any], name: str) -> Tuple[List[Any], Optional[Any]]:
         pos_args: List[Any] = []
@@ -1506,19 +1552,19 @@ class WLContext:
         if h in ("Integrate", "NIntegrate") and len(args) >= 2:
             pos, _ = self._extract_option(args, "Assumptions")
             body = self.to_sympy(pos[0], evaluate=evaluate)
-            ranges = [self._parse_range(r, evaluate=evaluate) for r in pos[1:]]
+            ranges = self._parse_ranges(pos[1:], evaluate)
             return sp.Integral(body, *ranges)
 
         if h in ("Sum", "NSum") and len(args) >= 2:
             pos, _ = self._extract_option(args, "WorkingPrecision")
             body = self.to_sympy(pos[0], evaluate=evaluate)
-            ranges = [self._parse_range(r, evaluate=evaluate) for r in pos[1:]]
+            ranges = self._parse_ranges(pos[1:], evaluate)
             return sp.Sum(body, *ranges)
 
         if h in ("Product", "NProduct") and len(args) >= 2:
             pos, _ = self._extract_option(args, "WorkingPrecision")
             body = self.to_sympy(pos[0], evaluate=evaluate)
-            ranges = [self._parse_range(r, evaluate=evaluate) for r in pos[1:]]
+            ranges = self._parse_ranges(pos[1:], evaluate)
             return sp.Product(body, *ranges)
 
         if h == "Limit" and len(args) >= 2:
@@ -1674,9 +1720,27 @@ class WLContext:
         if h == "Total" and len(args) == 1:
             v = self.to_sympy(args[0])
             return sum(v, sp.Integer(0)) if isinstance(v, list) else sum(list(v), sp.Integer(0))
+        if h == "SeriesCoefficient" and len(args) == 2 and isinstance(args[1], Lst) and len(args[1].items) == 3:
+            x, x0, order = (self.to_sympy(a) for a in args[1].items)
+            if not getattr(order, "is_Integer", False) or not isinstance(x, sp.Symbol) or x0 in (sp.oo, -sp.oo):
+                raise WLParseError("SeriesCoefficient needs a number for its order here.")
+            shifted = sp.Dummy(x.name)
+            whole = sp.expand(sp.series(self.to_sympy(args[0]).subs(x, x0 + shifted), shifted, 0, max(int(order) + 1, 1)).removeO())
+            return whole.coeff(shifted, int(order))
+        if h == "Signature" and len(args) == 1 and isinstance(args[0], Lst):
+            return sp.LeviCivita(*[self.to_sympy(a) for a in args[0].items])
+        if h == "Grad" and len(args) == 2 and isinstance(args[1], Lst):
+            xs = [self.to_sympy(a) for a in args[1].items]
+            of = self.to_sympy(args[0])
+            if isinstance(of, sp.MatrixBase) or not all(isinstance(x, sp.Symbol) for x in xs):
+                raise WLParseError("Grad works here on one function or a list of them.")
+            return sp.Matrix([[sp.diff(e, x) for x in xs] for e in of]) if isinstance(of, list) else [sp.diff(of, x) for x in xs]
         if h == "Part" and len(args) >= 2:
             obj = self.to_sympy(args[0])
-            idx = [int(self.to_sympy(a)) - 1 for a in args[1:]]
+            idx = [self.to_sympy(a) for a in args[1:]]
+            if not isinstance(obj, (list, sp.MatrixBase)) or not all(getattr(ix, "is_Integer", False) and ix > 0 for ix in idx):
+                raise WLParseError("An entry of a matrix known only by name can not be worked out here.")
+            idx = [int(ix) - 1 for ix in idx]
             for ix in idx:
                 obj = obj[ix] if isinstance(obj, list) else obj[ix, :] if len(idx) == 1 else obj[ix]
             return obj
@@ -2188,17 +2252,17 @@ class PyCodeBuilder:
         if h in ("Integrate", "NIntegrate") and len(args) >= 2:
             pos, _ = self._extract_opt(args, "Assumptions")
             body = self.emit_expr(pos[0], 0, tvm)
-            ranges = ", ".join(self._emit_range(r, tvm) for r in pos[1:])
+            ranges = ", ".join(self._emit_range(r, tvm) for r in reversed(pos[1:]))
             return f"{self.use_sympy('integrate')}({body}, {ranges})", _OP_PREC["Primary"]
         if h in ("Sum", "NSum") and len(args) >= 2:
             pos, _ = self._extract_opt(args, "WorkingPrecision")
             body = self.emit_expr(pos[0], 0, tvm)
-            ranges = ", ".join(self._emit_range(r, tvm) for r in pos[1:])
+            ranges = ", ".join(self._emit_range(r, tvm) for r in reversed(pos[1:]))
             return f"{self.use_sympy('summation')}({body}, {ranges})", _OP_PREC["Primary"]
         if h in ("Product", "NProduct") and len(args) >= 2:
             pos, _ = self._extract_opt(args, "WorkingPrecision")
             body = self.emit_expr(pos[0], 0, tvm)
-            ranges = ", ".join(self._emit_range(r, tvm) for r in pos[1:])
+            ranges = ", ".join(self._emit_range(r, tvm) for r in reversed(pos[1:]))
             return f"{self.use_sympy('product')}({body}, {ranges})", _OP_PREC["Primary"]
         if h == "Limit" and len(args) >= 2:
             var_ast, pt_ast = _limit_target(args[1])

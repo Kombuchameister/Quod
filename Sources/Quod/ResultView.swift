@@ -419,7 +419,7 @@ private struct ContextRow: View {
 struct GroundingBadge: View {
     let grounding: Grounding
     /// What stands where the paper doesn't say it.
-    var unfound = (text: "Not in Paper", help: "The model added this. A result that needs it counts only as conditional")
+    var unfound = (text: "Not in Paper", help: "The model added this. A result that needs it counts only as conditional, unless it is routine, such as a quantity being real. The result then says so")
     var quote: String = ""
     var paper: Paper? = nil
 
@@ -435,7 +435,7 @@ struct GroundingBadge: View {
     var body: some View {
         let (text, color, help): (String, Color, String) = switch grounding {
         case .paper(let page): ("Page \(page)", Theme.green, previewPage != nil ? "Quod found these words on page \(page) — click to preview" : "Quod found these words on page \(page)")
-        case .screen: ("On Screen", Theme.teal, "Read on screen; there was no paper to look it up in")
+        case .screen: ("On Screen", Theme.teal, "Read on screen, in your selection or with no paper to look it up in")
         case .user: ("You", Theme.blue, "You wrote or confirmed this")
         case .notFound: (unfound.text, Theme.amber, unfound.help)
         }
