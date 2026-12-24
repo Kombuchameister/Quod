@@ -19,6 +19,12 @@ public enum ContextStatus: Sendable, Hashable, Codable {
         case .fullPDF, .textFile, .attachedPDF: false
         }
     }
+
+    /// The same, saying at its end what the model got in the paper's place.
+    func saying(windowWasSent: Bool) -> ContextStatus {
+        guard case .selectionOnly(let reason) = self else { return self }
+        return .selectionOnly(reason: reason + (windowWasSent ? " The selection and a picture of its window were sent instead." : " Only the selection was sent."))
+    }
 }
 
 /// The document a selection was made in: its text page by page and, where the file could be read, its pages as pictures.

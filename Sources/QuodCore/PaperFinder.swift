@@ -195,7 +195,7 @@ public actor PaperFinder {
 
     public func paper(in window: WindowInfo?) async -> Found {
         guard let window else {
-            return Found(status: .selectionOnly(reason: "No window was found under the selection, so only the selection was read."))
+            return Found(status: .selectionOnly(reason: "No window was found under the selection, so there is no paper."))
         }
         let element = Accessible.window(window)
         let windowTitle = element?.title
@@ -211,7 +211,7 @@ public actor PaperFinder {
         // Newer versions of macOS can allow this for some apps only, so being untrusted in general doesn't settle it.
         guard element != nil || AXIsProcessTrusted() else {
             return Found(
-                status: .selectionOnly(reason: "Quod needs Accessibility permission to read \(window.app)'s document, so only the selection was read."),
+                status: .selectionOnly(reason: "Quod needs Accessibility permission to read \(window.app)'s document."),
                 sourceKey: sourceKey
             )
         }
@@ -258,9 +258,9 @@ public actor PaperFinder {
         }
 
         let reason = triedWebPDF
-            ? "The PDF from \(onWeb?.host() ?? window.app) could not be fetched (it may require a sign-in) and no text was available, so only the selection was read."
-            : inZotero ? "The PDF shown was not found in Zotero's library, so only the selection was read."
-            : "\(window.app) does not expose which document it shows, so only the selection was read."
+            ? "The PDF from \(onWeb?.host() ?? window.app) could not be fetched (it may require a sign-in) and no text was available."
+            : inZotero ? "The PDF shown was not found in Zotero's library."
+            : "\(window.app) does not expose which document it shows."
         return Found(status: .selectionOnly(reason: reason), sourceKey: sourceKey)
     }
 

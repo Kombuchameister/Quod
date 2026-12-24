@@ -60,7 +60,7 @@ public struct HistoryEntry: Sendable, Hashable, Identifiable, Codable {
     }
 
     public var sourceDescription: String {
-        guard let paper = paperTitle, !paper.isEmpty else { return "Selection only" }
+        guard let paper = paperTitle, !paper.isEmpty else { return "Without the paper" }
         return page.map { "\(paper), page \($0)" } ?? paper
     }
 

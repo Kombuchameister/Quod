@@ -258,7 +258,7 @@ final class PlotModel: ObservableObject {
             var found = await outside.paper(finder, window)
             // The window may show something else by now.
             if found.sourceKey != key {
-                found = .init(status: .selectionOnly(reason: "The window now shows something else, so only the selection was read."), sourceKey: key)
+                found = .init(status: .selectionOnly(reason: "The window now shows something else."), sourceKey: key)
             }
             var fresh = currentSelection
             (fresh.paper, fresh.paperNote, fresh.contextStatus) = (found.paper, found.paper == nil ? nil : found.note, found.status)

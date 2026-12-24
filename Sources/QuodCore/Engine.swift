@@ -6,7 +6,7 @@ public struct Selection: @unchecked Sendable {
     public var image: CGImage?
     /// Text or LaTeX pasted directly from the clipboard when no screen image was captured.
     public var clipboardText: String? = nil
-    /// The whole window it was made in, read only on this Mac to find the page.
+    /// The whole window it was made in. The page is found with it on this Mac; it is sent only where there is no paper.
     public var window: CGImage?
     public var paper: Paper?
     /// Why the paper isn't there, for the result to say.
@@ -220,7 +220,11 @@ public struct Engine: Sendable {
         var limits: [String]
         /// The text read off the screen, where there is no paper.
         var screen: String
+        /// How the paper was found and, where it was not, what was sent in its place.
+        var status: ContextStatus?
     }
+
+    static let windowLabel = "The window:"
 
     /// Finds the page, puts the question together and asks, sending more pages if the model wants them.
     func read(_ selection: Selection, system: String, schema: JSONValue, task: String,
@@ -294,7 +298,7 @@ public struct Engine: Sendable {
 
         func ask() async throws -> (JSONValue, String) {
             question.pictures = shown.compactMap { number in paper?.picture(ofPage: number).map { ("Page \(number):", $0) } }
-            if paper == nil, let window = selection.window.flatMap({ Pictures.jpeg($0) }) { question.pictures.append(("The window:", window)) }
+            if paper == nil, let window = selection.window.flatMap({ Pictures.jpeg($0) }) { question.pictures.append((Self.windowLabel, window)) }
             if let shot {
                 question.pictures.append(("The selection\(page.map { ", from page \($0)" } ?? ""):", shot))
             }
@@ -310,7 +314,8 @@ public struct Engine: Sendable {
             (answer, model) = try await ask()
         }
         let screen = paper == nil ? await onScreen?.value ?? chosenText : ""
-        return Reading(question: question, answer: answer, model: model, page: page, limits: limits, screen: screen)
+        return Reading(question: question, answer: answer, model: model, page: page, limits: limits, screen: screen,
+                       status: selection.contextStatus?.saying(windowWasSent: question.pictures.contains { $0.label == Self.windowLabel }))
     }
 
     public func check(_ selection: Selection, progress: @escaping @Sendable (Stage) -> Void = { _ in }) async throws -> Report {
@@ -328,7 +333,7 @@ public struct Engine: Sendable {
         if plan.steps.isEmpty {
             guard !plan.defines.isEmpty else { throw QuodError(answer["problem"]?.text ?? "No claim was found to check in the selection.") }
             return Report(plan: plan, results: [], script: "", paperTitle: paper?.title, effort: client.effort, page: page, limits: limits,
-                          kernel: "", seconds: Date().timeIntervalSince(start), paperKey: paper?.key, contextStatus: selection.contextStatus)
+                          kernel: "", seconds: Date().timeIntervalSince(start), paperKey: paper?.key, contextStatus: reading.status)
         }
 
         let checked: Checked, asked = plan
@@ -346,7 +351,7 @@ public struct Engine: Sendable {
         limits += Self.leftOut(asked, plan)
         var report = Report(plan: plan, results: checked.results, script: checked.script, paperTitle: paper?.title,
                             effort: client.effort, page: page, limits: limits, kernel: checked.kernel,
-                            seconds: Date().timeIntervalSince(start), paperKey: paper?.key, contextStatus: selection.contextStatus,
+                            seconds: Date().timeIntervalSince(start), paperKey: paper?.key, contextStatus: reading.status,
                             backend: checked.active)
         report.shown = checked.shown
         return report

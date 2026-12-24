@@ -554,7 +554,7 @@ extension Engine {
         return PlotReport(plan: planned, image: drawn.image, tex: drawn.tex, plotted: drawn.plotted, notes: drawn.notes, script: drawn.script,
                           paperTitle: paper?.title, page: reading.page, limits: reading.limits, effort: client.effort,
                           kernel: drawn.kernel, seconds: Date().timeIntervalSince(start),
-                          paperKey: paper?.key, contextStatus: selection.contextStatus, backend: drawn.active,
+                          paperKey: paper?.key, contextStatus: reading.status, backend: drawn.active,
                           seriesData: drawn.seriesData)
     }
 

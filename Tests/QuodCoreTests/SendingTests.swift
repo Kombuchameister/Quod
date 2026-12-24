@@ -149,6 +149,38 @@ final class SendingTests: XCTestCase {
         }
     }
 
+    /// The panel says what the model got, which depends on whether there was a picture of the window.
+    func testWhatWasSentIsSaid() async throws {
+        let log = Log(), picture = picture
+        var engine = Engine(provider: .gemini)
+        engine.requireMathEngine = { _, _ in }
+        engine.client.standIn = { question in
+            log.add(question.pictures.map(\.label).joined(separator: ", "))
+            return (.object(["defines": .string("It names a quantity."), "steps": .array([])]), "none")
+        }
+        let status = ContextStatus.selectionOnly(reason: "Preview does not expose which document it shows.")
+        let window = " The selection and a picture of its window were sent instead.", alone = " Only the selection was sent."
+        for (selection, pictures, said) in [
+            (Selection(image: picture, window: picture, contextStatus: status), "The window:, The selection:", window),
+            (Selection(image: picture, contextStatus: status), "The selection:", alone),
+            (Selection(clipboardText: "a = b", contextStatus: status), "", alone),
+        ] {
+            let report = try await engine.check(selection)
+            XCTAssertEqual(log.all.last, pictures)
+            XCTAssertEqual(report.contextStatus, .selectionOnly(reason: "Preview does not expose which document it shows." + said))
+        }
+        // With a paper the window stays on this Mac, and nothing is said of it.
+        let paper = Paper(title: "notes.tex", pages: ["Let a = b."], key: "notes")
+        let report = try await engine.check(Selection(image: picture, window: picture, paper: paper, contextStatus: .textFile))
+        XCTAssertFalse(log.all.last?.contains("window") ?? true)
+        XCTAssertEqual(report.contextStatus, .textFile)
+        // No text claims more than that by itself.
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../../Sources")
+        for case let file as URL in FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)! where file.pathExtension == "swift" {
+            XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("only the selection was read"), file.lastPathComponent)
+        }
+    }
+
     // MARK: Programs
 
     private func run(_ script: String) async throws -> Subprocess.Output {

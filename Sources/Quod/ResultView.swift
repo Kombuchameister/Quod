@@ -131,7 +131,7 @@ struct ResultView: View {
 
     /// Where the selection came from, after how many of several steps fail.
     private func summary(_ report: Report) -> String {
-        let source = report.paperTitle.map { title in report.page.map { "\(title), page \($0)" } ?? title } ?? "Selection only, without the paper"
+        let source = report.paperTitle.map { title in report.page.map { "\(title), page \($0)" } ?? title } ?? "Without the paper"
         let wrong = report.results.filter { $0.verdict == .wrong }.count
         guard !model.isEdited, report.results.count > 1, wrong > 0 else { return source }
         return "\(wrong) of \(report.results.count) steps \(wrong == 1 ? "fails" : "fail") · \(source)"

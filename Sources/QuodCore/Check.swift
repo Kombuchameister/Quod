@@ -857,7 +857,7 @@ public extension Report {
         if let title = paperTitle, !title.isEmpty {
             sourceDesc = page.map { "\(title), page \($0)" } ?? title
         } else {
-            sourceDesc = "Selection only"
+            sourceDesc = "Without the paper"
         }
         lines.append("## Quod Check: \(overall.title)")
         lines.append("**Source:** \(sourceDesc)")

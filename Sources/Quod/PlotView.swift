@@ -116,7 +116,7 @@ struct PlotView: View {
     }
 
     private func source(_ report: PlotReport) -> String {
-        guard let title = report.paperTitle else { return "Selection only, without the paper" }
+        guard let title = report.paperTitle else { return "Without the paper" }
         return report.page.map { "\(title), page \($0)" } ?? title
     }
 
