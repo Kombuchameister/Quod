@@ -1,5 +1,6 @@
 #!/bin/zsh
-# Makes docs/demo: the trailer and the README's GIF. Needs Wolfram and ffmpeg, and takes a few minutes.
+# Makes docs/demo: the trailer as a video, and as a looping image for the README, since GitHub plays no video from a repository there.
+# Needs Wolfram and an ffmpeg with SVT-AV1, and takes a few minutes.
 # It asks no model, because the answers it gave about TestPapers/resonance-and-ripples.pdf are in recordings/, and records no screen:
 # the desktop is drawn, and the panels are Quod's own, drawn in windows that are never shown.
 set -euo pipefail
@@ -26,5 +27,5 @@ for i in {0..7}; do parts+=("$quod frames $((i * 492)) $(((i + 1) * 492)) $i.mp4
 each $parts
 ffmpeg -v error -y -f concat -safe 0 -i parts.txt -c copy raw.mp4
 each "ffmpeg -v error -y -i raw.mp4 -c:v libx264 -preset slow -crf 28.5 -pix_fmt yuv420p -movflags +faststart -an $out/quod-trailer.mp4" \
-     "ffmpeg -v error -y -ss 6.1 -t 13.4 -i raw.mp4 -filter_complex fps=15,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=200:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle $out/quod-check.gif"
+     "ffmpeg -v error -y -i raw.mp4 -vf fps=24,scale=1600:-2:flags=lanczos -c:v libsvtav1 -preset 5 -crf 38 -pix_fmt yuv420p -g 240 -loop 0 -an $out/quod-trailer.avif"
 ls -l "$out"

@@ -100,7 +100,7 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 ## Documentation
 
 - [x] **T1. The README did not name the Python versions that work.** It now says 3.9 or later, as tested in S1.
-- [x] **T2. The README had a placeholder where the demo should be.** It now shows one check of a made-up paper and links to a trailer with a verified step and two plots. `Scripts/demo/make.sh` makes both again from recorded answers, without asking a model.
+- [x] **T2. The README had a placeholder where the demo should be.** It now shows a looping trailer on a made-up paper, with a wrong step, a verified one and two plots. `Scripts/demo/make.sh` makes it again from recorded answers, without asking a model.
 - [x] **T3. The README did not say how the two engines differ.** It now recommends Wolfram, calls SymPy experimental and gives the figures. Update them when C1 or C2 is closed.
 - [x] **T4. There was no guide for reporting problems.** There are now two issue forms and a [security page](../SECURITY.md). The security page needs D1.
 - [x] **T5. The README linked to a finished plan for the architecture.** It is now described in [ARCHITECTURE.md](ARCHITECTURE.md).
