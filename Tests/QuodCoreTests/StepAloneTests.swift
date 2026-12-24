@@ -115,4 +115,56 @@ final class StepAloneTests: XCTestCase {
         chosen = try await outcome(nil, [nil]); XCTAssertEqual(chosen, 2); XCTAssertEqual(asked, 4)
         do { _ = try await outcome(nil, nil); XCTFail("Both tries failed") } catch is WolframRefusal {}
     }
+
+    /// A step that was shown to be wrong is still in the report after a second try, whatever that leaves out or writes otherwise.
+    func testASecondTryAccountsForEveryStep() async throws {
+        typealias Said = (left: String, right: String, verdict: Verdict)
+        func plan(_ steps: [Said], _ equation: String? = nil) -> (plan: Plan, results: [StepResult]) {
+            let planned = steps.enumerated().map { index, said -> PlannedStep in
+                var step = PlannedStep(id: index + 1, left: said.left, right: said.right)
+                if equation != nil { step.equations = ["e"] }
+                return step
+            }
+            let context = equation.map { [ContextItem(id: "e", kind: .relation, latex: "", wolfram: $0, grounding: .screen)] } ?? []
+            let results = zip(planned, steps).map { step, said -> StepResult in
+                var result = StepResult(step: step, verdict: said.verdict, finding: "")
+                if said.left.contains("Sin[x") && !said.left.contains("]") { result.refusal = "It could not be read." }
+                return result
+            }
+            return (Plan(latex: [], context: context, steps: planned, missing: [], model: ""), results)
+        }
+        func verdicts(_ first: (plan: Plan, results: [StepResult]), _ second: (plan: Plan, results: [StepResult])) async throws -> (all: [Verdict], overall: Verdict) {
+            var tries = 0
+            let chosen = try await Engine().checked(first.plan, again: { _ in second.plan }, run: { _ in
+                tries += 1
+                return (tries == 1 ? first.results : second.results, "", [:], "", .sympy)
+            })
+            XCTAssertEqual(chosen.plan.steps.count, chosen.checked.results.count)
+            let report = Report(plan: chosen.plan, results: chosen.checked.results, script: "", limits: [], kernel: "", seconds: 0)
+            return (chosen.checked.results.map(\.verdict), report.overall)
+        }
+        let unread: Said = ("Sin[x", "1 x", .unchecked), read: Said = ("Sin[x]", "1 x", .verified), wrong: Said = ("1", "2", .wrong), right: Said = ("w + w", "2 w", .verified)
+        let first = plan([unread, wrong, right])
+        // Repaired, in any order and spacing.
+        for second in [[read, wrong, right], [right, read, wrong], [read, wrong, ("w+w", "2  w", .numeric)], [("1 x", "Sin[x]", .verified), wrong, right]] as [[Said]] {
+            let got = try await verdicts(first, plan(second))
+            XCTAssertEqual(Set(got.all).contains(.unchecked), false, "\(second)")
+            XCTAssertEqual(got.overall, .wrong)
+        }
+        // Left out, replaced, turned round, or suddenly passing; and the unread step gone or another one in its place.
+        for second in [[read], [read, right], [read, ("1", "1", .verified), right], [read, ("2", "3", .wrong), right], [read, ("1", "2", .verified), right], [read, read, right],
+                       [wrong, right], [wrong, right, right], [("a", "a", .verified), wrong, right]] as [[Said]] {
+            let got = try await verdicts(first, plan(second))
+            XCTAssertEqual(got.all, [.unchecked, .wrong, .verified], "\(second)")
+            XCTAssertEqual(got.overall, .wrong)
+        }
+        // The same words with another equation are another claim.
+        let solved: Said = ("y", "2 x", .wrong)
+        var got = try await verdicts(plan([unread, solved], "y == x"), plan([read, solved], "y  ==  x"))
+        XCTAssertEqual(got.all, [.verified, .wrong])
+        got = try await verdicts(plan([unread, solved], "y == x"), plan([read, solved], "y == 3 x"))
+        XCTAssertEqual(got.all, [.unchecked, .wrong])
+        XCTAssertEqual(Engine.leftOut(first.plan, plan([read]).plan).count, 1)
+        XCTAssertEqual(Engine.leftOut(first.plan, first.plan), [])
+    }
 }

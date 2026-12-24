@@ -150,7 +150,7 @@ public struct Engine: Sendable {
     typealias Checked = (results: [StepResult], kernel: String, shown: [String: String], script: String, active: ActiveMathBackend)
 
     /// Checks a plan. Where code can't be read, the model gets one chance to write it properly. "again" asks it and gives the plan to
-    /// use then. If only some steps couldn't be read, the rest are done, and a second try that is no better leaves them as they are.
+    /// use then. If only some steps couldn't be read, the rest are done, and a second try counts only where it leaves them as they are.
     func checked(_ plan: Plan, again: (WolframRefusal) async throws -> Plan,
                  run: (Plan) async throws -> Checked) async throws -> (plan: Plan, checked: Checked) {
         var first: Checked?
@@ -167,12 +167,48 @@ public struct Engine: Sendable {
         do {
             let better = try await again(refusal)
             let second = try await run(better)
-            if let first, second.results.isEmpty || unread(second) >= unread(first) { return (plan, first) }
+            if let first, unread(second) >= unread(first) || !Self.accounts(better, second.results, for: plan, first.results) { return (plan, first) }
             return (better, second)
         } catch {
             guard let first, !(error is CancellationError), !Task.isCancelled else { throw error }
             return (plan, first)
         }
+    }
+
+    /// Whether a second try has everything that the first one showed: each step that could be read, with the same claim and the same outcome,
+    /// and for each that could not be read one that may be the same step written anew. Their order does not matter.
+    static func accounts(_ second: Plan, _ secondResults: [StepResult], for first: Plan, _ firstResults: [StepResult]) -> Bool {
+        func plain(_ code: String) -> String { code.filter { !$0.isWhitespace } }
+        func claim(_ step: PlannedStep, _ plan: Plan) -> [String] {
+            [plain(step.left), plain(step.right), plain(step.claim ?? ""), step.tolerance.map { "\($0)" } ?? "", "\(step.isApproximation)"]
+                + step.equations.map { id in plain(plan.context.first { $0.id == id }?.code ?? id) }.sorted()
+        }
+        func outcome(_ result: StepResult) -> String { [.verified, .numeric, .approximate, .byDefinition].contains(result.verdict) ? "passed" : result.verdict.rawValue }
+        // What a step speaks of. Code that cannot be read still shows its names and numbers.
+        func subjects(_ step: PlannedStep) -> Set<String> {
+            let code = [step.left, step.right, step.claim ?? ""].joined(separator: " ; ")
+            let numbers = (try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9.])\d+(\.\d+)?"#)).matches(in: code, range: NSRange(code.startIndex..., in: code))
+                .compactMap { Range($0.range, in: code).map { String(code[$0]) } }
+            return Set(Routine.names(in: code).map(plain) + numbers)
+        }
+        var left = secondResults
+        for result in firstResults where result.refusal == nil {
+            let wanted = claim(result.step, first)
+            guard let at = left.firstIndex(where: { $0.refusal == nil && claim($0.step, second) == wanted && (outcome($0) == outcome(result) || result.verdict == .unchecked) }) else { return false }
+            left.remove(at: at)
+        }
+        for result in firstResults where result.refusal != nil {
+            let named = subjects(result.step)
+            guard let at = left.firstIndex(where: { named.isEmpty || !named.isDisjoint(with: subjects($0.step)) }) else { return false }
+            left.remove(at: at)
+        }
+        return true
+    }
+
+    /// Said where a second answer has fewer steps than the first: nothing else would show that one is gone.
+    static func leftOut(_ first: Plan, _ second: Plan) -> [String] {
+        let gone = first.steps.count - second.steps.count
+        return gone <= 0 ? [] : ["The model wrote its answer a second time with \(gone) step\(gone == 1 ? "" : "s") less, so not everything it first read was checked."]
     }
 
     /// What the model answered about a selection, with what is needed to judge the answer and to ask once more.
@@ -284,7 +320,8 @@ public struct Engine: Sendable {
         let paper = selection.paper
         let reading = try await read(selection, system: Planner.system, schema: Planner.schema, task: "Prepare the selection for checking.", forCheck: true, progress: progress)
         var (question, answer, model) = (reading.question, reading.answer, reading.model)
-        let (page, limits, screen) = (reading.page, reading.limits, reading.screen)
+        let (page, screen) = (reading.page, reading.screen)
+        var limits = reading.limits
         var plan = Planner.plan(from: answer, model: model, paper: paper, page: page, screen: screen)
         let savedGlossary = paper.flatMap { glossary?.entries(for: $0.key) } ?? []
         Self.applyUserGlossary(&plan.context, from: savedGlossary)
@@ -294,7 +331,7 @@ public struct Engine: Sendable {
                           kernel: "", seconds: Date().timeIntervalSince(start), paperKey: paper?.key, contextStatus: selection.contextStatus)
         }
 
-        let checked: Checked
+        let checked: Checked, asked = plan
         (plan, checked) = try await self.checked(plan, again: { refusal in
             question.ask = """
             Prepare the selection for checking. An earlier answer was refused: \(refusal.message)
@@ -306,6 +343,7 @@ public struct Engine: Sendable {
             Self.applyUserGlossary(&plan.context, from: savedGlossary)
             return plan
         }, run: { try await self.runCheckWithBackend(steps: $0.steps, context: $0.context, missing: $0.missing, progress: progress) })
+        limits += Self.leftOut(asked, plan)
         var report = Report(plan: plan, results: checked.results, script: checked.script, paperTitle: paper?.title,
                             effort: client.effort, page: page, limits: limits, kernel: checked.kernel,
                             seconds: Date().timeIntervalSince(start), paperKey: paper?.key, contextStatus: selection.contextStatus,
@@ -382,7 +420,7 @@ public struct Engine: Sendable {
                           paperKey: report.paperKey ?? paper?.key, contextStatus: report.contextStatus)
         }
 
-        let checked: Checked
+        let checked: Checked, asked = plan
         (plan, checked) = try await self.checked(plan, again: { refusal in
             question.ask = """
             The updated answer was refused: \(refusal.message)
@@ -397,7 +435,7 @@ public struct Engine: Sendable {
             return plan
         }, run: { try await self.runCheckWithBackend(steps: $0.steps, context: $0.context, missing: $0.missing, progress: progress) })
         var updated = Report(plan: plan, results: checked.results, script: checked.script,
-                             paperTitle: report.paperTitle, effort: client.effort, page: report.page, limits: report.limits,
+                             paperTitle: report.paperTitle, effort: client.effort, page: report.page, limits: report.limits + Self.leftOut(asked, plan),
                              kernel: checked.kernel, seconds: Date().timeIntervalSince(start),
                              paperKey: report.paperKey ?? paper?.key, contextStatus: report.contextStatus,
                              backend: checked.active)
