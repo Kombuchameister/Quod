@@ -229,7 +229,7 @@ private struct PlotReportView: View {
                 state: $interactiveState,
                 isEdited: model.isEdited,
                 canResetRange: model.canResetRange,
-                onCopyImage: NSImage(data: report.image).map { img in { copy(img) } },
+                onCopyImage: !model.canExport ? nil : NSImage(data: report.image).map { img in { copy(img) } },
                 onApplyRange: interactiveData.isParametric ? nil : { lo, hi in
                     model.edit { plan in
                         guard !plan.variables.isEmpty else { return }
@@ -246,8 +246,8 @@ private struct PlotReportView: View {
                 .background(.white, in: .rect(cornerRadius: 8))
                 .opacity(model.isEdited ? 0.6 : 1)
                 .accessibilityLabel("\(report.plan.kind.title). \(report.plan.reason)")
-                .contextMenu { Button("Copy Image") { copy(picture) } }
-                .onDrag { NSItemProvider(object: picture) }
+                .contextMenu { Button("Copy Image") { copy(picture) }.disabled(!model.canExport) }
+                .onDrag { model.canExport ? NSItemProvider(object: picture) : NSItemProvider() }
         }
         ForEach(report.notes + report.limits, id: \.self) { warning($0) }
         section("Plotted") {
@@ -258,8 +258,9 @@ private struct PlotReportView: View {
                     Button("Save PNG…") { ExportHelpers.saveData(report.image, suggestedName: "quod-plot.png", contentType: .png) }
                     Button("Save Vector PDF…") { exportPDF() }
                 }
-                .disabled(isExportingPDF || model.isWorking)
+                .disabled(isExportingPDF || model.isWorking || !model.canExport)
                 Button("Copy Image") { if let picture = NSImage(data: report.image) { copy(picture) } }
+                    .disabled(!model.canExport)
             }
         } content: {
             Card {
@@ -474,6 +475,7 @@ private struct PlotReportView: View {
                     .help(active == .sympy ? "Copy the standalone Python/SymPy script" : "Copy the whole script, which draws the same picture in Mathematica")
             }
             .controlSize(.small)
+            .disabled(!model.canExport)
             code(shownScript).frame(maxWidth: .infinity, alignment: .leading)
         }
         Text("Read by \(ModelProvider.label(report.plan.model, report.effort)); drawn by \(report.kernel); \(Int(report.seconds.rounded())) seconds").font(.caption).foregroundStyle(.secondary)

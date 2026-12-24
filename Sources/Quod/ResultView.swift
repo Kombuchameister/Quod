@@ -161,6 +161,7 @@ struct CheckToolbar: View {
             if let report = model.report {
                 Menu {
                     Button("Copy Markdown") { ExportHelpers.copyText(report.markdownSummary()) }
+                        .disabled(!model.canExport)
                     Button("Copy LaTeX") { ExportHelpers.copyText(report.plan.latex.joined(separator: "\n")) }
                 } label: {
                     TitleBarIcon(name: "doc.on.doc")

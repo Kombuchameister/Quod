@@ -36,6 +36,8 @@ final class PlotModel: ObservableObject {
 
     var isWorking: Bool { if case .working = phase { return true }; return false }
     var canReadAgain: Bool { selection != nil }
+    /// Until what was edited has been drawn again, the plan and the results do not belong together, so they are not given out as one.
+    var canExport: Bool { report != nil && !isEdited }
     var canAttachPDF: Bool { selection != nil }
     var canDetachPDF: Bool { selection != nil && sourceKey != nil && report?.contextStatus == .attachedPDF }
 

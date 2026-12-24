@@ -166,6 +166,47 @@ final class FirstUseTests: XCTestCase {
         XCTAssertEqual(Speech.summary(of: report), "Does Not Hold. Step 1: Conditional. Step 2: Does Not Hold.")
     }
 
+    /// What pairs the old results with an edited plan is switched off until it has been checked or drawn again.
+    func testAnEditedPlanIsNotExportedWithOldResults() throws {
+        let set = UserDefaults.standard.object(forKey: "showsPlotScript")
+        UserDefaults.standard.set(true, forKey: "showsPlotScript")
+        defer { UserDefaults.standard.set(set, forKey: "showsPlotScript") }
+        let picture = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 40, pixelsHigh: 30, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                     colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)?.representation(using: .png, properties: [:]))
+        let plan = PlotPlan(latex: ["x"], kind: .line, reason: "", curves: [], variables: [], parameters: [], context: [], model: "test")
+        let plot = PlotModel(finder: PaperFinder())
+        plot.report = PlotReport(plan: plan, image: picture, tex: ["x"], plotted: ["x"], notes: [], script: "1", limits: [], kernel: "", seconds: 1)
+        plot.phase = .done
+        let exports = ["Copy Image", "Save…", "Copy Script"]
+        func enabled() -> [String: Bool] {
+            let (window, _) = show(PlotView(model: plot), height: 1000)
+            defer { window.close() }
+            var found: [String: Bool] = [:]
+            func look(_ root: Any) {
+                guard let object = root as? NSObject else { return }
+                let name = elements(under: object).first.map(said) ?? ""
+                if exports.contains(name), object.responds(to: NSSelectorFromString("isAccessibilityEnabled")) { found[name] = object.value(forKey: "accessibilityEnabled") as? Bool }
+                if object.responds(to: NSSelectorFromString("accessibilityChildren")) { (object.value(forKey: "accessibilityChildren") as? [Any] ?? []).forEach(look) }
+            }
+            look(window.contentView as Any)
+            return found
+        }
+        XCTAssertTrue(plot.canExport)
+        XCTAssertEqual(enabled(), Dictionary(uniqueKeysWithValues: exports.map { ($0, true) }))
+        plot.edit { $0.logX = true }
+        XCTAssertFalse(plot.canExport)
+        XCTAssertEqual(enabled(), Dictionary(uniqueKeysWithValues: exports.map { ($0, false) }))
+        plot.isEdited = false
+        XCTAssertTrue(plot.canExport)
+
+        let check = CheckModel()
+        XCTAssertFalse(check.canExport)
+        check.report = Report(plan: Plan(latex: [], context: [], steps: [], missing: [], model: "test"), results: [], script: "", limits: [], kernel: "", seconds: 1)
+        XCTAssertTrue(check.canExport)
+        check.edit { $0.latex = ["y"] }
+        XCTAssertFalse(check.canExport)
+    }
+
     func testEveryControlOfTheGuideHasAName() throws {
         for step in WelcomeModel.Step.allCases {
             let model = WelcomeModel()

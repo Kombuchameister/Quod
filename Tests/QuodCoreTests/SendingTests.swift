@@ -176,7 +176,7 @@ final class SendingTests: XCTestCase {
         XCTAssertEqual(report.contextStatus, .textFile)
         // No text claims more than that by itself.
         let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../../Sources")
-        for case let file as URL in FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)! where file.pathExtension == "swift" {
+        for case let file as URL in FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)!.allObjects where file.pathExtension == "swift" {
             XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("only the selection was read"), file.lastPathComponent)
         }
     }
