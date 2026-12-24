@@ -691,7 +691,9 @@ class Example:
         agree, used, tried = 0, [], 0
         self.agree = 0
         fine, rough = (1e-6, 1e-3) if self.slopes else (1e-9, 1e-6)
-        while agree < 8 and tried < 30 + min(self.unsettled, 90):
+        # Random numbers meet a false inequality now and then, so eight examples would let one pass by luck. Two sides are never equal by luck.
+        wanted, enough = (40, 20) if self.claim else (8, 5)
+        while agree < wanted and tried < 22 + wanted + min(self.unsettled, 90):
             size = tuples[tried % len(tuples)]
             tried += 1
             # The terms of an endless sum end in zeros, or in one number that stays: a[1] is the sum of a[i] - a[i + 1] only for the first.
@@ -737,7 +739,7 @@ class Example:
                 continue
             unread = [f for f in self.linked if self.truth(f) is None]
             return {"differs": (left, right), "at": {k: v for k, v in self.env.items()}, "terms": dict(self.table), "unread": unread, "claim": self.claim, "heads": sorted(self.terms)}
-        return {"agrees": agree, "sizes": [list(zip(self.sizes, s)) for s in used], "unsettled": self.unsettled} if agree >= 5 else None
+        return {"agrees": agree, "sizes": [list(zip(self.sizes, s)) for s in used], "unsettled": self.unsettled} if agree >= enough else None
 
 
 def tried(sides: Sequence[Any], facts: Sequence[Any], rng: random.Random, seconds: float) -> Optional[Dict[str, Any]]:
@@ -882,7 +884,7 @@ def _outcomes(sides: List[Any], facts: List[Any], rng: random.Random, until: flo
         raise NoExample
 
     agree, used = 0, []
-    for turn in range(12):
+    for turn in range(12 if len(sides) == 2 else 40):  # A false inequality is met by luck now and then.
         size = 2 + turn % 2
         if sample:
             name = next(iter(sample))
@@ -920,7 +922,7 @@ def _outcomes(sides: List[Any], facts: List[Any], rng: random.Random, until: flo
             agree += 1
             if sizes and size not in used:
                 used.append(size)
-    return {"agrees": agree, "sample": sorted(sample), "stated": pairs_apart} if agree >= 6 else None
+    return {"agrees": agree, "sample": sorted(sample), "stated": pairs_apart} if agree >= (6 if len(sides) == 2 else 20) else None
 
 
 def _refuse() -> Any:

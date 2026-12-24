@@ -131,6 +131,70 @@ final class ExampleTests: XCTestCase {
     func testCoincidencesWithSymPy() async throws { try await checkCoincidences(sympy: true) }
     func testCoincidencesWithWolfram() async throws { try await checkCoincidences(sympy: false) }
 
+    // Cases that random numbers do not meet, and what the context leaves unsaid
+
+    /// A case that applies only where an equation holds is tried there. A step that fails there holds elsewhere, and does not pass.
+    private func checkCases(sympy: Bool) async throws {
+        let open: Set<Verdict> = [.conditional, .wrong, .needsContext]
+        let passing: Set<Verdict> = [.verified, .numeric, .byDefinition]
+        let results = try await StepTable(given: ["Element[x, Vectors[n]]"], definitions: ["g :> If[c == 3, 2, 1]"], steps: [
+            ("If[c == 3, 2, 1] y", "If[c != 3, 1, 2] y", passing), ("If[c == 3, 2, 1] y", "y", [.conditional]),
+            ("Piecewise[{{2, c == 3}}, 1] y", "If[c == 3, 2 y, y]", passing), ("Piecewise[{{2, c == 3}}, 1] y", "y", [.conditional]),
+            ("If[c == 3, 2, 1] Integrate[z^2, {z, 0, 1}]", "If[c == 3, 2/3, 1/3]", passing), ("If[c == 3, 2, 1] Integrate[z^2, {z, 0, 1}]", "1/3", [.conditional]),
+            ("If[c == 3, 2, 1] x", "If[c != 3, 1, 2] x", passing), ("If[c == 3, 2, 1] x", "x", [.conditional]),
+            ("KroneckerDelta[i, j] x", "KroneckerDelta[j, i] x", passing), ("KroneckerDelta[i, j] x", "0 x", open),
+            ("If[a + b == 1, 2, 1] y", "If[b == 1 - a, 2, 1] y", passing), ("If[a + b == 1, 2, 1] y", "y", [.conditional]),
+            ("If[c == 3, If[d == 2, 1, 1], 1] x", "x", passing), ("If[c == 3, If[d == 2, 2, 1], 1] x", "x", [.conditional]),
+            ("g y", "If[c == 3, 2, 1] y", passing), ("g y", "y", [.conditional]),
+        ]).check(sympy: sympy)
+        XCTAssertTrue(results[1].finding.contains("\\neq 3"), results[1].finding)
+        // The context rules the case out, so it does not count.
+        try await StepTable(given: ["c > 5"], steps: [("If[c == 3, 2, 1] y", "y", passing), ("If[c == 3, 2, 1] y", "2 y", open)]).check(sympy: sympy)
+    }
+    func testCasesWithSymPy() async throws { try await checkCases(sympy: true) }
+    func testCasesWithWolfram() async throws { try await checkCases(sympy: false) }
+
+    /// A paper may mean positive numbers and real vectors without saying so. Then the step is not wrong, but what is stated counts.
+    private func checkUnsaidInMatrices(sympy: Bool) async throws {
+        let open: Set<Verdict> = [.conditional, .unchecked]
+        try await StepTable(given: ["Element[A, Matrices[{n, n}]]", "Element[x, Vectors[n]]"], steps: [
+            ("Sqrt[c^2] (A . x)", "c (A . x)", [.conditional]), ("Sqrt[c^2] (A . x)", "2 c (A . x)", [.wrong]),
+            ("Conjugate[c] x", "c x", [.conditional]), ("Conjugate[c] x", "-2 c x", [.wrong]),
+            ("Norm[x]^2", "x . x", open), ("Norm[x]^2", "2 x . x", [.wrong]),
+            ("ConjugateTranspose[A] . A", "Transpose[A] . A", open), ("ConjugateTranspose[A] . A", "A . A", [.wrong]),
+        ]).check(sympy: sympy)
+        try await StepTable(given: ["Element[A, Matrices[{n, n}, Complexes]]", "Element[x, Vectors[n, Complexes]]", "Element[c, Reals]"], steps: [
+            ("Sqrt[c^2] (A . x)", "Abs[c] (A . x)", [.verified, .numeric]), ("Sqrt[c^2] (A . x)", "c (A . x)", [.wrong]),
+            ("Norm[x]^2", "ConjugateTranspose[x] . x", [.verified, .numeric]), ("Norm[x]^2", "x . x", [.wrong]),
+        ]).check(sympy: sympy)
+    }
+    func testUnsaidInMatricesWithSymPy() async throws { try await checkUnsaidInMatrices(sympy: true) }
+    func testUnsaidInMatricesWithWolfram() async throws { try await checkUnsaidInMatrices(sympy: false) }
+
+    /// Random numbers meet a false inequality now and then, so a claim has to hold in many more examples than an equation.
+    private func checkInequalities(sympy: Bool) async throws {
+        let results = try await StepTable(given: vectors, steps: [
+            ("x . A . Transpose[A] . x >= 0", "", [.numeric, .verified]), ("x . A . x >= 0", "", caught), ("Abs[x . y] <= Norm[x] Norm[y]", "", [.numeric, .verified]), ("x . y <= Norm[x]", "", caught),
+        ]).check(sympy: sympy)
+        for result in results where result.verdict == .numeric {
+            let count = result.finding.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }.first ?? 0
+            XCTAssertGreaterThanOrEqual(count, 20, result.finding)
+        }
+    }
+    func testInequalitiesWithSymPy() async throws { try await checkInequalities(sympy: true) }
+    func testInequalitiesWithWolfram() async throws { try await checkInequalities(sympy: false) }
+
+    /// Two negative terms break this step, and they have to come up in every run.
+    private func checkSignsOfTerms(sympy: Bool) async throws {
+        let given = ["Element[n, Integers] && n > 0"]
+        for _ in 1...3 {
+            try await StepTable(given: given, steps: [("Log[Product[p[i], {i, 1, n}]]", "Sum[Log[p[i]], {i, 1, n}]", [.conditional, .unchecked, .needsContext, .wrong])]).check(sympy: sympy)
+        }
+        try await StepTable(given: given + ["p[i] > 0"], steps: [("Log[Product[p[i], {i, 1, n}]]", "Sum[Log[p[i]], {i, 1, n}]", [.verified, .numeric])]).check(sympy: sympy)
+    }
+    func testSignsOfTermsWithSymPy() async throws { try await checkSignsOfTerms(sympy: true) }
+    func testSignsOfTermsWithWolfram() async throws { try await checkSignsOfTerms(sympy: false) }
+
     /// Two places share the greatest value, and there is none at all where a may be negative.
     func testNoSinglePeak() async throws {
         for sympy in [true, false] {
