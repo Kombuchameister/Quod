@@ -128,13 +128,16 @@ struct ModelClient: Sendable {
     var key: String?
     /// How long the model may think before it answers; empty leaves it to the model.
     var effort: String
+    /// Answers in the model's place, when a check is recorded or repeated.
+    var standIn: (@Sendable (Question) async throws -> (answer: JSONValue, model: String))?
 
     init(_ provider: ModelProvider = .current, model: String? = nil, effort: String? = nil, base: URL? = nil, key: String? = nil) {
         (self.provider, self.model, self.effort, self.base, self.key) = (provider, model ?? provider.model, effort ?? provider.effort, base, key)
     }
 
     func ask(_ question: Question) async throws -> (answer: JSONValue, model: String) {
-        switch provider {
+        if let standIn { return try await standIn(question) }
+        return switch provider {
         case .codex: try await codex(question)
         case .claude: try await claude(question)
         case .gemini: try await gemini(question)

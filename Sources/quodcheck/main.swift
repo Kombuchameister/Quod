@@ -7,6 +7,8 @@ import QuodCore
 // Checks a selection without the app: quodcheck <paper.pdf> <page> <x,y,w,h as fractions of the page from its top left> [provider] [model]
 //                                     QUOD_PLOT=out.png quodcheck <paper.pdf> <page> <x,y,w,h>   to plot instead
 //                                     quodcheck --models <provider>
+//                                     quodcheck --replay <jobs.json> <results.json>   to repeat recorded checks; asks no model
+//                                     quodcheck --crop <paper.pdf> <page> <x,y,w,h> <out.png>   to see what a selection holds
 //                                     quodcheck --app <name> <x,y,w,h as fractions of its frontmost window> [--find]
 let arguments = CommandLine.arguments
 if arguments.count >= 4, arguments[1] == "--app" {
@@ -30,15 +32,46 @@ if arguments.count == 3, arguments[1] == "--models", let provider = ModelProvide
     do { for choice in try await ModelCatalog.choices(for: provider) { print(choice.id, "|", choice.name, "|", choice.levels.joined(separator: " ")) } } catch { print("FAILED", error.localizedDescription) }
     exit(0)
 }
+if arguments.count == 4, arguments[1] == "--replay" {
+    struct Job: Codable { var name: String, paper: String, page: Int, box: [Double], recording: Recording }
+    struct Outcome: Codable { var name: String, report: Report?, error: String?, seconds: Double }
+    var (papers, outcomes): ([String: Paper], [Outcome]) = ([:], [])
+    for job in try JSONDecoder().decode([Job].self, from: Data(contentsOf: URL(fileURLWithPath: arguments[2]))) {
+        let start = Date()
+        do {
+            guard let paper = papers[job.paper] ?? Paper(file: URL(fileURLWithPath: job.paper)), let image = selection(in: paper, page: job.page, box: job.box) else {
+                throw QuodError("The paper could not be opened: \(job.paper)")
+            }
+            papers[job.paper] = paper
+            let report = try await Engine(provider: .codex, backend: .wolfram).replaying(job.recording).check(Selection(image: image.part, window: image.whole, paper: paper))
+            outcomes.append(Outcome(name: job.name, report: report, error: nil, seconds: Date().timeIntervalSince(start)))
+        } catch {
+            outcomes.append(Outcome(name: job.name, report: nil, error: error.localizedDescription, seconds: Date().timeIntervalSince(start)))
+        }
+        // Written each time, so that what is done is kept if a later one stops everything.
+        try JSONEncoder().encode(outcomes).write(to: URL(fileURLWithPath: arguments[3]))
+    }
+    print(Recording.currentPrompt)
+    exit(0)
+}
+if arguments.count == 6, arguments[1] == "--crop" {
+    guard let paper = Paper(file: URL(fileURLWithPath: arguments[2])), let page = Int(arguments[3]),
+          let image = selection(in: paper, page: page, box: arguments[4].split(separator: ",").compactMap { Double($0) }), let png = Pictures.png(image.part) else { exit(1) }
+    try png.write(to: URL(fileURLWithPath: arguments[5]))
+    exit(0)
+}
+/// A page as a picture, and the part of it that stands for what was dragged over.
+func selection(in paper: Paper, page: Int, box: [Double]) -> (whole: CGImage, part: CGImage)? {
+    guard let data = paper.picture(ofPage: page, dpi: 190), let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let whole = CGImageSourceCreateImageAtIndex(source, 0, nil), box.count == 4 else { return nil }
+    let (width, height) = (Double(whole.width), Double(whole.height))
+    return whole.cropping(to: CGRect(x: box[0] * width, y: box[1] * height, width: box[2] * width, height: box[3] * height)).map { (whole, $0) }
+}
 guard arguments.count >= 4, let paper = Paper(file: URL(fileURLWithPath: arguments[1])), let page = Int(arguments[2]),
-      let data = paper.picture(ofPage: page, dpi: 190), let source = CGImageSourceCreateWithData(data as CFData, nil),
-      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+      let (image, part) = selection(in: paper, page: page, box: arguments[3].split(separator: ",").compactMap { Double($0) }) else {
     print("usage: quodcheck <paper.pdf> <page> <x,y,w,h> [codex|claude|gemini] [model]")
     exit(2)
 }
-let part = arguments[3].split(separator: ",").compactMap { Double($0) }
-let (width, height) = (Double(image.width), Double(image.height))
-let box = CGRect(x: part[0] * width, y: part[1] * height, width: part[2] * width, height: part[3] * height)
 let backendEnv = ProcessInfo.processInfo.environment["QUOD_BACKEND"]?.lowercased()
 let backendPref: MathBackendPreference = switch backendEnv {
 case "wolfram": .wolfram
@@ -46,21 +79,25 @@ case "sympy": .sympy
 case "auto", "automatic": .automatic
 default: .current
 }
-let engine = Engine(provider: arguments.count > 4 ? ModelProvider(rawValue: arguments[4]) ?? .current : .current, model: arguments.count > 5 ? arguments[5] : nil,
+var engine = Engine(provider: arguments.count > 4 ? ModelProvider(rawValue: arguments[4]) ?? .current : .current, model: arguments.count > 5 ? arguments[5] : nil,
                     effort: ProcessInfo.processInfo.environment["QUOD_EFFORT"], backend: backendPref)
 let begun = Date()
 do {
+    // QUOD_RECORD=<file> keeps the model's answers there, for --replay.
+    if let file = ProcessInfo.processInfo.environment["QUOD_RECORD"] {
+        engine = engine.recording { try? JSONEncoder().encode($0).write(to: URL(fileURLWithPath: file)) }
+    }
     let alone = ProcessInfo.processInfo.environment["QUOD_SELECTION_ONLY"] != nil
     // QUOD_PLOT=<file.png> draws the selection instead of checking it, and writes the picture there.
     if let target = ProcessInfo.processInfo.environment["QUOD_PLOT"] {
-        let plot = try await engine.plot(Selection(image: image.cropping(to: box)!, window: alone ? nil : image, paper: alone ? nil : paper)) { print(String(format: "%5.1fs", Date().timeIntervalSince(begun)), $0.title) }
+        let plot = try await engine.plot(Selection(image: part, window: alone ? nil : image, paper: alone ? nil : paper)) { print(String(format: "%5.1fs", Date().timeIntervalSince(begun)), $0.title) }
         try plot.image.write(to: URL(fileURLWithPath: target))
         print("\(plot.plan.kind.title): \(plot.plan.reason)  \(ModelProvider.label(plot.plan.model, plot.effort))  \(plot.kernel)  \(String(format: "%.1f", plot.seconds))s")
         print(Plotter.call(plot.plan))
         for note in plot.notes + plot.limits { print("  note:", note) }
         exit(0)
     }
-    let report = try await engine.check(Selection(image: image.cropping(to: box)!, window: alone ? nil : image, paper: alone ? nil : paper)) { print(String(format: "%5.1fs", Date().timeIntervalSince(begun)), $0.title) }
+    let report = try await engine.check(Selection(image: part, window: alone ? nil : image, paper: alone ? nil : paper)) { print(String(format: "%5.1fs", Date().timeIntervalSince(begun)), $0.title) }
     print("\(report.overall.title.uppercased())  page \(report.page.map(String.init) ?? "?")  \(ModelProvider.label(report.plan.model, report.effort))  \(report.kernel)  \(String(format: "%.1f", report.seconds))s")
     print("LaTeX:", report.plan.latex.joined(separator: "\n       "))
     if !report.plan.defines.isEmpty { print("  defines:", report.plan.defines) }
