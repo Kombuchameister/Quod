@@ -58,6 +58,19 @@ final class EstablishedTests: XCTestCase {
         XCTAssertTrue(StepTable.passes.contains(results[4].verdict), results[4].finding)
         XCTAssertEqual(results[5].verdict, .byDefinition, results[5].finding)
     }
+    /// The model forgot to write capE: the paper is not wrong, but nothing passes either.
+    private func checkLetters(sympy: Bool) async throws {
+        let named = [("E", "m c^2"), ("I", "V/R"), ("E", "Sin[x] + 2"), ("Pi", "F/A")], numbers = [("E", "Sqrt[2]"), ("E", "Sin[2]"), ("I", "Sqrt[2] E"), ("Pi", "22/7")]
+        let steps = (named + numbers).enumerated().map { PlannedStep(id: $0 + 1, left: $1.0, right: $1.1) }
+        let results = try await run(steps, [], sympy: sympy)
+        for (index, result) in results.enumerated() {
+            XCTAssertEqual(result.verdict, index < named.count ? .needsContext : .wrong, "\(result.step.left) = \(result.step.right): \(result.finding)")
+            XCTAssertEqual(result.finding.contains("was read as the constant"), index < named.count, result.finding)
+        }
+    }
+    func testALetterReadAsAConstantIsSaidWolfram() async throws { try await checkLetters(sympy: false) }
+    func testALetterReadAsAConstantIsSaidSymPy() async throws { try await checkLetters(sympy: true) }
+
     func testAConstantIsNoNewNameWolfram() async throws { try await checkConstants(sympy: false) }
     func testAConstantIsNoNewNameSymPy() async throws { try await checkConstants(sympy: true) }
 }

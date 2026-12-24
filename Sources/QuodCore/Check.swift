@@ -732,6 +732,11 @@ let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(
             result.evidence = nil
             result.finding = "Quod found nothing else that says what \(result.readLeft.isEmpty ? step.left : "$\(result.readLeft)$") is, so it took this as the definition. Nothing was tested."
         }
+        // A paper's energy E or current I, written as the constant by mistake, is no error of the paper. A number on the right is.
+        if result.verdict == .wrong, let letter = letterOfConstant(step.left), Routine.names(in: step.right).contains(where: { !isConstant($0) && !isFunction($0, in: step.right) }) {
+            result.verdict = .needsContext
+            result.finding = "The $\(letter)$ on the left was read as the constant, not as a quantity of the paper, and so the two sides differ. If it is a name in the paper, the step was not tested. " + result.finding
+        }
         if result.verdict == .wrong {
             let expression = result.usedLeft + " " + result.usedRight + " " + step.left + " " + step.right
             let unknown = missing.filter { !$0.wolfram.isEmpty && mentions($0.wolfram, in: expression) }
@@ -753,6 +758,16 @@ let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(
         ["Pi", "E", "I", "Infinity", "ComplexInfinity", "Indeterminate", "Undefined", "Degree", "GoldenRatio", "GoldenAngle", "EulerGamma", "Catalan",
          "Khinchin", "Glaisher", "MachinePrecision", "True", "False", "None", "Null", #"\[Pi]"#, #"\[ExponentialE]"#, #"\[ImaginaryI]"#,
          #"\[ImaginaryJ]"#, #"\[Infinity]"#, #"\[Degree]"#].contains(code.trimmingCharacters(in: .whitespaces))
+    }
+
+    /// The letter of a constant that papers also use as a name of their own, such as an energy E, as it is set in maths.
+    static func letterOfConstant(_ code: String) -> String? {
+        ["E": "E", "I": "I", "Pi": "\\pi", #"\[Pi]"#: "\\pi", #"\[ExponentialE]"#: "e", #"\[ImaginaryI]"#: "i", #"\[ImaginaryJ]"#: "j"][code.trimmingCharacters(in: .whitespaces)]
+    }
+
+    /// Whether this is only called in the code, as Sin is in Sin[2].
+    private static func isFunction(_ name: String, in code: String) -> Bool {
+        !mentions(name, in: code.replacingOccurrences(of: NSRegularExpression.escapedPattern(for: name) + #"\s*\["#, with: "[", options: .regularExpression))
     }
 
     static func isName(_ code: String) -> Bool {
