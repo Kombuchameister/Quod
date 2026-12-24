@@ -1,0 +1,73 @@
+% A made-up paper for the demo in the README. One equation in it is wrong on purpose: the absorbed power at resonance is twice too large.
+% pdflatex resonance-and-ripples.tex
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=3cm]{geometry}
+\usepackage{amsmath,amssymb,microtype}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\setlength{\parskip}{3pt}
+\title{Resonance, Thermal States and Ripples\\in a Damped Oscillator}
+\author{A made-up paper for demonstrating Quod}
+\date{}
+\begin{document}
+\maketitle
+\begin{abstract}
+\noindent We collect a few standard results on a trapped particle that is driven, damped and coupled to a warm environment. Section~1 fixes the
+notation. Section~2 derives the power taken from the drive, Section~3 the thermal partition function, and Section~4 the ripples that a
+localised pulse leaves on a surface.
+\end{abstract}
+
+\section{Model and notation}
+A particle of mass $m>0$ moves in a harmonic trap with natural frequency $\omega_0>0$ and damping rate $\gamma>0$. A force of real amplitude
+$F_0>0$ and real frequency $\omega>0$ drives it. To linear order the displacement follows the force through the response function
+\begin{equation}
+\chi(\omega)=\frac{1}{m}\,\frac{1}{\omega_0^2-\omega^2-i\gamma\omega}.
+\end{equation}
+Averaged over one period, the drive does work on the particle at the rate
+\begin{equation}
+P(\omega)=\frac{F_0^2}{2}\,\omega\,\operatorname{Im}\chi(\omega).
+\end{equation}
+In all numerical examples we take $m=1$, $\omega_0=2$, $\gamma=0.4$ and $F_0=1$.
+
+When the trap is treated quantum mechanically, its levels are
+\begin{equation}
+E_n=\hbar\omega_0\left(n+\tfrac12\right),\qquad n=0,1,2,\dots
+\end{equation}
+The environment has the inverse temperature $\beta>0$, and Planck's constant $\hbar>0$ is kept explicit.
+
+These conventions are used throughout. The sign of the damping term in the response function is the one for which a positive
+imaginary part means that the particle takes energy from the drive.
+
+\newpage
+\section{Absorbed power}
+We first ask how much energy the particle takes from the drive. Inserting the imaginary part of the response function into the
+average rate of work gives the absorption line
+\begin{equation}
+P(\omega)=\frac{F_0^2}{2m}\,\frac{\gamma\,\omega^2}{\left(\omega_0^2-\omega^2\right)^2+\gamma^2\omega^2}.
+\end{equation}
+The line is centred on the natural frequency and grows narrower as the damping is reduced. On resonance, where $\omega=\omega_0$, the absorbed
+power is limited by the damping alone,
+\begin{equation}
+P(\omega_0)=\frac{F_0^2}{m\gamma}.
+\end{equation}
+A weakly damped oscillator therefore absorbs strongly, but only in a narrow band of frequencies about $\omega_0$. Far from
+resonance the absorbed power falls off as $1/\omega^2$.
+
+\section{Thermal state}
+Without the drive the particle comes to equilibrium with its environment. The partition function follows from the levels of Section~1 by
+summing a geometric series,
+\begin{equation}
+Z=\sum_{n=0}^{\infty}e^{-\beta E_n}=\frac{1}{2\sinh\left(\beta\hbar\omega_0/2\right)}.
+\end{equation}
+All equilibrium averages can be obtained from $Z$ by differentiation with respect to $\beta$. At high temperature it approaches
+the classical value $1/(\beta\hbar\omega_0)$.
+
+\section{Ripples from a pulse}
+Finally we let the particle strike a flat surface. The pulse leaves a pattern of height $h$ that oscillates with wavenumber $k=5$ and
+fades over the length $s=1.5$,
+\begin{equation}
+h(x,y)=e^{-(x^2+y^2)/(2s^2)}\,\cos\!\left(k\sqrt{x^2+y^2}\right).
+\end{equation}
+The pattern is shown for $-4\le x\le 4$ and $-4\le y\le 4$. It is symmetric about the point of impact, where the height is largest. The
+first trough lies close to the radius $\pi/k$.
+\end{document}

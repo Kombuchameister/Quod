@@ -99,6 +99,10 @@ final class QuodCoreTests: XCTestCase {
         XCTAssertEqual(Checker.tidy(#"e_n+e^x+\theta _1"#), #"E_n+e^x+\theta _1"#)
         XCTAssertEqual(Checker.tidy(#"\text{capC} + \text{capE}_0 + \text{cape} + \text{capEmpty}"#), #"C + E_0 + \text{cape} + \text{capEmpty}"#)
         XCTAssertEqual(Checker.shortened("x -> 3.790540930914946"), "x = 3.79054")
+        XCTAssertEqual(Checker.shortened("m -> 29/5, Subscript[F, 0] -> 7, Subscript[\u{3C9}, 0] -> 2.5000000001"), "m = 29/5, $F_{0}$ = 7, $\u{3C9}_{0}$ = 2.5")
+        XCTAssertEqual(Checker.shortened(#"Subscript[E, kin] -> 1, Subscript[g, 1, 2][x] -> 3, Subscript[k, "B"] -> 4"#), #"$E_{\text{kin}}$ = 1, $g_{1,2}$[x] = 3, $k_{B}$ = 4"#)
+        // A name that holds more than letters and numbers stays as Wolfram writes it.
+        XCTAssertEqual(Checker.shortened("Subscript[x, n + 1] -> 2"), "Subscript[x, n + 1] = 2")
     }
 
     func testRequests() throws {

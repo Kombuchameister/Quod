@@ -106,4 +106,15 @@ final class ShortcutTests: XCTestCase {
         XCTAssertNil(Shortcut(stored: "controlOptionQ"), "What an earlier build saved gives way to the standard one")
         XCTAssertEqual(Shortcut.standard.title, "⌃⌥Q")
     }
+
+    /// The demo's own case: the message names the force as the paper does, and the window can set that name as maths.
+    func testAFailingStepNamesSubscriptedSymbolsAsMaths() async throws {
+        let result = try await StepTable(given: ["m > 0", #"\[Gamma] > 0"#, #"Subscript[\[Omega], 0] > 0"#, "Subscript[F, 0] > 0"], steps: [
+            (#"Subscript[F, 0]^2 Subscript[\[Omega], 0]/(2 m \[Gamma])"#, #"Subscript[F, 0]^2 Subscript[\[Omega], 0]/(m \[Gamma])"#, [.wrong])]).check(sympy: false)[0]
+        XCTAssertTrue(result.finding.contains("$F_{0}$ = "), result.finding)
+        XCTAssertFalse(result.finding.contains("Subscript["), result.finding)
+        for run in MathRun.find(in: result.finding as NSString) {
+            XCTAssertNotNil(MathFormula(run.source, size: 13.5, display: false, textFont: CTFontCreateUIFontForLanguage(.system, 13.5, nil)!), run.source)
+        }
+    }
 }

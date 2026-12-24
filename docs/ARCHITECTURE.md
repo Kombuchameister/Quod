@@ -45,4 +45,4 @@ Everything is in `~/Library/Application Support/Quod`: the history (`History`), 
 - `Scripts/papers.py replay` checks recorded readings of real papers again, together with a false version of every step. The recordings are not in the repository.
 - `Scripts/papers.py record` and `Scripts/evaluate.py` ask a model and use your plan or API key.
 
-`Scripts/make_icon.swift` draws the app icon.
+`Scripts/make_icon.swift` draws the app icon. `Scripts/demo/make.sh` makes the README's demo from recorded answers, with Quod's own panels on a drawn desktop.
