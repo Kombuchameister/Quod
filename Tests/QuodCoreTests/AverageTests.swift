@@ -158,6 +158,6 @@ final class AverageKernelTests: XCTestCase {
             ("p Tr[capO . KroneckerProduct[a1, b1]] + (1 - p) Tr[capO . KroneckerProduct[a2, b2]]", "Tr[capO . KroneckerProduct[p a1 + (1 - p) a2, p b1 + (1 - p) b2]]"),
             ("Tr[IdentityMatrix[2^n] + 0 a1]", "2 n"),
         ], given: given)
-        XCTAssertEqual(results.map(\.verdict), [.numeric, .wrong, .wrong], "\(results.map(\.finding))")
+        XCTAssertEqual(results.map(\.verdict), [.verified, .wrong, .wrong], "\(results.map(\.finding))")
     }
 }

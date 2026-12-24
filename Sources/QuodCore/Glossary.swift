@@ -34,12 +34,7 @@ public struct GlossaryEntry: Sendable, Hashable, Identifiable, Codable {
     }
 
     public var code: String {
-        guard kind == .definition else { return wolfram }
-        if parameters.count == 1, symbol.hasPrefix("Subscript["),
-           symbol.dropLast().split(separator: ",").last?.trimmingCharacters(in: .whitespaces) == parameters[0] {
-            return "\(symbol) :> (\(wolfram))"
-        }
-        return parameters.isEmpty ? "\(symbol) :> (\(wolfram))" : "\(symbol) :> Function[{\(parameters.joined(separator: ", "))}, \(wolfram)]"
+        kind == .definition ? ContextItem.definition(of: symbol, parameters: parameters, as: wolfram) : wolfram
     }
 }
 

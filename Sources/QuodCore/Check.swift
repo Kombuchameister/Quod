@@ -39,12 +39,32 @@ public struct ContextItem: Sendable, Hashable, Identifiable, Codable {
 
     /// As it goes into the script.
     public var code: String {
-        guard kind == .definition else { return wolfram }
+        kind == .definition ? Self.definition(of: symbol, parameters: parameters, as: wolfram) : wolfram
+    }
+
+    static func definition(of symbol: String, parameters: [String], as wolfram: String) -> String {
         // E_n written as a function of n: its index already stands in the name.
         if parameters.count == 1, symbol.hasPrefix("Subscript["), symbol.dropLast().split(separator: ",").last?.trimmingCharacters(in: .whitespaces) == parameters[0] {
             return "\(symbol) :> (\(wolfram))"
         }
+        // The value given as Function[{a, b}, ...] already names the arguments. In a second Function they would be asked for twice.
+        if !parameters.isEmpty, let start = wolfram.range(of: #"^\s*Function\[\s*\{[^{}\[\]]*\}\s*,"#, options: .regularExpression),
+           let open = wolfram[start].firstIndex(of: "{"), let close = wolfram[start].firstIndex(of: "}") {
+            let names = wolfram[wolfram.index(after: open)..<close].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            let plain = parameters.allSatisfy { Checker.isName($0) && !$0.hasPrefix("Subscript[") }
+            if names.count == parameters.count, names == parameters || !plain, closes(wolfram) { return "\(symbol) :> \(wolfram)" }
+        }
         return parameters.isEmpty ? "\(symbol) :> (\(wolfram))" : "\(symbol) :> Function[{\(parameters.joined(separator: ", "))}, \(wolfram)]"
+    }
+
+    /// Whether the first bracket is closed by the last character, so that the whole is one call.
+    private static func closes(_ code: String) -> Bool {
+        var depth = 0
+        let trimmed = code.trimmingCharacters(in: .whitespaces)
+        for (offset, character) in trimmed.enumerated() {
+            if character == "[" { depth += 1 } else if character == "]" { depth -= 1; if depth == 0 { return offset == trimmed.count - 1 } }
+        }
+        return false
     }
 }
 
@@ -195,7 +215,7 @@ public enum Checker {
     }
 
     /// The part of the script that differs from check to check.
-    public static func call(steps: [PlannedStep], context: [ContextItem]) -> String {
+    public static func call(steps: [PlannedStep], context: [ContextItem], seconds: Int? = nil) -> String {
         let used = context.filter(\.isEnabled)
         let definitions = used.filter { $0.kind == .definition }.map(\.code).joined(separator: ",\n    ")
         let assumptions = assumed(steps, used).map(\.code).joined(separator: ",\n    ")
@@ -203,7 +223,7 @@ public enum Checker {
         quodCheck[
           Hold[\(definitions)],
           Hold[\(assumptions)],
-          {\(steps.map { $0.code(context) }.joined(separator: ",\n    "))}
+          {\(steps.map { $0.code(context) }.joined(separator: ",\n    "))}\(seconds.map { ",\n  \($0)" } ?? "")
         ]
         """
     }
@@ -225,10 +245,11 @@ public enum Checker {
         let all: [JSONValue]
         let without: [JSONValue]?
         // What rests on something that isn't in the paper is only conditional, unless it holds without that too.
+        // Both together have to end before the script is stopped at 90 seconds, or nothing at all would be known.
         // Run both passes inside a single Wolfram kernel invocation to avoid cold-starting two kernels in parallel.
         if grounded.count < enabled.count {
-            ran = try script(asking: "(* With everything listed, and again with only what the paper states. *)\n\"[\" <> " + call(steps: checkable, context: enabled)
-                             + " <> \",\" <> " + call(steps: checkable, context: grounded) + " <> \"]\"")
+            ran = try script(asking: "(* With everything listed, and again with only what the paper states. *)\n\"[\" <> " + call(steps: checkable, context: enabled, seconds: 50)
+                             + " <> \",\" <> " + call(steps: checkable, context: grounded, seconds: 28) + " <> \"]\"")
             answer = try await runner.run(ran)
             guard let pair = try? JSONValue.parse(Data(answer.text.utf8)).arrayValue, pair.count == 2,
                   let fullList = pair[0].arrayValue, fullList.count == checkable.count,
@@ -351,7 +372,7 @@ public enum Checker {
 
     /// Averages, and what is random or independent, which only the Wolfram checker knows.
     static func speaksOfAverages(_ code: String) -> Bool {
-        code.range(of: #"\b(Expectation|Independent|RandomQuantity)\s*\["#, options: .regularExpression) != nil
+        code.range(of: #"\b(Expectation|Independent|RandomQuantity|Probability|Variance|Covariance|StandardDeviation)\s*\["#, options: .regularExpression) != nil
     }
 
     static func parse(_ text: String, count: Int) throws -> [JSONValue] {
@@ -467,6 +488,22 @@ public enum Checker {
             (result.verdict, result.finding) = (.conditional, "Follows from the assumptions, but \(backendName) couldn't confirm that they can all hold at once. If they can't, anything would pass.")
         case "NOTHING_RANDOM":
             result.finding = "The context does not say what is random in the average, so nothing was tested."
+        case "UNREAD_ASSUMPTIONS":
+            let unread = (answer["unreadTeX"]?.arrayValue ?? []).compactMap(\.text).map(tidy).filter { !$0.isEmpty }.map { "$\($0)$" }
+            result.finding = "The two sides differ at test values, but \(backendName) could not tell whether those values satisfy "
+                + (unread.isEmpty ? "every assumption" : unread.joined(separator: " and ")) + ". So nothing is shown either way."
+        case "NOT_FOR_ALL":
+            let names = (answer["namesTeX"]?.arrayValue ?? []).compactMap(\.text).map { "$\(tidy($0))$" }
+            let chosen = (answer["withTeX"]?.arrayValue ?? []).compactMap(\.text).map { "$\(tidy($0))$" }
+            result.verdict = .needsContext
+            result.finding = "This does not hold for every choice of \(names.joined(separator: ", ")). With \(chosen.joined(separator: ", ")): "
+                + (text("at").isEmpty ? "" : "at \(shortened(text("at"))), ") + "left side = \(left), right side = \(right). "
+                + "So the step is wrong, or it relies on something that the context does not state."
+        case "UNRELATED":
+            let names = (answer["namesTeX"]?.arrayValue ?? []).compactMap(\.text).map { "$\(tidy($0))$" }.joined(separator: ", ")
+            result.verdict = .needsContext
+            result.finding = "The two sides differ in a random example, but \(names) stands for several densities here, "
+                + "and the context does not say how they are related. That may be why."
         case "CIRCULAR":
             result.finding = "The definitions refer to each other in a circle. Nothing was checked."
         case "SAME_TEXT":
@@ -484,9 +521,25 @@ public enum Checker {
         default:
             result.finding = "\(backendName) could neither prove this nor test it with numbers."
         }
+        // Fields in n dimensions are checked for the first few n only.
+        let sizes = (answer["dimensions"]?.arrayValue ?? []).compactMap(\.intValue).map(String.init)
+        if !sizes.isEmpty, [.verified, .numeric].contains(result.verdict) {
+            let list = sizes.count < 2 ? sizes.joined() : sizes.dropLast().joined(separator: ", ") + " and " + sizes.last!
+            let end = sizes == ["1"] ? "dimension" : "dimensions"
+            result.finding = result.verdict == .verified
+                ? "Proved in \(list) \(end), but not for every $\(tidy(text("dimensionTeX")))$."
+                : result.finding + " This was tested in \(list) \(end)."
+            result.verdict = .numeric
+        } else if let size = answer["dimension"]?.intValue, size > 0, [.wrong, .conditional, .needsContext].contains(result.verdict) {
+            result.finding += " This is for $\(tidy(text("dimensionTeX"))) = \(size)$."
+        }
         // What the average was taken over decides what it means, so it is said.
         let random = (answer["randomTeX"]?.arrayValue ?? []).compactMap(\.text).map(tidy)
-        if !random.isEmpty { result.finding += " Taken as random: " + random.map { "$\($0)$" }.joined(separator: ", ") + ". All else is fixed." }
+let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(tidy)
+        if !random.isEmpty {
+            result.finding += " Taken as random: " + random.map { "$\($0)$" }.joined(separator: ", ")
+                + (densities.isEmpty ? "" : ", with density " + densities.map { "$\($0)$" }.joined(separator: " and ")) + ". All else is fixed."
+        }
         if step.isApproximation, [.verified, .numeric, .byDefinition].contains(result.verdict) {
             result.verdict = .approximate
             result.finding = "Follows to the order kept. " + result.finding
@@ -571,6 +624,7 @@ public enum Checker {
             .replacingOccurrences(of: #"\\text\{(?:\$(\\[A-Za-z]+) *\$|([A-Za-z]))(hat|bar|tilde|dot|vec)\}"#, with: #"\\$3{$1$2}"#, options: .regularExpression)
             .replacingOccurrences(of: #"\\text\{\$(\\[A-Za-z]+) *\$([A-Za-z0-9]+)\}"#, with: #"$1\\text{$2}"#, options: .regularExpression)
             .replacingOccurrences(of: #"\\text\{Expectation\}"#, with: #"\\mathbb{E}"#, options: .regularExpression)
+            .replacingOccurrences(of: #"\\unicode\{f3d2\}"#, with: #"\\sim "#, options: .regularExpression)
             .replacingOccurrences(of: #"\\text\{RandomQuantity\}"#, with: #"\\text{Random}"#, options: .regularExpression)
             // Clean up Wolfram's TeXForm for non-commuting products and matrix exponentials.
             .replacingOccurrences(of: #"\\text\{\*\*\}"#, with: #" \\cdot "#, options: .regularExpression)

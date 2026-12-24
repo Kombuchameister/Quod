@@ -3346,6 +3346,9 @@ def _run_single_pass(
             for sx in step_asts_list:
                 step_syms.update(wl._collect_ast_symbols(sx, ctx, set()))
             has_nc = any(_ast_has_head(x, _NC_HEADS) for x in step_asts_list) or bool(step_syms & nc_syms)
+            # Two sides that only the definitions make alike restate one.
+            if has_nc and is_equation and not eq_asts and sub_left == sub_right and st["left"] != st["right"]:
+                return make_answer("BY_DEFINITION")
             if has_nc:
                 return _check_noncommutative_step(
                     sub_left, sub_right, is_equation,

@@ -28,10 +28,13 @@ enum Planner {
     context with kind "relation" and leave step equations empty ([]), e.g. a ** ConjugateTranspose[a] - ConjugateTranspose[a] ** a == 1, \
     x ** p - p ** x == I hbar, c ** ConjugateTranspose[c] + ConjugateTranspose[c] ** c == 1, or c ** c == 0. \
     An average over randomness, printed \mathbb{E}, E[X], \langle X \rangle or an overline, is always Expectation[X] with that one \
-    argument, whatever letter the paper uses. It is built in: never define it, never give it a name such as capE, and never work it out \
-    or use its rules yourself, since the program does that. Say what is random with domain entries: Independent[X, Y, Z] for quantities that are \
+    argument, whatever letter the paper uses. Probability[event], Variance[X] and Covariance[X, Y] are built in too. Never define them, \
+    never give an average a name such as capE, and never work it out or use its rules yourself, since the program does that. \
+    Say what is random with domain entries: Independent[X, Y, Z] for quantities that are \
     independent all together (Independent[{X, Y}, Z] when only the pair is independent of Z), and RandomQuantity[X] for any other random \
-    quantity. Leave out independence only if nothing suggests it, and mark it "inferred" when the paper does not say it. A stated mean \
+    quantity. When the average is an integral over a density that the paper names, as in \mathbb{E}_{q(x)}, say so with \
+    RandomQuantity[x, q[x]], also when \int is printed in some places and \mathbb{E} in others. \
+    Leave out independence only if nothing suggests it, and mark it "inferred" when the paper does not say it. A stated mean \
     is a relation of its own, such as Expectation[X] == \[Mu], one for each quantity. An average over a named distribution may be \
     Expectation[f, x \[Distributed] NormalDistribution[\[Mu], \[Sigma]]]. A quantum mean of an operator in a state is no such average: \
     write Tr[\[Rho] . A] or the product with the state vectors.

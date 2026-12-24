@@ -66,7 +66,7 @@ final class QuodCoreTests: XCTestCase {
         XCTAssertEqual(judged("NUMERIC_OK").verdict, .numeric)
         XCTAssertEqual(judged("VERIFIED", approximation: true).verdict, .approximate)
         XCTAssertEqual(judged("COUNTEREXAMPLE").verdict, .wrong)
-        for tag in ["SAME_TEXT", "CONTRADICTORY", "CIRCULAR", "TIMEOUT", "UNDEFINED", "SHAPES", "INCONCLUSIVE", "something new"] { XCTAssertEqual(judged(tag).verdict, .unchecked, tag) }
+        for tag in ["SAME_TEXT", "CONTRADICTORY", "CIRCULAR", "TIMEOUT", "UNDEFINED", "SHAPES", "INCONCLUSIVE", "UNREAD_ASSUMPTIONS", "something new"] { XCTAssertEqual(judged(tag).verdict, .unchecked, tag) }
         XCTAssertEqual(judged("BY_ASSUMPTION").verdict, .byDefinition)
         XCTAssertEqual(judged("UNSURE_ASSUMPTIONS").verdict, .conditional)
     }
