@@ -2949,7 +2949,7 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
     True, <|"tag" -> "NUMERIC_OK", "points" -> seen["agrees"], "only" -> "", "domainKind" -> "averages"|>]];
   byWorld[plain_] := ! FreeQ[plain, MaxValue | MinValue | ArgMax | ArgMin] || With[{full = Nest[# /. rules &, exact[plain[[1]]], Length[rules]], shaped = DeleteDuplicates@Flatten@Cases[matAssumParts, HoldPattern[Element[x_, _Matrices | _Vectors]] :> If[MemberQ[{Alternatives, List}, Head[x]], List @@ x, {x}], {0, Infinity}]},
     (shaped === {} && ! FreeQ[full, Dot] || shaped =!= {} && ! FreeQ[full, Alternatives @@ shaped]) && (! FreeQ[full, _Sum | _Limit | _Grad | _D] || Length[full] == 1 && ! FreeQ[full, applied | Thread])];
-  asWorld[seen_] := Join[<|"readAsTeX" -> Table[tex /@ Cases[Lookup[seen, "guessed", {}], {x_, kind, __} :> x], {kind, {"matrix", "vector"}}]|>, asWorld1[seen]];
+  asWorld[seen_] := Join[<|"byExample" -> True, "readAsTeX" -> Table[tex /@ Cases[Lookup[seen, "guessed", {}], {x_, kind, __} :> x], {kind, {"matrix", "vector"}}]|>, asWorld1[seen]];
   asWorld1[seen_] := Which[
     KeyExistsQ[seen, "layout"], <|"tag" -> "ERROR", "reason" -> "Each side is the transpose of the other. Which one is right depends on how a derivative by a vector or a matrix is laid out, and the context does not say that."|>,
     KeyExistsQ[seen, "differs"] && seen["unread"] =!= {}, <|"tag" -> "UNREAD_ASSUMPTIONS", "unreadTeX" -> tex /@ Take[HoldForm @@@ seen["unread"], UpTo[2]]|>,
@@ -4037,7 +4037,8 @@ quodFields[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_] := Module[
       If[! free && made[[1]] === defsIn && made[[3]] === stepsIn, None,
         {k, made[[4]], quodCheck[made[[1]], made[[2]], made[[3]], timeShare/Length[sizes], False]}]]], {k, sizes}];
   If[MemberQ[answers, None] || ! AllTrue[answers[[All, 3]], ListQ], Return[None, Module]];
-  base = quodCheck[defsIn, givenIn, stepsIn, 0, False];
+  (* Where a condition such as "positive definite" has no form in components, whole matrices that have it can still be drawn. *)
+  base = quodCheck[defsIn, givenIn, stepsIn, If[AnyTrue[answers, #[[2]] &], 15, 0], False];
   passing = {"VERIFIED", "BY_DEFINITION", "BY_ASSUMPTION", "NUMERIC_OK", "SAME_TEXT"};
   chosen = Table[
     best = SelectFirst[answers, ! MemberQ[passing, #[[3, i]]["tag"]] && MemberQ[{"COUNTEREXAMPLE", "FALSE", "FAILS_AT", "SHAPES"}, #[[3, i]]["tag"]] &, None];
@@ -4045,9 +4046,10 @@ quodFields[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_] := Module[
     If[best === None, best = SelectFirst[answers, ! MemberQ[passing, #[[3, i]]["tag"]] &, None]];
     If[best =!= None && best[[2]] && MemberQ[{"COUNTEREXAMPLE", "FALSE", "FAILS_AT", "CONDITIONAL", "NOT_FOR_ALL"}, best[[3, i]]["tag"]], best[[3, i, Key["tag"]]] = "INCONCLUSIVE"];
     If[best === None, best = SelectFirst[Reverse[answers], #[[3, i]]["tag"] === "NUMERIC_OK" &, Last[answers]]];
+    If[best[[2]] && best[[3, i]]["tag"] === "INCONCLUSIVE" && KeyExistsQ[base[[i]], "byExample"], base[[i]],
     Join[best[[3, i]], KeyTake[base[[i]], {"readLeft", "readRight", "givenTeX", "defsTeX", "assumTeX"}],
       <|"dimension" -> If[whole, 0, best[[1]]], "dimensionTeX" -> ToString[TeXForm[dim]],
-        "dimensions" -> If[! whole && AllTrue[answers, MemberQ[passing, #[[3, i]]["tag"]] &], sizes, {}]|>],
+        "dimensions" -> If[! whole && AllTrue[answers, MemberQ[passing, #[[3, i]]["tag"]] &], sizes, {}]|>]],
     {i, Length[stepsIn]}];
   FromCharacterCode[ToCharacterCode[ExportString[chosen, "RawJSON", "Compact" -> True]], "UTF-8"]];
 

@@ -70,6 +70,8 @@ def parts(node: Any) -> List[Any]:
         return parts(node.args[1].args[0])
     if head(node) == "Element" and isinstance(node.args[0], wl.Lst):
         return [wl.Call(node.head, (x, node.args[1])) for x in node.args[0].items]
+    if head(node) == "Element" and head(node.args[0]) == "Alternatives":
+        return [p for x in node.args[0].args for p in parts(wl.Call(node.head, (x, node.args[1])))]
     return [node]
 
 
