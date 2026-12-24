@@ -161,7 +161,9 @@ class Example:
         self.sizes = [s for s in self.sizes if s in used]
         self.objects = {k: v for k, v in self.objects.items() if k in about}
         # A number that a term is taken at, as t in r[t], is a place, so it is whole.
-        self.places = {x for n in walk(whole) if isinstance(n, wl.Call) and isinstance(n.head, wl.Sym) and n.head.name in self.terms and self.endless for a in n.args for x in names(a)}
+        self.places = {x for n in walk(whole) if isinstance(n, wl.Call) and isinstance(n.head, wl.Sym) and (n.head.name in self.terms or n.head.name == "KroneckerDelta") for a in n.args for x in names(a)}
+        if any(head(n) in ("If", "Boole", "Piecewise") and any(head(m) in ("Equal", "Unequal") and names(m) - self.bound for m in walk(n)) for n in walk(whole)):
+            raise NoExample  # Numbers drawn at random are never equal, so they would only show one of the cases.
         self.scalars = sorted(about - set(self.objects) - set(self.sizes) - self.bound - self.terms)
         if len(self.sizes) > 3 or len(self.scalars) + len(self.objects) > 14:
             raise NoExample
@@ -171,6 +173,7 @@ class Example:
         self.slopes = any(head(n) in ("Grad", "D") for n in walk(whole))
         self.layout = False
         self.open_sign = "either"
+        self.steady, self.alike, self.tail = False, [], {}
 
     # Values of expressions
 
@@ -194,8 +197,8 @@ class Example:
             if any(isinstance(k, (np.ndarray, Row)) for k in key):
                 raise NoExample
             if key not in self.table:
-                # The terms of a sum without an end are zero from some place on, so that it has a value whatever they are.
-                self.table[key] = 0.0 if self.endless and max(k.real for k in key[1:]) > 9 else self.number("real" if self.open_sign == "either" else "positive")
+                # The terms of a sum without an end are all the same from some place on, so that it can have a value.
+                self.table[key] = self.tail.setdefault(key[0], self.number("real") if self.steady else 0.0) if self.endless and max(k.real for k in key[1:]) > 9 else self.number("real" if self.open_sign == "either" else "positive")
             return self.table[key]
         if h == "Sum":
             return self.added(args[0], args[1:], env)
@@ -422,6 +425,8 @@ class Example:
         if isinstance(by, wl.Sym) and by.name in self.env and by.name not in env and by.name not in self.sizes:
             store, key = self.env, by.name
         elif isinstance(by, wl.Call) and head(by) in self.terms:
+            if any(names(a) for a in by.args):
+                raise NoExample  # Whether x[i] moves with x[j] depends on whether i is j.
             self.value(by, env)
             store, key = self.table, (head(by),) + tuple(self.value(a, env) for a in by.args)
         else:
@@ -628,7 +633,7 @@ class Example:
         return False
 
     def draw(self, size: Sequence[int], first: bool) -> bool:
-        self.env, self.table = dict(zip(self.sizes, size)), {}
+        self.env, self.table, self.tail = dict(zip(self.sizes, size)), {}, {}
         order = sorted(self.objects) + self.scalars
         for name in order:
             kinds = self.kinds.setdefault((tuple(size), name, self.open_sign), None) or self.styles(name)
@@ -639,7 +644,12 @@ class Example:
                 # Both signs of every number, in all combinations of three, and not only where chance has it: Sqrt[g^2] is not g.
                 below = [k for k in pool if k in ("negative", "minus")]
                 pool = below if below and self.agree >> self.scalars.index(name) % 3 & 1 else [k for k in pool if k not in below] or pool
+            if name in self.places and self.alike and self.alike[0] is not None:
+                self.env[name] = self.alike[0]  # Two places may be the same one.
+                continue
             self.env[name] = self.drawn(name, pool[0] if first and name not in self.scalars else self.rng.choice(pool))
+            if name in self.places and self.alike:
+                self.alike[0] = self.env[name]
         for _ in range(3):
             wrong = [f for f in self.linked if self.truth(f) is False]
             if not wrong:
@@ -684,6 +694,8 @@ class Example:
         while agree < 8 and tried < 30 + min(self.unsettled, 90):
             size = tuples[tried % len(tuples)]
             tried += 1
+            # The terms of an endless sum end in zeros, or in one number that stays: a[1] is the sum of a[i] - a[i + 1] only for the first.
+            self.steady, self.alike = tried % 2 == 0, [None] if tried % 4 in (2, 3) else []
             try:
                 if not self.draw(size, tried <= len(tuples)):
                     continue

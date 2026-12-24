@@ -120,6 +120,17 @@ final class ExampleTests: XCTestCase {
     func testBothSignsWithSymPy() async throws { try await checkSigns(sympy: true) }
     func testBothSignsWithWolfram() async throws { try await checkSigns(sympy: false) }
 
+    /// Examples that are all of one sort would show only half: terms that always end in zeros, and places that are never the same.
+    private func checkCoincidences(sympy: Bool) async throws {
+        try await StepTable(given: ["Element[i | j, Integers]", "Element[x, Vectors[n, Reals]]"], steps: [
+            ("Sum[a[k] - a[k + 1], {k, 1, Infinity}]", "a[1]", StepTable.notPassed), ("Sum[a[k] - a[k + 2], {k, 1, Infinity}]", "a[1] + a[2]", StepTable.notPassed),
+            ("Sum[a[k], {k, 0, Infinity}]", "a[0] + Sum[a[k + 1], {k, 0, Infinity}]", [.verified, .numeric]), ("Sum[a[k], {k, 0, Infinity}]", "Sum[a[k + 1], {k, 0, Infinity}]", caught),
+            ("KroneckerDelta[i, j] Norm[x]^2", "0", caught), ("KroneckerDelta[i, j] Norm[x]^2", "KroneckerDelta[j, i] x . x", [.verified, .numeric]),
+            ("D[a[i]^2, a[j]]", "0", StepTable.notPassed), ("D[a[i] a[j], a[k]]", "0", StepTable.notPassed)]).check(sympy: sympy)
+    }
+    func testCoincidencesWithSymPy() async throws { try await checkCoincidences(sympy: true) }
+    func testCoincidencesWithWolfram() async throws { try await checkCoincidences(sympy: false) }
+
     /// Two places share the greatest value, and there is none at all where a may be negative.
     func testNoSinglePeak() async throws {
         for sympy in [true, false] {

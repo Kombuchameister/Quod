@@ -3444,7 +3444,7 @@ quodSmall[sidesIn_Hold, factsIn_List, seconds_] := Module[
    <|"layout" -> True|> where the sides are each other's transpose and a derivative is among them, or None. *)
 quodWorlds[sidesIn_Hold, factsIn_List, seconds_] := Module[
   {symHead, dummy, letters, called, facts, objects = {}, sizes, scalars, names, keyOf, value, put, sides, bound, shapeOf, ofSizes, tuples, styles, style, draw, number, matrix, vector, is, about, joint,
-   truth, allTrue, wDot, wPlus, wTimes, wPower, wOf, wTurn, wNorm, wRaise, raised, wSum, wLimit, wSlope, sumOver, limitOf, slopeOf, isTerm, isColumn, guessed = {}, extent, heads, endless, peaks, places, term, best, sized, chains, inner, ends, ordered, rowOf, plainOf, numbers, evaluate, relation, basis, repair, satisfy, unsettled = 0, settled, slopes, agree = 0, used = {}, bad = None, layout = False, stopAt = AbsoluteTime[] + seconds,
+   truth, allTrue, wDot, wPlus, wTimes, wPower, wOf, wTurn, wNorm, wRaise, raised, wSum, wLimit, wSlope, sumOver, limitOf, slopeOf, isTerm, isColumn, guessed = {}, extent, heads, endless, peaks, places, term, tail, drawnTerm, best, sized, chains, inner, ends, ordered, rowOf, plainOf, numbers, evaluate, relation, basis, repair, satisfy, unsettled = 0, settled, slopes, agree = 0, used = {}, bad = None, layout = False, stopAt = AbsoluteTime[] + seconds,
    round, near, flat, unsaid, fields, plainly = False, runAll, size, drawn, unread, l, r, got, try, order, linked, kinds, place, fact, name, kind, o, p, x, y, a, b, c, d, e, f, g, h, i, j, k, m, n, q, s, t, u, v, w, z},
   symHead = Head[Unevaluated[dummy]];
   letters[z_] := DeleteDuplicates@Cases[z, s_ /; Head[Unevaluated[s]] === symHead && Unevaluated[s] =!= quodHas && ! NumericQ[s] && ! NameQ["System`" <> ToString[Unevaluated[s]]], {0, Infinity}, Heads -> True];
@@ -3501,7 +3501,9 @@ quodWorlds[sidesIn_Hold, factsIn_List, seconds_] := Module[
     If[shapeOf === {} && ! endless && ! peaks, Throw[None, "quodWorlds"]];
     bound = Union[bound, letters[Cases[sidesIn, (MaxValue | MinValue | ArgMax | ArgMin)[_, x_, ___] :> Hold[x], {0, Infinity}]]];
     linked = Complement[linked, bound, heads];
-    places = Complement[letters[Cases[sidesIn, c_ /; called[c] :> Hold[c], {0, Infinity}]], bound, heads];
+    places = Complement[letters[Cases[sidesIn, c_ /; called[c] || Head[Unevaluated[c]] === KroneckerDelta :> Hold[c], {0, Infinity}]], bound, heads];
+    (* Numbers drawn at random are never equal, so they would only show one of the cases. *)
+    If[! FreeQ[Cases[sidesIn, (If | Boole | Piecewise | Which | Switch)[c__] :> Hold[c], {0, Infinity}], (Equal | Unequal)[c__] /; Complement[letters[Hold[c]], bound] =!= {}], Throw[None, "quodWorlds"]];
     names = shapeOf[[All, 1]];
     sizes = Union[letters[shapeOf[[All, 3]]], letters[Cases[sidesIn, IdentityMatrix[n_] :> Hold[n], {0, Infinity}]]];
     sizes = Complement[sizes, names];
@@ -3570,7 +3572,10 @@ quodWorlds[sidesIn_Hold, factsIn_List, seconds_] := Module[
     (* Every name stands for a stored value, so that a derivative can move it. *)
     objects = Join[shapeOf, {#, "scalar", Hold[], None} & /@ scalars, {#, "size", Hold[], Integers} & /@ sizes];
     keyOf = Association[MapIndexed[First[#1] -> First[#2] &, objects]];
-    term[h_][at___] := term[h][at] = If[Max[at] > 9, 0, number["real"]];
+    (* The terms of an endless sum end in zeros, or in one number that stays: a[1] is the sum of a[i] - a[i + 1] only for the first. *)
+    tail[h_, now_] := tail[h, now] = If[OddQ[now], number["real"], 0];
+    drawnTerm[h_, now_, at___] := drawnTerm[h, now, at] = If[Max[at] > 9, tail[h, now], number["real"]];
+    term[h_][at___] := drawnTerm[h, round, at];
     (* Several places can share a greatest value, and then the one named need not be the one that Wolfram gives. *)
     best[h_][f_, x_, more___] := With[{at = h[f, x, more], top = If[h === ArgMax, MaxValue, MinValue][f, x, more]}, If[! NumericQ[top], $Failed,
       With[{others = DeleteDuplicates[Solve[f == top, x, Reals]]}, If[MatchQ[others, {{_ -> _?NumericQ}}], at, $Failed]]]];
@@ -3579,6 +3584,8 @@ quodWorlds[sidesIn_Hold, factsIn_List, seconds_] := Module[
         {Plus -> wPlus, Times -> wTimes, Power -> wPower, Dot -> wDot, Transpose -> wTurn[Identity], ConjugateTranspose -> wTurn[Conjugate], Norm -> wNorm, MatrixPower -> wRaise, ArgMax -> best[ArgMax], ArgMin -> best[ArgMin],
          (h : Exp | Log | Sqrt | Abs | Sin | Cos | Tan | Sinh | Cosh | Tanh) :> wOf[h]} /. Table[With[{n = i, name = objects[[i, 1]]}, HoldPattern[name] :> value[n]], {i, Length[objects]}];
     sides = Table[Extract[put[sidesIn], {i}, Hold], {i, Length[sidesIn]}];
+    (* A derivative by something else than a name, as by x[j]. *)
+    If[! FreeQ[sides, D | Grad], Throw[None, "quodWorlds"]];
     slopes = ! FreeQ[sides, HoldPattern[wSlope]];
     facts = {#, put[#], Complement[letters[#], bound, sizes]} & /@ facts;
 
@@ -3699,6 +3706,8 @@ quodWorlds[sidesIn_Hold, factsIn_List, seconds_] := Module[
             If[objects[[i, 2]] === "scalar" && try <= 6, good = With[{below = Intersection[good, {"negative", "minus"}]}, If[below =!= {} && BitAnd[BitShiftRight[agree, Mod[i, 3]], 1] == 1, below, Replace[Complement[good, below], {} -> good]]]];
             style = If[round <= Length[tuples] && try <= 4, First[good], RandomChoice[good]]];
           Do[value[i] = draw[i, style]; If[allTrue[about[i]], Break[]], {12}], {i, Length[objects] - Length[sizes]}];
+        (* Two places may be the same one. *)
+        If[try <= 6 && Mod[round, 4] >= 2, With[{all = Select[Range[Length[objects]], MemberQ[places, objects[[#, 1]]] &]}, Do[value[i] = value[First[all]], {i, all}]]];
         order = If[try <= 2, joint, RandomSample[joint]];
         If[satisfy[] && (! plainly || AllTrue[unsaid, objects[[#, 2]] =!= "scalar" || TrueQ[value[#] > 0] &]), Return[True, Do]], {try, 12}];
       If[drawn =!= True, Continue[]];

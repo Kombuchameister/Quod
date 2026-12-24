@@ -105,16 +105,18 @@ final class PaperFindingsTests: XCTestCase {
         XCTAssertEqual(free.verdict, .wrong, free.finding)
     }
 
-    /// Sums of powers of a matrix known only by name: Quod can't prove them, and says neither that they diverge nor that they fail.
-    func testSumsOfMatrixPowersAreLeftOpen() async throws {
+    /// Sums of powers of a matrix known only by name can not be proved, but tested in examples where they settle. The finding says so.
+    func testSumsOfMatrixPowersAreTriedInExamples() async throws {
         let given = ["Element[n, Integers] && n > 0", "Element[T, Matrices[{n, n}, Reals]]", "Element[r, Vectors[n, Reals]]", "0 <= g < 1"]
         let sum = "Sum[g^k MatrixPower[T, k] . r, {k, 0, Infinity}]"
         let start = Date()
         let results = try await check([(sum, "Inverse[IdentityMatrix[n] - g T] . r"), ("Limit[Sum[g^k MatrixPower[T, k] . r, {k, 0, m - 1}], m -> Infinity]", sum)], given: given)
         for result in results {
-            XCTAssertEqual(result.verdict, .unchecked, result.finding)
-            XCTAssertFalse(result.finding.contains("finite") || result.finding.contains("differ"), result.finding)
+            XCTAssertEqual(result.verdict, .numeric, result.finding)
+            XCTAssertTrue(result.finding.contains("not proved"), result.finding)
         }
+        let wrong = try await check([(sum, "Inverse[IdentityMatrix[n] + g T] . r"), (sum, "2 Inverse[IdentityMatrix[n] - g T] . r")], given: given)
+        for result in wrong { XCTAssertEqual(result.verdict, .wrong, result.finding) }
         XCTAssertLessThan(Date().timeIntervalSince(start), 45)
     }
 
@@ -184,8 +186,8 @@ final class PaperFindingsTests: XCTestCase {
         let any = ["Element[n, Integers] && n >= 1", "Element[x, Vectors[n, Reals]]", "Element[A, Matrices[{n, n}, Reals]]"]
         try await expect([("Grad[x . A . x, x]", "2 A . x", .numeric), ("Div[x, x]", "n", .numeric), ("Div[x, x]", "n + 1", .wrong)], given: any + ["SymmetricMatrixQ[A]"])
         try await expect([("Grad[x . A . x, x]", "2 A . x", .wrong)], given: any)
-        // What the components can't show of a matrix is no ground for a counterexample.
-        try await expect([("Grad[(A . x) . (A . x), x]", "2 x", .unchecked)], given: any + ["OrthogonalMatrixQ[A]"])
+        // What the components can't show of a matrix is no ground for a counterexample. Whole orthogonal matrices are drawn instead.
+        try await expect([("Grad[(A . x) . (A . x), x]", "2 x", .numeric), ("Grad[(A . x) . (A . x), x]", "x", .wrong)], given: any + ["OrthogonalMatrixQ[A]"])
         let few = try await check([("Div[Grad[u[Array[x, n]], Array[x, n]], Array[x, n]]", "Laplacian[u[Array[x, n]], Array[x, n]]")], given: [any[0]])[0]
         XCTAssertTrue(few.finding.contains("Proved in 1, 2 and 3 dimensions, but not for every $n$"), few.finding)
     }

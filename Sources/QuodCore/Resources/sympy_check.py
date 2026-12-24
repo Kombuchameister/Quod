@@ -9175,6 +9175,40 @@ def _outcome_answer(found: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _run_pass(p: Dict[str, Any], deadline: float) -> List[Dict[str, Any]]:
+    """One answer for each step. Those that a named distribution can be written out in go apart from the others, which may speak of the same
+    quantity outside an average."""
+    steps = p.get("steps", [])
+    if len(steps) < 2 or "Distributed" not in repr((steps, p.get("assumptions", []))):
+        return _run_group(p, deadline)
+    try:
+        rules = [r for r in (wl.parse_rule_ast(c) for c in p.get("definitions", [])) if r is not None and not wl.says_nothing(r)]
+        facts = [wl.parse_wl(a) if isinstance(a, str) else a for a in p.get("assumptions", [])]
+    except wl.WLParseError:
+        return _run_group(p, deadline)
+
+    def written_out(st: Dict[str, Any]) -> bool:
+        try:
+            sides = [wl.parse_wl(c) if isinstance(c, str) else c for c in ([st["claim"]] if st.get("claim") else [st["left"], st["right"]])]
+            return examples.with_laws([wl.substitute_ast(s, rules) for s in sides], facts) is not None
+        except (wl.WLParseError, KeyError):
+            return False
+
+    apart = [i for i, st in enumerate(steps) if written_out(st)]
+    if not 0 < len(apart) < len(steps):
+        return _run_group(p, deadline)
+    results: List[Dict[str, Any]] = [{} for _ in steps]
+    listed: Dict[str, Any] = {}
+    for group in (apart, [i for i in range(len(steps)) if i not in apart]):
+        share = 1.0 if results[apart[0]] else len(group) / len(steps)
+        got = _run_group({**p, "steps": [steps[i] for i in group]}, time.monotonic() + share * max(0.0, deadline - time.monotonic()))
+        listed.update({k: got[0].pop(k) for k in ("defsTeX", "assumTeX") if k in got[0]})
+        for i, answer in zip(group, got):
+            results[i] = answer
+    results[0].update(listed)
+    return results
+
+
+def _run_group(p: Dict[str, Any], deadline: float) -> List[Dict[str, Any]]:
     definitions, assumptions, steps = p.get("definitions", []), p.get("assumptions", []), p.get("steps", [])
     early = deadline - 0.2 * max(0.0, deadline - time.monotonic())
 
