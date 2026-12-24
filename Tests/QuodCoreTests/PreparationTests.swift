@@ -91,7 +91,31 @@ final class OldPythonTests: XCTestCase {
     }
 }
 
+/// A worker that says nothing more is given up when its time is over, and the next job gets a new one.
+private func giveUp(_ start: Date, _ job: () async throws -> Void) async {
+    do { try await job(); XCTFail("A stopped worker answered") } catch { XCTAssertTrue(error.localizedDescription.contains("was stopped"), error.localizedDescription) }
+    let seconds = Date().timeIntervalSince(start)
+    XCTAssertGreaterThan(seconds, 1.9)
+    XCTAssertLessThan(seconds, 4, "The worker, not the clock, ended the wait")
+}
+
 final class PreparationSymPyTests: XCTestCase {
+    func testASilentWorkerIsGivenUpWhenItsTimeIsOver() async throws {
+        guard let python = await SymPyRunner.resolvePython(requirePlot: false)?.path else { throw XCTSkip("SymPy environment not installed") }
+        let pool = WarmSymPyPool(idleTimeout: 30, grace: 1)
+        for _ in 0..<2 {
+            let answer = try await pool.run(request: Engine.sampleRequest, on: python, timeLimit: 30)
+            XCTAssertTrue(answer.text.contains("VERIFIED"), answer.text)
+            let id = await pool.processID
+            let worker = try XCTUnwrap(id)
+            XCTAssertEqual(kill(worker, SIGSTOP), 0)
+            await giveUp(Date()) { _ = try await pool.run(request: Engine.sampleRequest, on: python, timeLimit: 1) }
+            try await Task.sleep(for: .seconds(2))
+            XCTAssertNotEqual(kill(worker, 0), 0, "The stopped worker is still there")
+        }
+        await pool.shutdown()
+    }
+
     func testAPreparedWorkerIsWaitedForAndStopsWhenNothingComes() async throws {
         guard let python = await SymPyRunner.resolvePython(requirePlot: true)?.path else { throw XCTSkip("SymPy environment not installed") }
         let pool = WarmSymPyPool(idleTimeout: 1)
@@ -113,6 +137,22 @@ final class PreparationSymPyTests: XCTestCase {
 }
 
 final class PreparationKernelTests: XCTestCase {
+    func testASilentKernelIsGivenUpWhenItsTimeIsOver() async throws {
+        let kernel = try wolframKernel()
+        let pool = WarmWolframPool(idleTimeout: 30, grace: 1)
+        for _ in 0..<2 {
+            let answer = try await pool.run(code: "1 + 1", on: kernel, timeLimit: 30)
+            XCTAssertEqual(answer.text, "2")
+            let id = await pool.processID
+            let worker = try XCTUnwrap(id)
+            XCTAssertEqual(kill(worker, SIGSTOP), 0)
+            await giveUp(Date()) { _ = try await pool.run(code: "1 + 1", on: kernel, timeLimit: 1) }
+            try await Task.sleep(for: .seconds(2))
+            XCTAssertNotEqual(kill(worker, 0), 0, "The stopped kernel is still there")
+        }
+        await pool.shutdown()
+    }
+
     func testAPreparedKernelIsWaitedForAndStopsWhenNothingComes() async throws {
         let kernel = try wolframKernel()
         let pool = WarmWolframPool(idleTimeout: 1.5)

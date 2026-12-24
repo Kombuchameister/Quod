@@ -168,6 +168,8 @@ public actor WarmWolframPool {
     public static let shared = WarmWolframPool(idleTimeout: 300)
 
     private let idleTimeout: TimeInterval
+    /// How long after the time limit, which the worker keeps itself, it is given up.
+    private let grace: TimeInterval
 
     private final class LineReader: @unchecked Sendable {
         private let lock = NSLock()
@@ -310,13 +312,16 @@ public actor WarmWolframPool {
     private var queue: [CheckedContinuation<Void, Never>] = []
     private var idleTask: Task<Void, Never>?
 
-    public init(idleTimeout: TimeInterval = 300) {
+    public init(idleTimeout: TimeInterval = 300, grace: TimeInterval = 15) {
         self.idleTimeout = max(0.5, idleTimeout)
+        self.grace = grace
     }
 
     public var isRunning: Bool {
         session?.isAlive == true
     }
+
+    var processID: pid_t? { session?.process.processIdentifier }
 
     /// Whether a job that came now would have to wait for another job. Waiting for what `prepare` began is quicker than starting anew.
     var isWorking: Bool { isBusy && (!isPreparing || !queue.isEmpty) }
@@ -428,7 +433,7 @@ public actor WarmWolframPool {
         let expected = "QUOD_DONE \(requestID)"
         let doneLine: String?
         do {
-            doneLine = try await waitForLine(matching: expected, in: worker, timeout: TimeInterval(timeLimit) + 15)
+            doneLine = try await waitForLine(matching: expected, in: worker, timeout: TimeInterval(timeLimit) + grace)
         } catch {
             shutdown()
             throw error
@@ -567,24 +572,20 @@ public actor WarmWolframPool {
     }
 
     private func waitForLine(matching target: String, in worker: WorkerSession, timeout: TimeInterval) async throws -> String? {
-        try await withTaskCancellationHandler {
-            try await withThrowingTaskGroup(of: String?.self) { group in
-                group.addTask {
-                    while let line = await worker.lines.nextLine() {
-                        if line.trimmingCharacters(in: .whitespacesAndNewlines) == target {
-                            return line
-                        }
-                    }
-                    return nil
-                }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(timeout))
-                    throw QuodError("Wolfram ran past \(Int(timeout)) seconds and was stopped.")
-                }
-                let result = try await group.next() ?? nil
-                group.cancelAll()
-                return result
+        let (lines, end) = (worker.lines, Subprocess.Once())
+        // A worker that says nothing leaves the reader waiting, so the clock itself ends the wait.
+        let clock = Task {
+            try await Task.sleep(for: .seconds(timeout))
+            if end.take() { lines.finish() }
+        }
+        defer { clock.cancel() }
+        return try await withTaskCancellationHandler {
+            var found: String?
+            while let line = await lines.nextLine() {
+                if line.trimmingCharacters(in: .whitespacesAndNewlines) == target { found = line; break }
             }
+            guard end.take() else { throw QuodError("Wolfram ran past \(Int(timeout)) seconds and was stopped.") }
+            return found
         } onCancel: {
             Task { await self.shutdown() }
         }

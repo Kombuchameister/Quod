@@ -64,6 +64,13 @@ enum Subprocess {
         }
     }
 
+    /// Taken once, by whichever of several things happens first.
+    final class Once: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isTaken = false
+        func take() -> Bool { lock.withLock { defer { isTaken = true }; return !isTaken } }
+    }
+
     final class Flag: @unchecked Sendable {
         private let lock = NSLock()
         private var value = false
