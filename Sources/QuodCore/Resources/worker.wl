@@ -31,7 +31,27 @@ $blocked = {"Run", "RunProcess", "StartProcess", "KillProcess", "Import", "Impor
   "$ScriptCommandLine", "$CommandLine", "$Context", "$ContextPath", "Context", "Contexts",
   "Begin", "BeginPackage", "End", "EndPackage", "Unprotect", "Protect", "SetAttributes", "Attributes",
   "OwnValues", "DownValues", "UpValues", "SubValues", "FormatValues", "DefaultValues", "NValues",
-  "ClearAll", "Remove"};
+  "ClearAll", "Remove", "BinaryRead", "BinaryReadList", "BinarySerialize", "Find", "FindList", "Splice", "Encode", "FullDefinition",
+  "OpenTemporary", "InputStream", "OutputStream", "StringToStream", "SetStreamPosition", "WriteLine", "Streams", "$Input", "$Output",
+  "ToHeldExpression", "SemanticImport", "SemanticImportString", "SemanticInterpretation", "Input", "InputString", "ChoiceDialog",
+  "RawBoxes", "DynamicBox", "ButtonBox", "HTMLSave", "TeXSave", "ConvertToPostScript", "CopyToClipboard", "Hyperlink", "Speak", "SpokenString",
+  "AudioCapture", "AudioRecord", "CurrentImage", "CurrentScreenImage", "CurrentNotebookImage", "ImageCapture", "FindGeoLocation", "HostLookup",
+  "NetworkPacketCapture", "NetworkPacketRecording", "NetworkPacketTrace", "ForeignFunctionLoad", "CompilationTarget", "$CompilationTarget",
+  "SystemOptions", "SetSystemOptions", "SessionSubmit", "LocalEvaluate", "LocalObject", "LocalSymbol", "LocalCache", "InitializationValue",
+  "CloseKernels", "AbortKernels", "Kernels", "KernelEvaluate", "KernelExecute", "KernelObject", "DistributeDefinitions", "SetSharedVariable", "SetSharedFunction",
+  "FreeformEvaluate", "WolframAlpha", "Unset", "ClearAttributes", "GetEnvironment", "SendMessage", "Reinstall", "Uninstall", "InstallService",
+  "ProcessObject", "ProcessConnection", "ProcessDirectory", "ProcessEnvironment", "ProcessInformation", "ProcessStatus", "Processes", "SystemProcesses",
+  "$Pre", "$Post", "$PreRead", "$PrePrint", "$Epilog", "$NewMessage", "$NewSymbol", "$SyntaxHandler", "$InitializationContexts"};
+
+(* The same by families, since each version adds to them: whatever is named for files, folders, connections, services, other kernels or templates. *)
+$blockedFamilies = RegularExpression["\\$?(Cloud|Socket|Service|Resource|Remote|Device|URL|HTTP|Channel|LLM|Chat|Mail|Blockchain|External|Compiler|Link|" <>
+  "Import(?!ance)|FrontEnd|Persisten|Parallel|Task|Dialog|RawMemory|Web|SystemCredential|SystemOpen|SystemInstall|SystemGet|SystemDialog).*|" <>
+  ".*(File|Notebook|Paclet|Database|Databin|Directory|Template|Library|FunctionCompile|CompiledComponent|ScheduledTask|AsynchronousTask|Archive|StreamMethod).*|" <>
+  ".*(URL|Dialog|Session|Submit)"];
+$notBlocked = {"LinkRankCentrality", "Parallelogram", "Parallelepiped", "ParallelAxisPlot", "WeberE"};
+
+blockedNames[names_List] := Union[Intersection[names, $blocked],
+  Complement[Select[names, StringMatchQ[#, $blockedFamilies] && NameQ["System`" <> #] &], $notBlocked]];
 
 symbolNames[held_] := DeleteDuplicates @ Cases[held, s_Symbol :> SymbolName[Unevaluated[s]], {0, Infinity}, Heads -> True];
 
@@ -73,7 +93,7 @@ run[code_String, assumptions_List: {}, limitOverride_: Automatic] := Module[{con
         <|"ok" -> False, "error" -> parseError[code], "messages" -> {}|>,
       badAssump =!= None || MemberQ[heldAssumps, $Failed],
         <|"ok" -> False, "error" -> "An assumption does not parse as Wolfram Language: " <> clip[ToString[If[badAssump =!= None, badAssump, ""]], 120], "messages" -> {}|>,
-      (bad = Intersection[DeleteDuplicates@Join[symbolNames[held], Flatten[symbolNames /@ heldAssumps]], $blocked]) =!= {},
+      (bad = blockedNames[DeleteDuplicates@Join[symbolNames[held], Flatten[symbolNames /@ heldAssumps]]]) =!= {},
         <|"ok" -> False, "error" -> "Not allowed on this host: " <> StringRiffle[bad, ", "] <>
           ". Only computation runs here: no files, processes or network.", "messages" -> {}|>,
       (badCtx = DeleteDuplicates@Join[forbiddenContexts[held, context], Flatten[forbiddenContexts[#, context] & /@ heldAssumps]]) =!= {},

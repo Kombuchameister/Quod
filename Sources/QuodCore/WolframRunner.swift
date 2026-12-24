@@ -125,6 +125,7 @@ public struct WolframRunner: Sendable {
         environment["QUOD_WOLFRAM_RES"] = work + "/res.json"
         environment["QUOD_WOLFRAM_TIME_LIMIT"] = String(timeLimit)
         environment["QUOD_WOLFRAM_MEMORY_LIMIT"] = "2000000000"
+        environment["TMPDIR"] = work
         let output = try await Subprocess.run(Subprocess.sandbox, [
             "-f", try Self.resource("sandbox.sb").path, "-D", "HOME=" + NSHomeDirectory(),
             "-D", "HOST=" + worker.deletingLastPathComponent().path, "-D", "WORK_DIR=" + work,
@@ -517,6 +518,7 @@ public actor WarmWolframPool {
         env["QUOD_WOLFRAM_DAEMON"] = "1"
         env["QUOD_WOLFRAM_TIME_LIMIT"] = "90"
         env["QUOD_WOLFRAM_MEMORY_LIMIT"] = "2000000000"
+        env["TMPDIR"] = work
         process.environment = env
         process.currentDirectoryURL = URL(fileURLWithPath: work)
         process.standardInput = stdinPipe

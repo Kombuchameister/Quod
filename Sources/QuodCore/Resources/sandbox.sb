@@ -1,11 +1,15 @@
 ;; The kernel's sandbox: it computes and reaches little else. HOME, HOST (the scripts' folder) and WORK_DIR come from WolframRunner.
-;; Wolfram's licence check reads and writes in many places under ~/Library, so the home folder can't be closed off whole:
-;; writes go only to ~/Library, and the folders that hold keys, mail, messages and documents can't be read at all.
+;; Tried with Wolfram 15.0 and Mathematica 13.2: neither starting nor the licence check has to write anywhere, and temporary files go to
+;; WORK_DIR. Pictures are drawn by Wolfram's front end, which the kernel talks to through files in /tmp/MathLink and through localhost.
 (version 1)
 (allow default)
-(deny file-write* (subpath (param "HOME")))
-(allow file-write* (subpath (string-append (param "HOME") "/Library")))
-(deny file-write* (subpath (string-append (param "HOME") "/Library/LaunchAgents")))
+(deny file-write*)
+(allow file-write*
+  (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper")
+  (subpath "/private/tmp/MathLink")
+  (subpath (string-append (param "HOME") "/Library/WolframEngine/Paclets/Temporary"))
+  (subpath (string-append (param "HOME") "/Library/Mathematica/Paclets/Temporary"))
+  (subpath (string-append (param "HOME") "/Library/Wolfram/Paclets/Temporary")))
 (deny file-read* file-write*
   (subpath (string-append (param "HOME") "/.ssh"))
   (subpath (string-append (param "HOME") "/.gnupg"))
@@ -34,7 +38,7 @@
 (deny file-write* (subpath (param "HOST")))
 ;; Per-request working directory for req.json / res.json.
 (allow file-read* file-write* (subpath (param "WORK_DIR")))
-;; No network access beyond localhost MathLink between wolframscript and WolframKernel.
+;; No network access beyond this Mac. The kernel and its front end talk through localhost, so other programs that listen there can be reached too.
 (deny network-outbound (remote ip "*:*"))
 (allow network-outbound (remote ip "localhost:*"))
 (deny network-inbound (local ip "*:*"))
