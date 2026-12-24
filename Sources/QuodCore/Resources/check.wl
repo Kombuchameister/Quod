@@ -111,7 +111,7 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
    matPredMap, matPredRules, matPredBack, quodMatProp, ncProd, matHeads, opHeads, ncHeads, matrixHeadsAll,
    isMatOrOpAssumQ, checkMatAssumClash, extractMatSpecs, checkNonCommutative, checkMatrix,
    inert, areaOf, sumOf, productOf, apart, atPoint, sizeOf, tex, text, checkOne, shownDef, results, solveFor, decide, asWritten, shownText, bind, worded,
-   dimsNamed, madeSizes = {}, avgOf, avgHeads, avgParts, moreAssum = {}, laws, lawSaid, plainSteps, arranged, byLaws, byLaws1, alone, endAt, lettersOf, sumParts, lostParts, leftOut, unmade, sized, bySize, differing, byOrder, alone1, freedOf, scaled, factorOf, outcomesOf, asOutcomes, worldOf, byWorld, asWorld, asWorld1, inPlace, lawRange, applied, mapped, patient, patientHeads, partwise,
+   dimsNamed, madeSizes = {}, avgOf, avgHeads, avgParts, moreAssum = {}, laws, lawSaid, haarNames, plainSteps, arranged, byLaws, byLaws1, alone, endAt, lettersOf, sumParts, lostParts, leftOut, unmade, sized, bySize, differing, byOrder, alone1, unsupportedOf, freedOf, scaled, factorOf, outcomesOf, asOutcomes, worldOf, byWorld, asWorld, asWorld1, inPlace, lawRange, applied, mapped, patient, patientHeads, partwise,
    rateOf, rateTable = <||>, matrixNames = {}, laterNames = {}, trackMatrices, realNamed, ofRandom, isEvent, densities = {}, checkDensity, givenThat,
    a, app, arg, at, attempt, branch, choice, e, entry, f, flipped, group, i, inner, j, k, ka, kb, l, label, m, n, nxt, one, op, outcome, p, part, q, r, s, s1, seed, shape, step, t, term, trial, u, v, value, w, x},
   If[fields, With[{answer = Quiet@quodFields[defsIn, givenIn, stepsIn, timeShare]}, If[StringQ[answer], Return[answer, Module]]]];
@@ -161,12 +161,24 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
   laws = Join @@ Cases[given, HoldPattern[Distributed[x_, law_]] :> ({#, Hold[law] //. List @@ defs, Hold[law]} & /@ If[MemberQ[{Alternatives, List}, Head[Unevaluated[x]]], {x}, {{x}}])];
   laws = Join @@ Replace[laws, {names_List, l__} :> ({#, l, names} & /@ Flatten[names //. Verbatim[Alternatives][a__] :> {a}]), {1}];
   lawSaid = Cases[given, HoldPattern[Distributed[x_, law_]] :> HoldForm[Distributed[x, law]]];
+  (* A random unitary with E[f[U]] == E[f[U . V]] for every f and every unitary V has the Haar distribution, whatever the paper calls it.
+     Averages over it are worked out exactly in checkMatrix, so that nothing more has to be known of it. *)
+  haarNames = Module[{parts = Flatten[{List @@ ((Hold /@ given) /. HoldPattern[Hold[And[p__]]] :> Hold[p])}], unitary, asRandom, same},
+    parts = Flatten[Function[h, List @@ (Hold /@ h)] /@ Flatten[parts]];
+    unitary = Cases[parts, Hold[quodMatProp["unitary", x_]] | Hold[UnitaryMatrixQ[x_]] :> x, {1}];
+    asRandom = Join[laws[[All, 1]], Join @@ Cases[parts, Hold[RandomQuantity[x__]] :> {x}, {1}]];
+    same = Cases[parts, Hold[Expectation[f_[u_]] == Expectation[f_[Dot[x_, y_]]]] | Hold[Expectation[f_[Dot[x_, y_]]] == Expectation[f_[u_]]] /; Head[f] === symHead && ! NameQ["System`" <> ToString[f]] && MatchQ[Sort[{x, y}], Sort[{u, v_}] /; MemberQ[unitary, v] && ! MemberQ[asRandom, v] && FreeQ[{defs, steps}, v]] &&
+      MemberQ[unitary, u] && MemberQ[asRandom, u] && FreeQ[{defs, steps}, f] :> {u, f}, {1}];
+    given = Select[given, Function[Null, FreeQ[Hold[#], Expectation] || ! MatchQ[Hold[#], Hold[Expectation[f_[_]] == Expectation[f_[_]]] /; MemberQ[same[[All, 2]], f]], HoldAll]];
+    DeleteDuplicates@Join[same[[All, 1]], Cases[laws, {x_, Hold[law_], __} /; MemberQ[unitary, x] && (Head[Unevaluated[law]] === CircularUnitaryMatrixDistribution || ! FreeQ[Hold[law], t_String /; StringContainsQ[t, "haar", IgnoreCase -> True]]) :> x]]];
+  laws = DeleteCases[laws, {x_, __} /; MemberQ[haarNames, x]];
   given = DeleteCases[given, _Distributed];
   (* E[x] with a named distribution of numbers is worked out by Wolfram. *)
   laws = Function[{x, full, law, together}, {x, law, together,
     MatchQ[full, Hold[h_[___]] /; Head[h] === symHead && NameQ["System`" <> ToString[h]] && StringEndsQ[ToString[h], "Distribution"] &&
       ! StringContainsQ[ToString[h], "Multi" | "Matrix" | "Wishart" | "Dirichlet" | "Copula" | "Product"]] &&
       Length[together] == 1 && FreeQ[given, HoldPattern[Element[x | Verbatim[Alternatives][___, x, ___] | {___, x, ___}, _Matrices | _Vectors]]]}] @@@ laws;
+  Do[given = Join[given, With[{x = one}, Hold[RandomQuantity[x]]]], {one, haarNames}];
   Do[given = Join[given, With[{x = one[[1]]}, Hold[RandomQuantity[x]]],
       If[one[[4]], With[{x = one[[1]]}, Replace[one[[2]], Hold[l_] :> Hold[lawRange[x, DistributionDomain[l]], DistributionParameterAssumptions[l]]]], Hold[]]], {one, laws}];
   lawRange[x_, Interval[{a_, b_}]] := And[Element[x, Reals], a === -Infinity || x >= a, b === Infinity || x <= b];
@@ -174,6 +186,8 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
   (* An average over randomness is written Expectation[x], with one argument. It stays inert under a head of the checker's own, which
      knows only that averages are linear, that independent quantities average separately, and what the assumptions say of them. *)
   {defs, given, steps} = {defs, given, steps} //. HoldPattern[Expectation[e_]] :> avgOf[e];
+  (* O[x^3], O[1/n] and O[x - 1] as Wolfram writes them. *)
+  {defs, given, steps} = {defs, given, steps} /. {HoldPattern[O[x_^k_Integer?Positive]] :> O[x]^k, HoldPattern[O[x_^k_Integer?Negative]] :> With[{m = -k}, O[x, Infinity]^m /; True], HoldPattern[O[x_ + c_?NumericQ]] :> With[{m = -c}, O[x, m] /; True]};
   (* A probability is the average of 1 where the event happens and 0 elsewhere. A variance or covariance is an average too, unless it is
      asked of a named distribution or a list of data. *)
   isEvent = Function[b, MemberQ[{Equal, Unequal, Less, LessEqual, Greater, GreaterEqual, Inequality, And, Or, Not, Element, NotElement, Xor, Implies}, Head[Unevaluated[b]]], HoldAll];
@@ -993,7 +1007,7 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
      diagnoseMat, probeMissing, trialCount, sizesLabel, badInfo = None,
      allDimKeys, hasRect = False, symCheck, lhsRaw, rhsRaw, rhsNorm, lhsNorm, trDiff,
      scalarVars, scalarOKQ, drawScalar, allReal = False, pieces, runAll,
-     dimClasses, dimBase = {}, dimTable, linkedSizes, satisfied, holdsAt, sameValue, unread, drawFixed, spaceOf, adjust,
+     dimClasses, dimBase = {}, dimTable, linkedSizes, satisfied, holdsAt, sameValue, unread, drawFixed, spaceOf, haarDegree, haarGroup, haarValues, adjust,
      hasAvg = ! FreeQ[full, avgOf], random = {}, apartBy = {}, findRandom, noRandom = False, scalarLike, spread, settle, settled, meanOf, meanRules,
      separate, avgProof, avgModel, averaged, randomIn, pinned = {}, flat = False, possible,
      p, s, v, e, arg, i, j, k, n},
@@ -1482,6 +1496,7 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
        drawn from lists of their own and everything else from the same one, so that nothing is independent that isn't said to be. *)
     drawTrialValues[dMap_Association, trialIdx_, options___] := Module[{base = drawFixed[dMap, trialIdx, options], moving, model, outcomes, kinds, weights, drawn, values, vals, tries, one},
       If[! hasAvg || random === {}, Return[base, Module]];
+      If[IntersectingQ[random, haarNames], Return[haarValues[base], Module]];
       model = avgModel[];
       If[model === None, Return[$Failed, Module]];
       moving = Select[random, MemberQ[base[[All, 1]], #] &];
@@ -1500,6 +1515,39 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
       pinned = {};
       Do[vals = adjust[vals, part], {2}, {part, Cases[avgParts, HoldPattern[Equal[_, _]], {0, Infinity}]}];
       vals];
+    (* The Haar average of a polynomial in the entries of U and of their conjugates is that over a finite group of unitaries: the products
+       of shifts and phases where each has degree 1, and the Clifford group for sizes 2 and 3 up to degree 2. The factors 1, I, -1 and -I
+       make what has more of the one than of the other average to zero, as it should. *)
+    haarDegree[e_, u_] := Which[
+      e === u, {1, 0}, FreeQ[e, u], {0, 0},
+      MatchQ[e, _ConjugateTranspose | _Conjugate | Inverse[u]], Reverse[haarDegree[First[e], u]],
+      MatchQ[e, _Transpose | _Tr], haarDegree[First[e], u],
+      MatchQ[e, _Plus], MapThread[Max, haarDegree[#, u] & /@ List @@ e],
+      MatchQ[e, _Dot | _Times | _KroneckerProduct], Total[haarDegree[#, u] & /@ List @@ e],
+      MatchQ[e, Power[_Abs, _Integer?(EvenQ[#] && # > 0 &)]], With[{both = Total[haarDegree[First[First[e]], u]]}, Last[e]/2 {both, both}],
+      MatchQ[e, (Power | MatrixPower)[_, _Integer?Positive]], Last[e] haarDegree[First[e], u],
+      True, {Infinity, Infinity}];
+    haarGroup[d_, degree_] := haarGroup[d, degree] = Module[{shift = RotateRight[IdentityMatrix[d]], phase = DiagonalMatrix[Exp[2. Pi I Range[0, d - 1]/d]], gens, plain, all, new, key},
+      If[degree > 2 || degree == 2 && d > 3, Return[None, Module]];
+      If[degree <= 1, all = Flatten[Table[MatrixPower[shift, a] . MatrixPower[phase, b], {a, 0, d - 1}, {b, 0, d - 1}], 1],
+        (* Two unitaries that differ by a phase count as one. *)
+        key[m_] := With[{first = SelectFirst[Flatten[m], Abs[#] > 10^-6 &]}, Round[m Abs[first]/first, 10^-5] /. x_?NumericQ :> Round[1000 x]];
+        gens = {Table[Exp[2. Pi I j k/d], {j, 0, d - 1}, {k, 0, d - 1}]/Sqrt[N[d]], DiagonalMatrix[If[d == 2, {1., I}, Table[Exp[2. Pi I j (j - 1)/2/d], {j, 0, d - 1}]]], N[shift], phase};
+        all = {N[IdentityMatrix[d]]}; new = all;
+        While[new =!= {} && Length[all] < 400,
+          plain = DeleteDuplicatesBy[Join @@ Table[m . g, {m, new}, {g, gens}], key];
+          new = Select[plain, Function[m, ! MemberQ[key /@ all, key[m]]]]; all = Join[all, new]];
+        If[Length[all] =!= If[d == 2, 24, 216], Return[None, Module]]];
+      Join @@ Table[w m, {m, all}, {w, {1, I, -1, -I}}]];
+    haarValues[base_] := Module[{moving = Select[random, MemberQ[base[[All, 1]], #] &], u, bodies, degree, group, turn, d},
+      If[Length[moving] != 1 || ! MemberQ[haarNames, First[moving]], Return[$Failed, Module]];
+      u = First[moving]; d = Length[u /. base];
+      bodies = Cases[{List @@ full, avgParts}, avgOf[x_] :> x, {0, Infinity}];
+      If[! FreeQ[bodies, avgOf] || d < 2, Return[$Failed, Module]];
+      degree = Max[0, haarDegree[#, u] & /@ bodies];
+      group = haarGroup[d, degree];
+      If[group === None, Return[$Failed, Module]];
+      Join[{u -> First[group], spaceOf -> {ConstantArray[1./Length[group], Length[group]], Table[{u -> (u /. base) . m}, {m, group}]}}, DeleteCases[base, u -> _]]];
     (* Which list each random quantity is drawn from (0: one that all the others may bear on), how many lists, and outcomes in each.
        "whole" is False where the entries say more than such lists can show, so that agreement proves too little. *)
     avgModel[] := Module[{used, entries, covers, main, others, place, count, colour = <||>, x},
@@ -1825,6 +1873,7 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
               If[Length[ns] == 1, ToString[ns[[1]]] <> "×" <> ToString[ns[[1]]],
                 ToString[First[ns]] <> "×" <> ToString[First[ns]] <> "–" <> ToString[Last[ns]] <> "×" <> ToString[Last[ns]]]],
           True, "mixed rectangular"];
+        If[hasAvg && IntersectingQ[random, haarNames], Return[averaged[If[ok > 0, plainAnswer["NUMERIC_OK", <|"points" -> ok, "domainKind" -> "unitaries", "sizes" -> sizesLabel, "only" -> ""|>], plainAnswer["INCONCLUSIVE", <||>]]], Module]];
         If[hasAvg, Return[averaged[If[ok > 0 && avgModel[] =!= None && avgModel[][[3]],
           plainAnswer["NUMERIC_OK", <|"points" -> ok, "domainKind" -> "averages", "sizes" -> sizesLabel, "only" -> ""|>], plainAnswer["INCONCLUSIVE", <||>]]], Module]];
         Return[If[ok > 0, plainAnswer["NUMERIC_OK", <|"points" -> ok, "domainKind" -> "matrices", "sizes" -> sizesLabel, "only" -> ""|>],
@@ -2888,14 +2937,15 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
   (* Averages of averages, and of the members of a sample. *)
   outcomesOf[plain_] := If[! MatchQ[plain, {Hold[_, _], None} | {Hold[_, _], None, Hold[]}] || circular || lostParts =!= {} || laws =!= {} || densities =!= {}, None, Module[{full, random, facts},
     full = Nest[# /. rules &, exact[plain[[1]]], Length[rules]];
-    random = DeleteDuplicates[If[MatchQ[#, _Symbol[_]], Head[#], #] & /@ Join[Flatten@Cases[avgParts, RandomQuantity[x__] :> {x}, {0, Infinity}], Flatten@Cases[avgParts, Independent[x__] :> {x}, {0, Infinity}]]];
+    random = DeleteDuplicates[If[Length[#] == 1 && Head[Head[#]] === symHead, Head[#], #] & /@ Join[Flatten@Cases[avgParts, RandomQuantity[x__] :> {x}, {0, Infinity}], Flatten@Cases[avgParts, Independent[x__] :> {x}, {0, Infinity}]]];
     If[FreeQ[full, avgOf] || FreeQ[full, Conditioned] && NoneTrue[random, ! FreeQ[full, #[_]] &], Return[None, Module]];
     facts = Nest[# /. rules &, exact[given], Length[rules]];
     Quiet@within[quodOutcomes[full, Table[Extract[facts, {i}, Hold], {i, Length[facts]}], random, avgOf, 6], 7, None]]];
   asOutcomes[seen_] := With[{names = tex /@ seen["sample"], shown = Function[x, StringReplace[text[N[x]], RegularExpression["(\\d)\\.(?!\\d)"] -> "$1"]]}, Which[
     KeyExistsQ[seen, "differs"] && seen["unread"] =!= {}, <|"tag" -> "UNREAD_ASSUMPTIONS", "unreadTeX" -> tex /@ Take[HoldForm @@@ seen["unread"], UpTo[2]]|>,
     KeyExistsQ[seen, "differs"], <|"tag" -> "COUNTEREXAMPLE", "at" -> "", "leftValue" -> shown[seen["differs"][[1]]], "rightValue" -> shown[seen["differs"][[2]]]|>,
-    names =!= {} && seen["apart"] === {}, <|"tag" -> "SAMPLE", "namesTeX" -> names, "points" -> seen["agrees"]|>,
+    (* That they all follow one distribution is never said by being independent. *)
+    names =!= {}, <|"tag" -> "SAMPLE", "namesTeX" -> names, "apart" -> (seen["apart"] =!= {}), "points" -> seen["agrees"]|>,
     True, <|"tag" -> "NUMERIC_OK", "points" -> seen["agrees"], "only" -> "", "domainKind" -> "averages"|>]];
   byWorld[plain_] := ! FreeQ[plain, MaxValue | MinValue | ArgMax | ArgMin] || With[{full = Nest[# /. rules &, exact[plain[[1]]], Length[rules]], shaped = DeleteDuplicates@Flatten@Cases[matAssumParts, HoldPattern[Element[x_, _Matrices | _Vectors]] :> If[MemberQ[{Alternatives, List}, Head[x]], List @@ x, {x}], {0, Infinity}]},
     (shaped === {} && ! FreeQ[full, Dot] || shaped =!= {} && ! FreeQ[full, Alternatives @@ shaped]) && (! FreeQ[full, _Sum | _Limit | _Grad | _D] || Length[full] == 1 && ! FreeQ[full, applied | Thread])];
@@ -2970,6 +3020,12 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
       ratio = Catch[factorOf[number, plain, put, got], _];
       If[NumericQ[ratio], got = Join[got, <|"tag" -> "COUNTEREXAMPLE", "relation" -> "ratio", "factor" -> text[ratio], "factorTeX" -> tex[ratio], "always" -> True, "namesTeX" -> {}, "withTeX" -> {}|>]]];
     KeyDrop[got, "pair"]];
+  (* Which kind of step this is that there is no method for here, or nothing. *)
+  unsupportedOf[plain_] := With[{kind = Catch[Scan[If[! FreeQ[plain, First[#]], Throw[Last[#], "kind"]] &, {
+      O | SeriesData -> "a series with a remainder", MaxValue | MinValue | ArgMax | ArgMin | Maximize | Minimize -> "a greatest or least value", DSolve | DSolveValue -> "the solutions of a differential equation",
+      Conditioned -> "a conditional average or probability", avgHeads | avgOf | Distributed -> "an average", Limit -> "a limit", Grad | Div | Curl | Laplacian -> "a derivative by a vector or a matrix",
+      Norm | Dot | Tr | Det | Inverse | MatrixExp | MatrixPower | KroneckerProduct | PauliMatrix -> "matrices or vectors"}]; None, "kind"]},
+    If[kind === None, "", "This step has " <> kind <> " in it of a form that Quod does not support with Wolfram. Nothing was shown either way."]];
   alone1[number_, plain_, put_] := Module[{got, early, seen = Null, stop, from = AbsoluteTime[]},
     leftOut = quodLeftOut[Nest[# /. rules &, plain, Length[rules]]];
     If[leftOut =!= {}, Return[With[{said = shownText[First[leftOut]]}, Join[unmade["ERROR", plain, from], <|"ignoredTeX" -> tex[HoldForm @@ First[leftOut]],
@@ -2991,11 +3047,14 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
       If[AssociationQ[early], Return[Join[If[AssociationQ[got], got, unmade["TIMEOUT", plain, from]], If[KeyExistsQ[early, "differs"], differing[early],
         <|"tag" -> "NUMERIC_OK", "points" -> early["agrees"], "only" -> early["only"], "domainKind" -> "sizes",
           "sizesTeX" -> (StringRiffle[Function[one, tex[HoldForm[a == b] /. {a -> First[one], b -> Last[one]}]] /@ #, ", "] & /@ early["sizes"])|>]], Module]]];
+    (* Where several places share a greatest value, Wolfram names one of them and the paper may name another. *)
+    If[! AssociationQ[seen] && ! FreeQ[plain, ArgMax | ArgMin] && AssociationQ[got] && MemberQ[{"COUNTEREXAMPLE", "FALSE", "FAILS_AT", "CONDITIONAL", "NOT_FOR_ALL"}, got["tag"]],
+      Return[Join[unmade["ERROR", plain, from], <|"reason" -> "Quod could not tell whether the greatest or least value is taken at one place only, and Wolfram may name another place than the paper."|>], Module]];
     If[MemberQ[{"INCONCLUSIVE", "TIMEOUT", "NOTHING_RANDOM"}, If[AssociationQ[got], got["tag"], "TIMEOUT"]], With[{few = outcomesOf[plain]},
       If[AssociationQ[few], Return[Join[If[AssociationQ[got], got, unmade["TIMEOUT", plain, from]], asOutcomes[few]], Module]]]];
     If[MemberQ[{"INCONCLUSIVE", "TIMEOUT", "UNSOLVED"}, If[AssociationQ[got], got["tag"], "TIMEOUT"]], If[seen === Null, seen = worldOf[plain]];
       If[AssociationQ[seen], Return[Join[If[AssociationQ[got], got, unmade["TIMEOUT", plain, from]], asWorld[seen]], Module]]];
-    If[AssociationQ[got] && KeyExistsQ[got, "tag"], got,
+    If[AssociationQ[got] && KeyExistsQ[got, "tag"], If[got["tag"] === "INCONCLUSIVE" && Lookup[got, "at", ""] === "", Join[got, <|"reason" -> unsupportedOf[plain]|>], got],
       unmade[If[got === "late", "TIMEOUT", "INCONCLUSIVE"], plain, from]]];
   results = MapThread[alone, {Range[Length[steps]], arranged[plainSteps], arranged[steps]}];
   results = MapAt[Join[#, <|
@@ -3386,10 +3445,10 @@ quodSmall[sidesIn_Hold, factsIn_List, seconds_] := Module[
 quodWorlds[sidesIn_Hold, factsIn_List, seconds_] := Module[
   {symHead, dummy, letters, called, facts, objects = {}, sizes, scalars, names, keyOf, value, put, sides, bound, shapeOf, ofSizes, tuples, styles, style, draw, number, matrix, vector, is, about, joint,
    truth, allTrue, wDot, wPlus, wTimes, wPower, wOf, wTurn, wNorm, wRaise, raised, wSum, wLimit, wSlope, sumOver, limitOf, slopeOf, isTerm, isColumn, guessed = {}, extent, heads, endless, peaks, places, term, best, sized, chains, inner, ends, ordered, rowOf, plainOf, numbers, evaluate, relation, basis, repair, satisfy, unsettled = 0, settled, slopes, agree = 0, used = {}, bad = None, layout = False, stopAt = AbsoluteTime[] + seconds,
-   round, near, flat, size, drawn, unread, l, r, got, try, order, linked, kinds, place, fact, name, kind, o, p, x, y, a, b, c, d, e, f, g, h, i, j, k, m, n, q, s, t, u, v, w, z},
+   round, near, flat, unsaid, fields, plainly = False, runAll, size, drawn, unread, l, r, got, try, order, linked, kinds, place, fact, name, kind, o, p, x, y, a, b, c, d, e, f, g, h, i, j, k, m, n, q, s, t, u, v, w, z},
   symHead = Head[Unevaluated[dummy]];
-  letters[z_] := DeleteDuplicates@Cases[z, s_ /; Head[Unevaluated[s]] === symHead && ! NumericQ[s] && ! NameQ["System`" <> ToString[Unevaluated[s]]], {0, Infinity}, Heads -> True];
-  called = Function[c, With[{h = Head[Unevaluated[c]]}, Head[h] === symHead && ! NameQ["System`" <> ToString[h]] || ! AtomQ[h]], HoldAll];
+  letters[z_] := DeleteDuplicates@Cases[z, s_ /; Head[Unevaluated[s]] === symHead && Unevaluated[s] =!= quodHas && ! NumericQ[s] && ! NameQ["System`" <> ToString[Unevaluated[s]]], {0, Infinity}, Heads -> True];
+  called = Function[c, With[{h = Head[Unevaluated[c]]}, h =!= quodHas && Head[h] === symHead && ! NameQ["System`" <> ToString[h]] || ! AtomQ[h]], HoldAll];
   (* Whether an expression is the name, a number times it, or a sum with it in it; and whether it is a column made of some of these names. *)
   isTerm[Hold[x_], name_] := Unevaluated[x] === name || MatchQ[Hold[x], Hold[HoldPattern[Times[___, y_, ___]]] | Hold[HoldPattern[Plus[___, y_, ___]]] /; Hold[y] === Hold[name]];
   isColumn[Hold[x_], some_] := Which[
@@ -3405,6 +3464,8 @@ quodWorlds[sidesIn_Hold, factsIn_List, seconds_] := Module[
       Cases[facts, Hold[Element[x_, Vectors[{n_} | n_, field_: Complexes]]] :> {x, "vector", Hold[n], field}],
       Cases[facts, Hold[Element[x_, Matrices[{a_, b_}, field_: Complexes, ___]]] :> {x, "matrix", Hold[a, b], field}]];
     shapeOf = DeleteDuplicatesBy[shapeOf, First];
+    (* Those of which nothing says whether the entries are real. A unitary or Hermitian matrix is complex. *)
+    fields = Complement[Join[Cases[facts, Hold[Element[x_, Vectors[_]]] :> x], Cases[facts, Hold[Element[x_, Matrices[_]]] :> x]], Cases[facts, Hold[quodHas["unitary" | "hermitian" | "antihermitian" | "normal", x_]] :> x]];
     If[! AllTrue[shapeOf[[All, 1]], Head[#] === symHead &], Throw[None, "quodWorlds"]];
     (* Without a word on what A and v are, A . v tells. What only ever comes last in a product, or stands in a sum with such, is tested as
        a vector: a relation linear in it holds for a matrix as soon as it holds for every column. All get one size. *)
@@ -3421,7 +3482,7 @@ quodWorlds[sidesIn_Hold, factsIn_List, seconds_] := Module[
       If[inner =!= {} && ends =!= {} && Length[inner] + Length[ends] <= 8,
         sized = First[Cases[{sidesIn, facts}, HoldPattern[IdentityMatrix[n_]] /; Head[Unevaluated[n]] === symHead :> n, {0, Infinity}], extent];
         guessed = With[{n = sized, field = If[ordered, Reals, Complexes]}, Join[{#, "matrix", Hold[n, n], field} & /@ inner, {#, "vector", Hold[n], field} & /@ ends]];
-        shapeOf = guessed]];
+        shapeOf = guessed; fields = Complement[shapeOf[[All, 1]], Cases[facts, Hold[quodHas["unitary" | "hermitian" | "antihermitian" | "normal", x_]] :> x]]]];
     sizes = letters[shapeOf[[All, 3]]];
     bound = DeleteDuplicates[Join @@ Join[
       Cases[{sidesIn, facts}, (Sum | Product | Table)[_, ranges__] :> Cases[Hold[ranges], {v_, __} :> v, {1}], {0, Infinity}],
@@ -3490,10 +3551,10 @@ quodWorlds[sidesIn_Hold, factsIn_List, seconds_] := Module[
       Do[next = term[from + place]; If[! numbers[next] || AbsoluteTime[] > stopAt, Break[]];
         total = wPlus[total, next];
         If[Max[Abs[flat[next]]] > 10^8, Break[]];
-        If[Max[Abs[flat[next]]] <= 10^-18 Max[1, Abs[flat[total]]], If[++small >= 6, Return[total, Module]], small = 0], {place, 900}];
+        If[Max[Abs[flat[next]]] <= 10^-18 Max[1, Abs[flat[total]]], small++; If[small >= 6 && place >= 40, Return[total, Module]], small = 0], {place, 900}];
       Throw["unsettled", "quodWorldsOne"]];
     wLimit = Function[Null, limitOf[Hold[##]], HoldAll];
-    limitOf[Hold[body_, v_, to_]] := If[to =!= Infinity, Throw[None, "quodWorlds"], settled[Function[v, body], {60, 120, 240, 480}]];
+    limitOf[Hold[body_, v_, to_]] := If[to =!= Infinity, Throw[None, "quodWorlds"], settled[Function[v, body], {60, 121, 243, 488}]];
     (* The derivative of the body by the object with this number, entry by entry. *)
     wSlope = Function[Null, slopeOf @@ (Hold /@ Hold[##]), HoldAll];
     slopeOf[Hold[body_], Hold[value[i_]]] := Module[{at = value[i], h = 10^-14, dims, rate},
@@ -3551,7 +3612,7 @@ quodWorlds[sidesIn_Hold, factsIn_List, seconds_] := Module[
     about[i_] := Select[facts, #[[3]] === {objects[[i, 1]]} &];
 
     (* The kinds of numbers, vectors and matrices. *)
-    number["real"] := RandomChoice[{1, -1}] RandomInteger[{5, 150}]/50; number["positive"] := RandomInteger[{5, 150}]/50; number["part"] := RandomInteger[{5, 90}]/100;
+    number["real"] := RandomChoice[{1, -1}] RandomInteger[{5, 150}]/50; number["positive"] := RandomInteger[{5, 150}]/50; number["part"] := RandomInteger[{5, 90}]/100; number["minus"] := -number["part"];
     number["negative"] := -number["positive"]; number["integer"] := RandomInteger[{1, 6}]; number["complex"] := number["real"] + I number["real"];
     number["phase"] := Exp[I number["real"]]; number["above"] := 1 + number["positive"];
     vector["any", n_, f_] := Table[number[f], {n}]; vector["positive", n_, _] := Table[number["positive"], {n}];
@@ -3567,16 +3628,17 @@ quodWorlds[sidesIn_Hold, factsIn_List, seconds_] := Module[
     matrix["projector", {a_, a_}, f_] := With[{v = vector["any", a, f]}, KroneckerProduct[v, Conjugate[v]]/(v . Conjugate[v])];
     matrix[_, _, _] := None;
     kinds["matrix"] = {"any", "rows", "positive", "small", "hermitian", "symmetric", "pd", "unitary", "diagonal", "diagonalpositive", "state", "columns", "antihermitian", "antisymmetric", "projector"};
-    kinds["vector"] = {"any", "positive", "unit", "parts"}; kinds["scalar"] = {"real", "part", "positive", "negative", "integer", "complex", "phase", "above"};
+    kinds["vector"] = {"any", "positive", "unit", "parts"}; kinds["scalar"] = {"real", "part", "positive", "negative", "minus", "integer", "complex", "phase", "above"};
     draw[i_, kind_] := Module[{o = objects[[i]], field, dims},
       field = If[o[[4]] === Reals, "real", "complex"];
       dims = Table[evaluate[Extract[put[o[[3]]], {k}, Hold]], {k, Length[o[[3]]]}];
       If[shapeOf === {}, Identity, N[#, 50] &][Switch[o[[2]], "scalar", number[kind], "vector", vector[kind, First[dims], field], _, matrix[kind, dims, field]]]];
     allTrue[some_] := AllTrue[some, truth[evaluate[#[[2]]]] =!= False &];
-    styles[i_, dims_] := styles[i, dims] = Module[{all = kinds[objects[[i, 2]]], mine = about[i], good},
+    styles[i_, dims_] := styles[i, dims, plainly];
+    styles[i_, dims_, plain_] := styles[i, dims, plain] = Module[{all = If[plain && MemberQ[unsaid, i] && objects[[i, 2]] === "scalar", {"positive", "above", "part", "integer"}, kinds[objects[[i, 2]]]], mine = about[i], good},
       good = Select[all, Function[kind, AnyTrue[Range[4], (value[i] = draw[i, kind]; value[i] =!= None && Quiet[FreeQ[value[i], None]] && allTrue[mine]) &]]];
       (* A number of which nothing is said is taken as real. *)
-      If[objects[[i, 2]] === "scalar" && ! AnyTrue[mine, ! FreeQ[First[#], Complexes] &] && IntersectingQ[good, {"real", "part", "positive", "negative", "integer", "above"}], good = DeleteCases[good, "complex" | "phase"]];
+      If[objects[[i, 2]] === "scalar" && ! AnyTrue[mine, ! FreeQ[First[#], Complexes] &] && IntersectingQ[good, {"real", "part", "positive", "negative", "minus", "integer", "above"}], good = DeleteCases[good, "complex" | "phase"]];
       If[MemberQ[places, objects[[i, 1]]], good = Intersection[good, {"integer"}]];
       If[good === {}, Throw[None, "quodWorlds"]]; good];
 
@@ -3625,17 +3687,20 @@ quodWorlds[sidesIn_Hold, factsIn_List, seconds_] := Module[
       Do[value[keyOf[sizes[[j]]]] = t[[j]], {j, Length[sizes]}]; AllTrue[ofSizes, truth[evaluate[#[[2]]]] =!= False &]]];
     tuples = Take[tuples, UpTo[If[Length[sizes] > 1, 3, 2]]];
     If[tuples === {}, Throw[None, "quodWorlds"]];
-    Do[If[AbsoluteTime[] > stopAt || bad =!= None || agree >= 8, Break[]];
+    (* An example in which a sum did not settle is not counted among the 30 that are tried. *)
+    runAll[] := Do[If[AbsoluteTime[] > stopAt || bad =!= None || agree >= 8 || round - unsettled > 30, Break[]];
       size = tuples[[Mod[round - 1, Length[tuples]] + 1]];
       Do[value[keyOf[sizes[[j]]]] = size[[j]], {j, Length[sizes]}];
       drawn = Do[
         Do[Module[{good = styles[i, size]}, 
             (* Where sums did not settle, smaller numbers are tried. *)
-            If[unsettled >= 2 && IntersectingQ[good, {"small", "rows", "columns", "part"}], good = Intersection[good, {"small", "rows", "columns", "part"}]];
+            If[unsettled >= 2 && IntersectingQ[good, {"small", "rows", "columns", "part", "minus"}], good = Intersection[good, {"small", "rows", "columns", "part", "minus"}]];
+            (* Both signs of every number, in all combinations of three, and not only where chance has it: Sqrt[g^2] is not g. *)
+            If[objects[[i, 2]] === "scalar" && try <= 6, good = With[{below = Intersection[good, {"negative", "minus"}]}, If[below =!= {} && BitAnd[BitShiftRight[agree, Mod[i, 3]], 1] == 1, below, Replace[Complement[good, below], {} -> good]]]];
             style = If[round <= Length[tuples] && try <= 4, First[good], RandomChoice[good]]];
           Do[value[i] = draw[i, style]; If[allTrue[about[i]], Break[]], {12}], {i, Length[objects] - Length[sizes]}];
         order = If[try <= 2, joint, RandomSample[joint]];
-        If[satisfy[], Return[True, Do]], {try, 12}];
+        If[satisfy[] && (! plainly || AllTrue[unsaid, objects[[#, 2]] =!= "scalar" || TrueQ[value[#] > 0] &]), Return[True, Do]], {try, 12}];
       If[drawn =!= True, Continue[]];
       got = Catch[TimeConstrained[evaluate /@ sides, Max[0.1, Min[5, stopAt - AbsoluteTime[]]], "late"], "quodWorldsOne"];
       If[got === "late", Break[]];
@@ -3645,14 +3710,22 @@ quodWorlds[sidesIn_Hold, factsIn_List, seconds_] := Module[
         got = truth[First[got]];
         Which[got === True, agree++; AppendTo[used, size], got === False, bad = {True, False}, True, Throw[None, "quodWorlds"]],
         {l, r} = plainOf /@ got;
-        If[! numbers[l] || ! numbers[r], Continue[]];
+        (* A greatest value that is infinite, or missing, in one of the examples is no agreement. *)
+        If[! numbers[l] || ! numbers[r], If[peaks, Throw[None, "quodWorlds"], Continue[]]];
         If[! ListQ[l] && l == 0, l = 0 r]; If[! ListQ[r] && r == 0, r = 0 l];
         Which[
           Dimensions[l] === Dimensions[r] && near[l, r], agree++; AppendTo[used, size],
           slopes && MatrixQ[l] && MatrixQ[r] && Dimensions[l] === Reverse[Dimensions[r]] && near[l, Transpose[r]], layout = True,
           Dimensions[l] =!= Dimensions[r], Throw[None, "quodWorlds"],
           True, bad = {l, r}]],
-      {round, 30}];
+      {round, 150}];
+    runAll[];
+    (* A paper that says nothing of a number or a matrix may mean a positive or a real one, so a difference has to show for those too. *)
+    unsaid = Select[Range[Length[objects] - Length[sizes]], If[objects[[#, 2]] === "scalar", about[#] === {}, MemberQ[fields, objects[[#, 1]]] && objects[[#, 4]] =!= Reals] &];
+    If[bad =!= None && unsaid =!= {},
+      plainly = True; bad = None; agree = 0; unsettled = 0; used = {};
+      Do[If[objects[[i, 2]] =!= "scalar", objects[[i, 4]] = Reals], {i, unsaid}];
+      runAll[]; If[bad === None, Throw[None, "quodWorlds"]]];
     Which[
       bad =!= None, <|"guessed" -> guessed, "differs" -> {Table[If[objects[[i, 1]] === extent, Nothing, objects[[i, 1]] -> value[i]], {i, Join[Range[Length[objects] - Length[sizes] + 1, Length[objects]], Range[Length[objects] - Length[sizes]]]}], First[bad], Last[bad]}, "unread" -> unread, "claim" -> Length[sides] == 1, "heads" -> heads|>,
       layout, <|"layout" -> True|>,

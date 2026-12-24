@@ -513,6 +513,10 @@ public enum Checker {
                 case "sizes":
                     let sizes = (answer["sizesTeX"]?.arrayValue ?? []).compactMap(\.text).map(tidy).filter { !$0.isEmpty }.map { "$\($0)$" }
                     (result.verdict, result.finding) = (.numeric, "Both sides were worked out for \(sizes.joined(separator: "; ")), with random values for the rest, and agreed in all \(points) tests. This was not proved for other sizes.\(only)")
+                case "unitaries":
+                    let random = (answer["randomTeX"]?.arrayValue ?? []).compactMap(\.text).map { "$\(tidy($0))$" }.joined(separator: ", ")
+                    (result.verdict, result.finding) = (.numeric, "The average over all unitaries \(random) was worked out exactly\(sizes.isEmpty ? "" : " for sizes \(sizes)"), with random values for the rest, "
+                        + "and the two sides agreed in all \(points) tests. This was not proved for other sizes.")
                 case "examples":
                     let sizes = (answer["sizesTeX"]?.arrayValue ?? []).compactMap(\.text).map(tidy).filter { !$0.isEmpty }.map { "$\($0)$" }
                     let left = answer["unsettled"]?.intValue ?? 0
@@ -528,7 +532,7 @@ public enum Checker {
         case "SAMPLE":
             let names = (answer["namesTeX"]?.arrayValue ?? []).compactMap(\.text).map { "$\(tidy($0))$" }.joined(separator: ", ")
             result.verdict = .conditional
-            result.finding = "Agrees in \(answer["points"]?.intValue ?? 1) random examples if the members of the sample \(names) are independent of each other and all follow one distribution, "
+            result.finding = "Agrees in \(answer["points"]?.intValue ?? 1) random examples if the members of the sample \(names) \(answer["apart"]?.boolValue == true ? "" : "are independent of each other and ")all follow one distribution, "
                 + "which the context does not state. This was not proved."
         case "CONDITIONAL", "HOLDS_IF":
             result.verdict = .conditional
@@ -612,7 +616,8 @@ public enum Checker {
         case "ONE_OF_SEVERAL":
             result.finding = "The equations allow more than one value for $\(result.readLeft)$, and this is only one of them. The context does not state which one is meant."
         default:
-            result.finding = "\(backendName) could neither prove this nor test it with numbers."
+            // The engines say so where the step is of a kind that they have no method for.
+            result.finding = text("reason").isEmpty ? "\(backendName) could neither prove this nor test it with numbers." : text("reason")
         }
         // Fields in n dimensions are checked for the first few n only.
         let sizes = (answer["dimensions"]?.arrayValue ?? []).compactMap(\.intValue).map(String.init)

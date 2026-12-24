@@ -13,6 +13,7 @@ let package = Package(
             .copy("Resources/sandbox_sympy.sb"),
             .copy("Resources/wl_to_sympy.py"),
             .copy("Resources/sympy_check.py"),
+            .copy("Resources/sympy_examples.py"),
             .copy("Resources/sympy_plot.py"),
             .copy("Resources/sympy_worker.py"),
         ]),
