@@ -33,9 +33,8 @@ public final class Paper: @unchecked Sendable {
     private var pagePictureCache: [String: Data] = [:]
     private var pagePictureOrder: [String] = []
     private let maxCachedPagePictures = 24
-    /// The pages as they are looked through, each worked out when it is first needed: with letters and digits only, and as words.
-    private var plainPages: [Int: String] = [:]
-    private var wordPages: [Int: [String]] = [:]
+    /// The pages as quotes are looked up in them, each worked out when it is first needed.
+    private var quotedPages: [Int: QuotedText] = [:]
     /// The words and numbers of each page, and on how many pages each stands.
     private var index: (pages: [Set<String>], spread: [String: Int])?
     private let textLock = NSLock()
@@ -193,61 +192,39 @@ public final class Paper: @unchecked Sendable {
     }
 
     /// The page, counted from 1, on which `quote` stands; `hint` is looked at first. Spacing, case, punctuation and line breaks
-    /// don't matter. A longer quote may have a few words read differently, as text around maths often is.
+    /// don't matter, and a longer quote may have a few words read differently, as text around maths often is. A place that has the
+    /// same words but another sign, number or a "not" is no such page.
     public func page(quoting quote: String, hint: Int?) -> Int? {
-        let wanted = Self.plain(quote)
-        guard wanted.count >= 4 else { return nil }
+        let wanted = QuotedText(quote)
+        guard wanted.plain.count >= 4 else { return nil }
         var order = Array(pages.indices)
         if let hint, order.contains(hint - 1) { order.removeAll { $0 == hint - 1 }; order.insert(hint - 1, at: 0) }
-        if let found = order.first(where: { plain(onPage: $0).contains(wanted) }) { return found + 1 }
-        let words = Self.words(quote)
-        guard words.count >= 5 else { return nil }
-        let target = Set(words)
-        return order.first { index in
-            let page = self.words(onPage: index)
-            return page.count >= words.count && Self.stands(target, in: page, within: words.count + 3)
-        }.map { $0 + 1 }
+        return (order.first { quoted(onPage: $0).states(wanted) } ?? order.first { quoted(onPage: $0).nearlyStates(wanted) }).map { $0 + 1 }
     }
 
     /// Whether some stretch of `length` words holds nearly all of `target`.
-    static func stands(_ target: Set<String>, in page: [String], within length: Int) -> Bool {
-        var counts: [String: Int] = [:]
+    static func stands(_ target: Set<String>, in page: [String], within length: Int) -> Bool { !spans(of: target, in: page, within: length).isEmpty }
+
+    /// Every stretch of `length` words that holds nearly all of `target`. Those that overlap come as one.
+    static func spans(of target: Set<String>, in page: [String], within length: Int) -> [Range<Int>] {
+        var counts: [String: Int] = [:], found: [Range<Int>] = []
         for (index, word) in page.enumerated() {
             if index >= length, let count = counts[page[index - length]] { counts[page[index - length]] = count > 1 ? count - 1 : nil }
             if target.contains(word) { counts[word, default: 0] += 1 }
-            if Double(counts.count) >= 0.85 * Double(target.count) { return true }
+            guard Double(counts.count) >= 0.85 * Double(target.count) else { continue }
+            let span = max(0, index + 1 - length)..<index + 1
+            if let last = found.last, last.upperBound > span.lowerBound { found[found.count - 1] = last.lowerBound..<span.upperBound } else { found.append(span) }
         }
-        return false
+        return found
     }
 
-    private func plain(onPage index: Int) -> String {
+    private func quoted(onPage index: Int) -> QuotedText {
         textLock.withLock {
-            if let kept = plainPages[index] { return kept }
-            let made = Self.plain(pages[index])
-            plainPages[index] = made
+            if let kept = quotedPages[index] { return kept }
+            let made = QuotedText(pages[index])
+            quotedPages[index] = made
             return made
         }
-    }
-
-    private func words(onPage index: Int) -> [String] {
-        textLock.withLock {
-            if let kept = wordPages[index] { return kept }
-            let made = Self.words(pages[index])
-            wordPages[index] = made
-            return made
-        }
-    }
-
-    /// Letters and digits only. Accents are left out: a PDF often stores the hats of a line of maths apart from their letters, in an
-    /// order of its own.
-    static func plain(_ text: String) -> String {
-        String(String.UnicodeScalarView(text.decomposedStringWithCompatibilityMapping.lowercased().unicodeScalars.filter {
-            CharacterSet.alphanumerics.contains($0) && !(0x02B0...0x036F).contains($0.value) && !(0x20D0...0x20FF).contains($0.value)
-        }))
-    }
-
-    static func words(_ text: String) -> [String] {
-        text.precomposedStringWithCompatibilityMapping.lowercased().split { !$0.isLetter }.map(String.init).filter { $0.count >= 3 }
     }
 
     /// The text to send, with page marks. A long document is cut to its opening and the pages around the selection, and says so.
