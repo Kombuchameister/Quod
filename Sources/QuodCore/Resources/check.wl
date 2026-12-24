@@ -110,7 +110,7 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
   {defs, defsAll, given, steps, partsOf, partsKnown = <||>, placedAt = None, subs, loose, running, atoms, named, isIndexed, indexedHeads, exact, isName, rules, eqRules, substitute, circular, assumParts, scalarAssumParts, matAssumParts, assum, scalarAssum, varsOf, symHead, dummy, domainNames, hidden = {}, stopAt, within, unknownQ, holdTogether, assumState, trusted, oneOf,
    matPredMap, matPredRules, matPredBack, quodMatProp, ncProd, matHeads, opHeads, ncHeads, matrixHeadsAll,
    isMatOrOpAssumQ, checkMatAssumClash, extractMatSpecs, checkNonCommutative, checkMatrix,
-   inert, areaOf, sumOf, productOf, apart, atPoint, sizeOf, tex, text, checkOne, shownDef, results, solveFor, decide, asWritten, shownText, bind, worded,
+   inert, areaOf, sumOf, productOf, endless, endless1, settled, apart, atPoint, sizeOf, tex, text, checkOne, shownDef, results, solveFor, decide, asWritten, shownText, bind, worded,
    dimsNamed, madeSizes = {}, avgOf, avgHeads, avgParts, moreAssum = {}, laws, lawSaid, haarNames, plainSteps, arranged, byLaws, byLaws1, alone, endAt, lettersOf, sumParts, lostParts, leftOut, unmade, sized, bySize, differing, byOrder, alone1, equationsIn, caseValues, tryCases, unsupportedOf, freedOf, scaled, factorOf, outcomesOf, asOutcomes, worldOf, byWorld, asWorld, asWorld1, inPlace, lawRange, applied, mapped, patient, patientHeads, partwise,
    rateOf, rateTable = <||>, matrixNames = {}, laterNames = {}, trackMatrices, realNamed, ofRandom, isEvent, densities = {}, checkDensity, givenThat,
    a, app, arg, at, attempt, branch, choice, e, entry, f, flipped, group, i, inner, j, k, ka, kb, l, label, m, n, nxt, one, op, outcome, p, part, q, r, s, s1, seed, shape, step, t, term, trial, u, v, value, w, x},
@@ -508,7 +508,7 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
   (* Their values, to 40 digits (20 over several variables). One that Wolfram warns about gives no number. *)
   atPoint[e_, rules_] := N[e /. rules /. {
       areaOf -> (Check[Quiet[NIntegrate[##, WorkingPrecision -> If[Length[{##}] == 2, 40, 20]], {NIntegrate::slwcon, NIntegrate::inumr}], Indeterminate] &),
-      sumOf -> (If[FreeQ[{##}, DirectedInfinity], Sum[##], Check[NSum[##, WorkingPrecision -> 40], Indeterminate]] &),
+      sumOf -> (If[FreeQ[{##}, DirectedInfinity], Sum[##], If[quodGrows[##], Indeterminate, Check[NSum[##, WorkingPrecision -> 40], Indeterminate]]] &),
       productOf -> (If[FreeQ[{##}, DirectedInfinity], Product[##], Check[NProduct[##, WorkingPrecision -> 40], Indeterminate]] &)}, 30];
   (* What a side is made of before its terms cancel, which is what numerical integrals and sums are off by a little of. *)
   sizeOf[e_List, rules_] := Max[sizeOf[#, rules] & /@ e];
@@ -3146,13 +3146,89 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
       If[AssociationQ[seen], Return[Join[If[AssociationQ[got], got, unmade["TIMEOUT", plain, from]], asWorld[seen]], Module]]];
     If[AssociationQ[got] && KeyExistsQ[got, "tag"], If[got["tag"] === "INCONCLUSIVE" && Lookup[got, "at", ""] === "", Join[got, <|"reason" -> unsupportedOf[plain]|>], got],
       unmade[If[got === "late", "TIMEOUT", "INCONCLUSIVE"], plain, from]]];
-  results = MapThread[alone, {Range[Length[steps]], arranged[plainSteps], arranged[steps]}];
+  (* Wolfram gives 1/(1 - x) for the sum of x^n whatever x is. So each endless sum of a step is asked for its convergence: "all" where it
+     has no value whatever the conditions allow, a condition where it has one only under that, "open" where values were seen for which
+     its terms do not become small. *)
+  endless1[HoldComplete[h_, body_, ranges_List], around_List] := Module[{lists = Hold[ranges][[1]], ends, term, vars, facts, raw, held, free, grows, tried = 0, at, draw},
+    ends = Select[lists, ! FreeQ[#, DirectedInfinity] &];
+    If[ends === {} || ! AllTrue[ends, Length[#] == 3 || Length[#] == 4 && NumericQ[Last[#]] &], Return[None, Module]];
+    vars = First /@ ends;
+    term = Quiet@within[body, 2, $Failed];
+    If[! FreeQ[term, $Failed | avgOf | Alternatives @@ matrixHeadsAll] || ! FreeQ[term, e_ /; unknownQ[e]] ||
+      ! FreeQ[term, Alternatives @@ Flatten@Cases[matAssumParts, HoldPattern[Element[m_, _Matrices | _Vectors]] :> If[MemberQ[{Alternatives, List}, Head[m]], List @@ m, m], {0, Infinity}]], Return[None, Module]];
+    facts = Join[Select[scalarAssumParts, IntersectingQ[varsOf[#], varsOf[term]] && FreeQ[#, e_ /; unknownQ[e]] &], Join @@ (If[MemberQ[vars, First[#]] || FreeQ[term, First[#]], {}, Last[#]] & /@ around)];
+    held = If[facts === {}, True, And @@ facts];
+    If[h === Sum,
+      raw = Quiet@within[And @@ (Function[flip, SumConvergence[term /. flip, If[Length[vars] == 1, First[vars], vars], Assumptions -> held]] /@
+        (Thread[vars -> #] & /@ Tuples[Function[one, Join[If[one[[3]] === Infinity, {First[one]}, {}], If[one[[2]] === -Infinity, {-First[one]}, {}]]] /@ ends])), 4, $Failed];
+      If[raw === False, Return["all", Module]];
+      If[FreeQ[raw, $Failed | SumConvergence] && raw =!= True,
+        raw = Quiet@within[FullSimplify[raw, held], 3, raw] //. {HoldPattern[Power[E, u_] > 1] :> u > 0, HoldPattern[Power[E, u_] < 1] :> u < 0};
+        If[raw === False || TrueQ[Quiet@within[FullSimplify[! raw, held], 2, False]], Return["all", Module]];
+        If[raw =!= True, Return[If[FreeQ[raw, Alternatives @@ (First /@ around)], raw, "open"], Module]]]];
+    (* Where Wolfram cannot tell, and to be sure where it says yes, the terms are looked at far out. *)
+    free = Complement[varsOf[term], vars];
+    draw[v_] := If[TrueQ[Quiet@within[Simplify[Element[v, Integers], held], 0.5, False]], RandomInteger[{1, 5}], RandomChoice[{3, 1}/4 -> {1, -1}] RandomChoice[{1, 2}] RandomInteger[{2, 29}]/10];
+    grows = {};
+    Quiet@within[While[tried++ < 150 && Length[grows] < 6,
+      at = (# -> draw[#]) & /@ free;
+      If[TrueQ[held /. at], AppendTo[grows, TrueQ[quodGrows @@ Join[Hold[Evaluate[term /. at]], Hold @@ (lists /. at), Hold[h]]]]];
+      If[free === {} && grows =!= {}, Break[]]], 4, Null];
+    Which[grows === {} || ! Or @@ grows, None, And @@ grows, "all", True, "open"]];
+  endless[held_Hold] := Module[{sums, around, found, conditions},
+    sums = DeleteDuplicates@Cases[held, HoldPattern[(h : Sum | Product)[b_, r__List]] /; ! FreeQ[Hold[r], HoldPattern[Infinity] | _DirectedInfinity] :> HoldComplete[h, b, {r}], {0, Infinity}];
+    If[sums === {}, Return[None, Module]];
+    around = Join[
+      Join @@ Cases[held, HoldPattern[(Sum | Product | Table)[_, r__List]] :> Cases[Hold[r], {v_, lo_, hi_, ___} :> {v, {Element[v, Integers], v >= lo, v <= hi}}], {0, Infinity}],
+      Join @@ Cases[held, HoldPattern[Integrate[_, r__List]] :> Cases[Hold[r], {v_, lo_, hi_} :> {v, {Element[v, Reals], lo < v < hi}}], {0, Infinity}]];
+    found = Quiet[endless1[#, List @@ around] & /@ sums];
+    conditions = DeleteDuplicates[DeleteCases[found, None | "all" | "open"]];
+    Which[MemberQ[found, "all"], "all", MemberQ[found, "open"], "open", conditions === {}, None, True, And @@ conditions]];
+  settled[got_, number_, plain_] := Module[{held, said, passed, again, clean},
+    If[! AssociationQ[got] || circular || FreeQ[{plain, rules}, HoldPattern[Infinity] | _DirectedInfinity] ||
+      ! MemberQ[{"VERIFIED", "NUMERIC_OK", "UNSURE_ASSUMPTIONS", "HOLDS_IF", "FAILS_AT", "CONDITIONAL", "COUNTEREXAMPLE", "FALSE", "NOT_FOR_ALL", "INCONCLUSIVE"}, got["tag"]], Return[got, Module]];
+    held = substitute[exact[If[Length[plain] > 2, Join[plain[[1]], plain[[3]]], plain[[1]]]]];
+    (* That a sum is infinite can be what the step says. *)
+    If[! FreeQ[held //. {HoldPattern[(Sum | Product | Integrate)[b_, __]] :> b, HoldPattern[Limit[b_, __]] :> b}, HoldPattern[Infinity] | HoldPattern[ComplexInfinity] | _DirectedInfinity], Return[got, Module]];
+    said = TimeConstrained[Block[{stopAt = AbsoluteTime[] + 8}, BlockRandom[SeedRandom[2]; endless[held]]], 9, None];
+    If[said === None, Return[got, Module]];
+    clean = Join[KeyDrop[got, {"points", "only", "domainKind", "sizes", "sizesTeX", "at", "leftValue", "rightValue", "relation", "factor", "factorTeX", "offsetTeX", "condition", "conditionTeX", "conditionProved", "reason"}],
+      <|"evidence" -> {}, "statement" -> "", "decided" -> "", "asWritten" -> False, "evaluated" -> "", "evaluatedResult" -> ""|>];
+    passed = MemberQ[{"VERIFIED", "NUMERIC_OK", "UNSURE_ASSUMPTIONS", "HOLDS_IF", "FAILS_AT"}, got["tag"]];
+    Which[
+      said === "all", Join[clean, <|"tag" -> "UNDEFINED"|>],
+      got["tag"] === "INCONCLUSIVE", got,
+      said === "open", If[passed || MemberQ[{"COUNTEREXAMPLE", "FALSE", "CONDITIONAL", "NOT_FOR_ALL"}, got["tag"]],
+        Join[clean, <|"tag" -> "INCONCLUSIVE", "reason" -> "An infinite sum in this step does not converge for every value that the context allows, and Quod could not tell for which values it does."|>], got],
+      MemberQ[{"VERIFIED", "NUMERIC_OK"}, got["tag"]],
+        Join[clean, <|"tag" -> "HOLDS_IF", "condition" -> text[said], "conditionTeX" -> tex[said], "conditionProved" -> (got["tag"] === "VERIFIED")|>],
+      passed, With[{both = {Lookup[got, "conditionTeX", ""], tex[said]}}, Join[clean, <|"tag" -> "HOLDS_IF", "condition" -> StringRiffle[{Lookup[got, "condition", ""], text[said]}, " && "],
+        "conditionTeX" -> StringRiffle[DeleteDuplicates[DeleteCases[both, ""]], " \\text{ and } "], "conditionProved" -> Lookup[got, "conditionProved", True]|>]],
+      (* It may have failed only where the sum has no value. *)
+      True, again = With[{c = named[said]}, Quiet@TimeConstrained[quodCheck[defsIn, Join[givenIn, Hold[c]], {stepsIn[[number]]}, Max[2, Min[8, endAt - AbsoluteTime[]]], False], 10, None]];
+        Which[! MatchQ[again, {_Association}], got,
+          MemberQ[{"VERIFIED", "NUMERIC_OK"}, again[[1]]["tag"]], Join[clean, <|"tag" -> "HOLDS_IF", "condition" -> text[said], "conditionTeX" -> tex[said], "conditionProved" -> (again[[1]]["tag"] === "VERIFIED")|>],
+          MemberQ[{"COUNTEREXAMPLE", "FALSE"}, again[[1]]["tag"]], again[[1]],
+          True, Join[clean, <|"tag" -> "INCONCLUSIVE", "reason" -> "An infinite sum in this step does not converge for every value that the context allows."|>]]]];
+  results = MapThread[settled[alone[##], #1, #2] &, {Range[Length[steps]], arranged[plainSteps], arranged[steps]}];
   results = MapAt[Join[#, <|
       "defsTeX" -> Table[ToString[shownDef[Extract[defsIn, i, HoldComplete] /. Verbatim[Pattern][x_, Verbatim[Blank][]] :> x]], {i, Length[defsIn]}],
       "assumTeX" -> Table[ToString[TeXForm[Extract[givenIn, i, HoldForm]]], {i, Length[givenIn]}]|>] &, results, 1];
   If[! fields, Return[results, Module]];
   FromCharacterCode[ToCharacterCode[ExportString[results, "RawJSON", "Compact" -> True]], "UTF-8"]
 ];
+
+(* Whether the terms of an endless sum, with numbers for all else, are seen not to become small far out, or the factors of an endless product
+   to stay above 1. Then it has no value, whatever a sum of its first terms is continued to. *)
+quodGrows[body_, ranges__List, kind_ : Sum] := Module[{end = SelectFirst[{ranges}, ! FreeQ[#, DirectedInfinity] &, None], others, size, far},
+  If[end === None, Return[False, Module]];
+  others = Replace[#, {{v_, lo_, ___} :> (v -> If[FreeQ[lo, DirectedInfinity], lo + 1, 1])}] & /@ DeleteCases[{ranges}, end];
+  size[k_] := With[{x = Quiet@N[body /. First[end] -> k /. others, 20]}, Which[! NumberQ[x] || x === Overflow[], $Failed, kind === Product, If[Abs[x] >= 1, Abs[x - 1], 0], True, Abs[x]]];
+  far[n_] := Max @@ Table[size[If[Last[Take[end, UpTo[3]]] === Infinity, If[FreeQ[end[[2]], DirectedInfinity], end[[2]], 0] + If[Length[end] > 3, end[[4]], 1] (n + i), -n - i]], {i, 0, 3}];
+  With[{seen = Quiet@TimeConstrained[far /@ {1000, 2000, 4000}, 1.5, $Failed]},
+    If[MatchQ[seen, {__?NumberQ}], TrueQ[seen[[3]] >= 19/20 seen[[2]] && seen[[2]] >= 19/20 seen[[1]] && seen[[3]] > 10^-8],
+      (* Such as x^(2^n), which is too large to be written out that far. *)
+      With[{near = Quiet@TimeConstrained[far /@ {2, 6, 10}, 1.5, $Failed]}, MatchQ[near, {__?NumberQ}] && TrueQ[near[[3]] >= 100 near[[2]] && near[[2]] >= 100 near[[1]] && near[[3]] > 10^8]]]]];
 
 (* Whether Wolfram would answer before the question is complete. Inside a sum up to n it asks EvenQ[i] while i is still a name, and
    gets False. And it takes x[i] and x[j] for unrelated in a derivative by x[j], though i may be j. (A derivative of a whole sum is done right.) *)

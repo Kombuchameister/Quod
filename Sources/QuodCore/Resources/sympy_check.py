@@ -2849,6 +2849,9 @@ def _mp_eval(expr: Any) -> Any:
                     return _clean_mp(total)
             fast = sp.lambdify(var, fn_expr, modules=["mpmath"])
             lo, hi = _mp_limit(a), _mp_limit(b)
+            # nsum continues a sum such as that of 2^n to a value that it does not have.
+            if _runs_away(fast, lo, hi, True):
+                return None
             one = mpmath.nsum(fast, [lo, hi])
             # Summed again in two parts: an extrapolation that went wrong gives something else.
             if mpmath.isinf(lo):
@@ -2898,6 +2901,110 @@ def _mp_eval(expr: Any) -> Any:
             return re_m
         return mpmath.mpc(re_m, im_m)
     return None
+
+
+def _runs_away(fast: Any, lo: Any, hi: Any, whole: bool) -> bool:
+    """Whether the terms of an endless sum, or what stands under an integral to infinity, are seen not to become small far out, or only as
+    slowly as 1/n with one sign. Then there is no value, whatever the first terms are continued to."""
+    for end, start, way in ((hi, lo, 1), (lo, hi, -1)):
+        if not mpmath.isinf(end):
+            continue
+        start = mpmath.mpf(0) if mpmath.isinf(start) else mpmath.mpf(mpmath.re(start))
+        steps = (0, 1, 2, 3) if whole else (0, mpmath.mpf("0.37"), mpmath.mpf("1.13"), mpmath.mpf("2.41"), mpmath.mpf("3.77"))
+        try:
+            seen = [[fast(start + way * (n + k)) for k in steps] for n in (500, 1000, 2000)]
+            sizes = [max(abs(v) for v in part) for part in seen]
+        except Exception:
+            continue
+        if not all(mpmath.isfinite(v) for v in sizes) or sizes[2] <= mpmath.mpf("1e-30"):
+            continue
+        values = [v for part in seen for v in part]
+        one_sign = all(abs(mpmath.im(v)) <= abs(v) * mpmath.mpf("1e-15") for v in values) and (all(mpmath.re(v) > 0 for v in values) or all(mpmath.re(v) < 0 for v in values))
+        # 1/n halves as n doubles.
+        if one_sign and all(b >= a * mpmath.mpf("0.4999") for a, b in zip(sizes, sizes[1:])) and (sizes[2] >= sizes[1] * mpmath.mpf("0.95") or abs(sizes[2] / sizes[1] - sizes[1] / sizes[0]) < 0.01):
+            return True
+        grows = all(b >= a * mpmath.mpf("0.95") for a, b in zip(sizes, sizes[1:])) and sizes[2] > mpmath.mpf("1e-8")
+        # An integral over a wave that does not become smaller can still settle, as that of Cos[t^2] does. Not so under one that grows as 2^t.
+        if grows and (whole or sizes[2] / sizes[1] > 100 * sizes[1] / sizes[0]):
+            return True
+    return False
+
+
+def _endless(sides: Sequence[Any], assum_parts: Sequence[Any], assump_map: Dict[str, Dict[str, Any]], rng: random.Random) -> Optional[Dict[str, Any]]:
+    """Whether the endless sums and integrals of a step have a value where the context allows it: None where nothing speaks against it,
+    "all" where they have none at any point tried, "some" where they have none at some, with a condition that tells these apart if one was found."""
+    found: List[Tuple[Any, List[Tuple[Dict[Any, Any], bool]]]] = []
+    for op in _atoms_of(list(sides), sp.Sum, sp.Integral):
+        if len(op.limits) != 1 or len(op.limits[0]) != 3 or not any(e in (sp.oo, -sp.oo) for e in op.limits[0][1:]) \
+                or op.function.atoms(sp.Sum, sp.Integral, sp.Product, sp.Limit, sp.Derivative, sp.core.function.AppliedUndef, sp.DiracDelta, sp.MatrixBase):
+            continue
+        var, a, b = op.limits[0]
+        around = [o for o in _atoms_of(list(sides), sp.Sum, sp.Integral, sp.Product) if o != op and op in o.atoms(type(op))]
+        bound = {lim[0]: (type(o), lim) for o in around for lim in o.limits}
+        if any(kind is sp.Integral for v, (kind, _) in bound.items() if v in op.free_symbols):
+            continue
+        free = sorted(_free_vars([op] + list(assum_parts)), key=str)
+        seen: List[Tuple[Dict[Any, Any], bool]] = []
+        until = time.monotonic() + 3.0
+        for k in range(400):
+            if len(seen) >= (24 if op.free_symbols else 1) or time.monotonic() > until:
+                break
+            point = _draw_point(free, assump_map, rng, flipped=frozenset(v for v in free if not any(assump_map.get(v.name, {}).get(p) for p in ("positive", "nonnegative")) and rng.random() < 0.5))
+            if any(_eval_pred(p, point) is not True for p in assum_parts):
+                continue
+            put = {v: _as_fractions(x) for v, x in point.items()}
+            try:
+                with mpmath.workdps(20):
+                    body, lo, hi = op.function.subs(put), _mp_limit(a.subs(put)), _mp_limit(b.subs(put))
+                    if body.free_symbols - {var} or lo is None or hi is None:
+                        break
+                    seen.append((point, _runs_away(sp.lambdify(var, body, modules=["mpmath"]), lo, hi, isinstance(op, sp.Sum))))
+            except Exception:
+                break
+        if any(gone for _, gone in seen):
+            found.append((op, seen))
+    if not found:
+        return None
+    if any(all(gone for _, gone in seen) for _, seen in found):
+        return {"kind": "all"}
+    conditions = []
+    for op, seen in found:
+        tried: List[Any] = []
+        worked = _with_timeout(2.0, lambda op=op: op.doit())
+        if isinstance(worked, sp.Expr):
+            tried += [c for piece in worked.atoms(sp.Piecewise) for _, c in piece.args[:1] if c is not sp.true and not c.has(sp.arg) and c.count_ops() <= 8]
+        for v in sorted(op.free_symbols, key=str):
+            tried += [sp.Lt(v, 0), sp.Gt(v, 0), sp.Lt(sp.Abs(v), 1), sp.Gt(sp.Abs(v), 1), sp.Gt(v, 1), sp.Lt(v, -1), sp.Lt(v, 1)]
+        told = next((c for c in tried if len(seen) >= 12 and all(_eval_pred(c, point) is (not gone) for point, gone in seen)), None)
+        if told is None:
+            return {"kind": "some"}
+        if told not in conditions:
+            conditions.append(told)
+    return {"kind": "some", "condition": conditions}
+
+
+_NO_VALUE_SOMEWHERE = "An infinite sum or integral in this step has no finite value for some values that the context allows, and Quod could not tell for which it has one."
+
+
+def _with_endless(answer: Dict[str, Any]) -> Dict[str, Any]:
+    """An answer once it is known where the endless sums and integrals have a value."""
+    told = answer.pop("_endless", None)
+    tag = answer.get("tag")
+    if told is None or tag not in {"VERIFIED", "NUMERIC_OK", "UNSURE_ASSUMPTIONS", "HOLDS_IF", "FAILS_AT", "INCONCLUSIVE"} | _FAILING:
+        return answer
+    passed = tag in ("VERIFIED", "NUMERIC_OK", "UNSURE_ASSUMPTIONS")
+    if told["kind"] != "all" and not passed:
+        return answer
+    out = {k: v for k, v in answer.items() if k not in ("points", "only", "domainKind", "sizes", "sizesTeX", "at", "leftValue", "rightValue", "relation", "factor", "factorTeX",
+                                                       "offsetTeX", "condition", "conditionTeX", "conditionProved", "reason", "evidence", "namesTeX", "withTeX")}
+    out.update({"statement": "", "decided": "", "asWritten": False, "evaluated": "", "evaluatedResult": ""})
+    if told["kind"] == "all":
+        out["tag"] = "UNDEFINED"
+    elif told.get("condition") and tag != "UNSURE_ASSUMPTIONS":
+        out.update({"tag": "HOLDS_IF", "condition": told["condition"], "conditionTeX": told["conditionTeX"], "conditionProved": False})
+    else:
+        out.update({"tag": "INCONCLUSIVE", "reason": _NO_VALUE_SOMEWHERE})
+    return out
 
 
 def _confirmed(one: Any, two: Any) -> bool:
@@ -8842,7 +8949,32 @@ def _run_single_pass(
             out.update({"withTeX": [], "namesTeX": [ctx.latex_names.get(n) or _ident_latex_name(n) for n in names]})
         return out
 
+    def endless(st: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Where the endless sums and integrals of a step have a value, written out for the answer."""
+        if circular or "error" in st:
+            return None
+        parts = [wl.substitute_ast(p, all_rules) for p in [st[k] for k in ("left", "right", "claim") if k in st] + list(st.get("equations") or [])]
+        if "Infinity" not in repr(parts):
+            return None
+
+        def judged() -> Optional[Dict[str, Any]]:
+            exprs = [ctx.to_sympy(p, evaluate=False) for p in parts]
+            told = _endless(exprs, assum_parts, assump_map, random.Random(3))
+            if told and "condition" in told:
+                conditions = told["condition"]
+                told = {**told, "condition": " && ".join(ctx.format_display(c) for c in conditions), "conditionTeX": r" \text{ and } ".join(ctx.format_latex(c) for c in conditions)}
+            return told
+        try:
+            return _with_timeout(max(0.5, min(8.0, deadline + 3 - time.monotonic())), judged)
+        except Exception:
+            return None
+
     def checked(st: Dict[str, Any], still_to_come: int = 0) -> Dict[str, Any]:
+        out = checked_so_far(st, still_to_come)
+        told = endless(st)
+        return {**_with_endless({**out, "_endless": told}), "_endless": told} if told else out
+
+    def checked_so_far(st: Dict[str, Any], still_to_come: int = 0) -> Dict[str, Any]:
         """One step. Whatever goes wrong in it leaves only that step open."""
         if "error" in st:
             return left_open(st["error"])
@@ -9550,7 +9682,8 @@ def _run_group(p: Dict[str, Any], deadline: float) -> List[Dict[str, Any]]:
             if None not in sides:
                 _try_cases(answer, [wl.substitute_ast(s, rules) for s in sides] if not wl.rules_are_circular(rules) else sides,
                            [f for f in facts if f is not None], {"definitions": definitions, "assumptions": assumptions}, st.get("tolerance"), deadline)
-    return results
+    # What was tried since then may have passed at values where a sum does have a value.
+    return [_with_endless(answer) for answer in results]
 
 
 def _as_written(answer: Dict[str, Any], st: Dict[str, Any]) -> None:
