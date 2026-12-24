@@ -181,7 +181,8 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
       True, $Failed];
     out /; FreeQ[out, $Failed]];
   trackMatrices[];
-  isIndexed[e_] := MemberQ[indexedHeads, Head[e]];
+  (* Held, since it is asked of every part of a held statement: an integral in it would be worked out only to look at its head. *)
+  isIndexed = Function[e, MemberQ[indexedHeads, Head[Unevaluated[e]]], HoldAll];
   indexedHeads = Cases[atoms, Verbatim[RuleDelayed][_, fresh_[__]] :> fresh];
   (* Decimals become the exact numbers they are written as, so rounding can't hide or fake a difference. *)
   (* What is asked for numerically is read as its exact form too: worked out at once, it would be rounded to 16 digits. *)

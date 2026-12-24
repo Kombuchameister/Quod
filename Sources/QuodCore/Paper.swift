@@ -33,8 +33,12 @@ public final class Paper: @unchecked Sendable {
     private var pagePictureCache: [String: Data] = [:]
     private var pagePictureOrder: [String] = []
     private let maxCachedPagePictures = 24
-    /// The pages with letters and digits only, for looking quotes up.
-    private lazy var plain = pages.map(Self.plain)
+    /// The pages as they are looked through, each worked out when it is first needed: with letters and digits only, and as words.
+    private var plainPages: [Int: String] = [:]
+    private var wordPages: [Int: [String]] = [:]
+    /// The words and numbers of each page, and on how many pages each stands.
+    private var index: (pages: [Set<String>], spread: [String: Int])?
+    private let textLock = NSLock()
 
     public init(title: String, pages: [String], document: PDFDocument? = nil, key: String? = nil) {
         (self.title, self.key, self.pages, self.document) = (title, key ?? title, pages, document)
@@ -163,9 +167,14 @@ public final class Paper: @unchecked Sendable {
 
     /// The page the user is looking at, counted from 1, found by the words read on screen. Rare words count for more.
     public func page(showing selection: String, window: String) -> Int? {
-        let words = pages.map { Set(Self.tokens($0)) }
-        var spread: [String: Int] = [:]
-        for page in words { for word in page { spread[word, default: 0] += 1 } }
+        let (words, spread) = textLock.withLock {
+            if let index { return index }
+            let words = pages.map { Set(Self.tokens($0)) }
+            var spread: [String: Int] = [:]
+            for page in words { for word in page { spread[word, default: 0] += 1 } }
+            index = (words, spread)
+            return (words, spread)
+        }
         let (chosen, around) = (Set(Self.tokens(selection)), Set(Self.tokens(window)))
         // Only words the paper has count: the window's own buttons and misread maths say nothing.
         let known = chosen.union(around).filter { spread[$0] != nil }
@@ -188,22 +197,45 @@ public final class Paper: @unchecked Sendable {
     public func page(quoting quote: String, hint: Int?) -> Int? {
         let wanted = Self.plain(quote)
         guard wanted.count >= 4 else { return nil }
-        var order = Array(plain.indices)
+        var order = Array(pages.indices)
         if let hint, order.contains(hint - 1) { order.removeAll { $0 == hint - 1 }; order.insert(hint - 1, at: 0) }
-        if let found = order.first(where: { plain[$0].contains(wanted) }) { return found + 1 }
+        if let found = order.first(where: { plain(onPage: $0).contains(wanted) }) { return found + 1 }
         let words = Self.words(quote)
         guard words.count >= 5 else { return nil }
-        for index in order {
-            let page = Self.words(pages[index])
-            let length = words.count + 3
-            guard page.count >= words.count else { continue }
-            let target = Set(words)
-            for start in stride(from: 0, through: max(0, page.count - length), by: 1) {
-                let window = Set(page[start..<min(start + length, page.count)])
-                if Double(target.intersection(window).count) >= 0.85 * Double(target.count) { return index + 1 }
-            }
+        let target = Set(words)
+        return order.first { index in
+            let page = self.words(onPage: index)
+            return page.count >= words.count && Self.stands(target, in: page, within: words.count + 3)
+        }.map { $0 + 1 }
+    }
+
+    /// Whether some stretch of `length` words holds nearly all of `target`.
+    static func stands(_ target: Set<String>, in page: [String], within length: Int) -> Bool {
+        var counts: [String: Int] = [:]
+        for (index, word) in page.enumerated() {
+            if index >= length, let count = counts[page[index - length]] { counts[page[index - length]] = count > 1 ? count - 1 : nil }
+            if target.contains(word) { counts[word, default: 0] += 1 }
+            if Double(counts.count) >= 0.85 * Double(target.count) { return true }
         }
-        return nil
+        return false
+    }
+
+    private func plain(onPage index: Int) -> String {
+        textLock.withLock {
+            if let kept = plainPages[index] { return kept }
+            let made = Self.plain(pages[index])
+            plainPages[index] = made
+            return made
+        }
+    }
+
+    private func words(onPage index: Int) -> [String] {
+        textLock.withLock {
+            if let kept = wordPages[index] { return kept }
+            let made = Self.words(pages[index])
+            wordPages[index] = made
+            return made
+        }
     }
 
     /// Letters and digits only. Accents are left out: a PDF often stores the hats of a line of maths apart from their letters, in an

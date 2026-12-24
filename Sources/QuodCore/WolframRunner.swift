@@ -84,6 +84,12 @@ public struct WolframRunner: Sendable {
         return "Wolfram did not start. " + refusals.joined(separator: "\n")
     }
 
+    /// Gets the kernel that the next job will use ready for it. Only one that has worked here: another may ask for a licence.
+    static func prepare(_ name: String, code: String) async {
+        guard let kernel = kernels.first, kernel == UserDefaults.standard.string(forKey: workingKey) else { return }
+        await WarmWolframPool.shared.prepare(name, code: code, on: kernel)
+    }
+
     struct KernelRefused: Error { var reason: String }
 
     public static func name(_ kernel: String) -> String {
@@ -259,6 +265,8 @@ public actor WarmWolframPool {
         let lines: LineReader
         let stderr: ErrorCollector
         var counter: Int = 0
+        /// What `prepare` has already loaded into it.
+        var prepared: Set<String> = []
 
         init(kernel: String, process: Process, workDir: String, stdinHandle: FileHandle, stdoutHandle: FileHandle, stderrHandle: FileHandle, lines: LineReader, stderr: ErrorCollector) {
             self.kernel = kernel
@@ -297,6 +305,7 @@ public actor WarmWolframPool {
 
     private var session: WorkerSession?
     private var isBusy = false
+    private var isPreparing = false
     private var queue: [CheckedContinuation<Void, Never>] = []
     private var idleTask: Task<Void, Never>?
 
@@ -308,7 +317,23 @@ public actor WarmWolframPool {
         session?.isAlive == true
     }
 
-    var isWorking: Bool { isBusy }
+    /// Whether a job that came now would have to wait for another job. Waiting for what `prepare` began is quicker than starting anew.
+    var isWorking: Bool { isBusy && (!isPreparing || !queue.isEmpty) }
+
+    /// Starts the kernel and runs `code` on it while something else is waited for, so that the job to come finds it loaded. It stops
+    /// when nothing comes, as after any job.
+    func prepare(_ name: String, code: String, on kernel: String) async {
+        guard !isBusy else { return }
+        (isBusy, isPreparing) = (true, true)
+        defer {
+            isPreparing = false
+            finish()
+        }
+        idleTask?.cancel()
+        idleTask = nil
+        if let session, session.kernel == kernel, session.isAlive, session.prepared.contains(name) { return }
+        if (try? await perform(code: code, on: kernel, timeLimit: 30)) != nil { session?.prepared.insert(name) }
+    }
 
     public func shutdown() {
         idleTask?.cancel()
@@ -338,6 +363,12 @@ public actor WarmWolframPool {
         }
     }
 
+    /// However a job ended, a worker that is still there stops once nothing more comes.
+    private func finish() {
+        if session != nil { scheduleIdleShutdown() }
+        release()
+    }
+
     private func scheduleIdleShutdown() {
         idleTask?.cancel()
         let timeout = idleTimeout
@@ -355,11 +386,14 @@ public actor WarmWolframPool {
 
     func run(code: String, on kernel: String, timeLimit: Int) async throws -> WolframRunner.Answer {
         await acquire()
-        defer { release() }
+        defer { finish() }
         try Task.checkCancellation()
         idleTask?.cancel()
         idleTask = nil
+        return try await perform(code: code, on: kernel, timeLimit: timeLimit)
+    }
 
+    private func perform(code: String, on kernel: String, timeLimit: Int) async throws -> WolframRunner.Answer {
         let worker = try await ensureSession(for: kernel)
         worker.counter += 1
         let requestID = worker.counter
@@ -415,8 +449,6 @@ public actor WarmWolframPool {
         }
 
         let answer = try JSONValue.parse(data)
-        scheduleIdleShutdown()
-
         guard answer["ok"]?.boolValue == true, let text = answer["text"]?.stringValue else {
             throw WolframRefusal(message: answer["error"]?.stringValue ?? "Wolfram gave no answer.")
         }

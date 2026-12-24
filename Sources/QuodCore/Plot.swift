@@ -286,6 +286,9 @@ public enum Plotter {
         try String(contentsOf: WolframRunner.resource("plot.wl"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// What is run to draw the plot.
+    static func rendering(_ plan: PlotPlan) throws -> String { try core() + "\n\nquodRender[\(call(plan))]" }
+
     /// The script to repeat the plot with: pasted into a notebook it shows the picture.
     public static func script(_ plan: PlotPlan) throws -> String { try core() + "\n\n" + call(plan) + "[\"graphic\"]" }
 
@@ -405,7 +408,7 @@ public enum Plotter {
 
     static func run(_ plan: PlotPlan, with runner: WolframRunner) async throws
         -> (image: Data, tex: [String], plotted: [String], notes: [String], seriesData: PlotSeriesData?, answer: WolframRunner.Answer) {
-        let answer = try await runner.run(core() + "\n\nquodRender[\(call(plan))]")
+        let answer = try await runner.run(rendering(plan))
         guard let drawn = try? JSONValue.parse(Data(answer.text.utf8)), drawn.objectValue != nil else { throw QuodError("Wolfram's picture couldn't be read.") }
         if let problem = drawn["error"]?.stringValue { throw WolframRefusal(message: problem) }
         guard let encoded = drawn["png"]?.stringValue, let image = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters), !image.isEmpty else {
@@ -523,6 +526,7 @@ extension Engine {
     public func plot(_ selection: Selection, progress: @escaping @Sendable (Stage) -> Void = { _ in }) async throws -> PlotReport {
         let start = Date()
         try await requireMathEngine(backendPreference, true)
+        prepareMathEngine(forPlot: true)
         let paper = selection.paper
         let reading = try await read(selection, system: PlotPlanner.system, schema: PlotPlanner.schema, task: "Prepare a picture of the selection.", forCheck: false, progress: progress)
         func plan(_ answer: JSONValue, _ model: String) throws -> PlotPlan {
@@ -559,6 +563,7 @@ extension Engine {
                        progress: @escaping @Sendable (Stage) -> Void = { _ in }) async throws -> PlotReport {
         let start = Date()
         try await requireMathEngine(backendPreference, true)
+        prepareMathEngine(forPlot: true)
         let paper = selection?.paper
         let savedGlossary = (report.paperKey ?? paper?.key).flatMap { glossary?.entries(for: $0) } ?? []
         var document = ""
@@ -618,17 +623,9 @@ extension Engine {
         }
 
         progress(.refining(ModelProvider.label(client.model, client.effort)))
-        let screen: String
-        if paper == nil {
-            if let image = selection?.image {
-                screen = await Pictures.text(in: image, carefully: false)
-            } else {
-                screen = selection?.clipboardText ?? ""
-            }
-        } else {
-            screen = ""
-        }
+        async let onScreen = Self.screenText(selection)
         var (answer, model) = try await client.ask(question)
+        let screen = await onScreen
         var planned = try PlotPlanner.plan(from: answer, model: model, paper: paper, page: report.page, screen: screen)
         applyGrounding(&planned)
 

@@ -168,21 +168,26 @@ public struct Engine: Sendable {
         // is what quotes are looked up in; it is read while the model works.
         var page: Int?
         var chosenText = ""
-        let aroundText: String
+        var onScreen: Task<String, Never>?
         let shot: Data?
         if let image = selection.image {
-            async let chosen = Pictures.text(in: image, carefully: paper == nil)
-            async let around = selection.window.asyncMap { await Pictures.text(in: $0, carefully: paper == nil) }
-            chosenText = await chosen
-            aroundText = await around ?? ""
             if let paper {
-                page = paper.page(showing: chosenText, window: aroundText)
+                async let chosen = Pictures.text(in: image, carefully: false)
+                async let around = selection.window.asyncMap { await Pictures.text(in: $0, carefully: false) }
+                chosenText = await chosen
+                page = paper.page(showing: chosenText, window: await around ?? "")
+            } else {
+                let window = selection.window
+                onScreen = Task {
+                    async let chosen = Pictures.text(in: image, carefully: true)
+                    async let around = window.asyncMap { await Pictures.text(in: $0, carefully: true) }
+                    return await chosen + "\n" + (await around ?? "")
+                }
             }
             guard let png = Pictures.png(image) else { throw QuodError("The selection couldn't be read as a picture.") }
             shot = png
         } else if let clipboardText, !clipboardText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             chosenText = clipboardText
-            aroundText = ""
             if let paper {
                 page = paper.page(showing: clipboardText, window: "")
             }
@@ -240,13 +245,14 @@ public struct Engine: Sendable {
             shown = (shown + wanted).sorted()
             (answer, model) = try await ask()
         }
-        let screen = paper == nil ? (shot == nil ? chosenText : chosenText + "\n" + aroundText) : ""
+        let screen = paper == nil ? await onScreen?.value ?? chosenText : ""
         return Reading(question: question, answer: answer, model: model, page: page, limits: limits, screen: screen)
     }
 
     public func check(_ selection: Selection, progress: @escaping @Sendable (Stage) -> Void = { _ in }) async throws -> Report {
         let start = Date()
         try await requireMathEngine(backendPreference, false)
+        prepareMathEngine(forPlot: false)
         let paper = selection.paper
         let reading = try await read(selection, system: Planner.system, schema: Planner.schema, task: "Prepare the selection for checking.", forCheck: true, progress: progress)
         var (question, answer, model) = (reading.question, reading.answer, reading.model)
@@ -288,6 +294,7 @@ public struct Engine: Sendable {
                        progress: @escaping @Sendable (Stage) -> Void = { _ in }) async throws -> Report {
         let start = Date()
         try await requireMathEngine(backendPreference, false)
+        prepareMathEngine(forPlot: false)
         let paper = selection?.paper
         let savedGlossary = (report.paperKey ?? paper?.key).flatMap { glossary?.entries(for: $0) } ?? []
         var document = ""
@@ -336,17 +343,9 @@ public struct Engine: Sendable {
         )
 
         progress(.refining(ModelProvider.label(client.model, client.effort)))
+        async let onScreen = Self.screenText(selection)
         var (answer, model) = try await client.ask(question)
-        let screen: String
-        if paper == nil {
-            if let image = selection?.image {
-                screen = await Pictures.text(in: image, carefully: false)
-            } else {
-                screen = selection?.clipboardText ?? ""
-            }
-        } else {
-            screen = ""
-        }
+        let screen = await onScreen
         var plan = Planner.plan(from: answer, model: model, paper: paper, page: report.page, screen: screen)
         Self.preserveUserGrounding(&plan.context, from: report.plan.context)
         Self.applyUserGlossary(&plan.context, from: savedGlossary)
@@ -381,6 +380,13 @@ public struct Engine: Sendable {
                              backend: checked.active)
         updated.shown = checked.shown
         return updated
+    }
+
+    /// What quotes are looked up in where there is no paper.
+    static func screenText(_ selection: Selection?) async -> String {
+        guard let selection, selection.paper == nil else { return "" }
+        guard let image = selection.image else { return selection.clipboardText ?? "" }
+        return await Pictures.text(in: image, carefully: false)
     }
 
     static func applyUserGlossary(_ items: inout [ContextItem], from glossary: [GlossaryEntry]) {

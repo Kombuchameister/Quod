@@ -109,7 +109,7 @@ public struct SymPyRunner: Sendable {
             return EnvironmentStatus(pythonPath: pythonPath, isManagedVenv: isManaged, problem: "Python executable not found.")
         }
         let probe = #"""
-import json, sys
+import json, os, sys
 out = {"python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", "sympy": "", "numpy": "", "matplotlib": ""}
 for pkg in ("sympy", "numpy", "matplotlib"):
     try:
@@ -117,6 +117,7 @@ for pkg in ("sympy", "numpy", "matplotlib"):
         out[pkg] = getattr(mod, "__version__", "")
     except Exception:
         pass
+out["folders"] = [path for path in sys.path if path and os.path.exists(path)]
 print(json.dumps(out))
 """#
         let dir = FileManager.default.temporaryDirectory
@@ -148,7 +149,7 @@ print(json.dumps(out))
                 let missing = [npVer.isEmpty ? "NumPy" : nil, mplVer.isEmpty ? "Matplotlib" : nil].compactMap { $0 }.joined(separator: " and ")
                 problem = "\(missing) missing (required for plotting)."
             }
-            return EnvironmentStatus(
+            let status = EnvironmentStatus(
                 pythonPath: pythonPath,
                 pythonVersion: pyVer,
                 sympyVersion: sympyVer,
@@ -159,6 +160,8 @@ print(json.dumps(out))
                 isManagedVenv: isManaged,
                 problem: problem
             )
+            KnownPythons.shared.remember(status, folders: parsed["folders"]?.arrayValue?.compactMap(\.stringValue) ?? [])
+            return status
         } catch {
             return EnvironmentStatus(pythonPath: pythonPath, isManagedVenv: isManaged, problem: error.localizedDescription)
         }
@@ -166,13 +169,39 @@ print(json.dumps(out))
 
     /// Finds the best working Python executable matching requirements (check vs plot).
     public static func resolvePython(requirePlot: Bool = false) async -> (path: String, status: EnvironmentStatus)? {
+        func isReady(_ status: EnvironmentStatus) -> Bool { requirePlot ? status.isReadyForPlot : status.isReadyForCheck }
         for path in candidates {
+            if let known = KnownPythons.shared.status(of: path), isReady(known) { return (path, known) }
             let status = await test(path)
-            if requirePlot ? status.isReadyForPlot : status.isReadyForCheck {
-                return (path, status)
-            }
+            if isReady(status) { return (path, status) }
         }
         return nil
+    }
+
+    /// What `test` found, which holds until a folder that Python loads from changes. Finding it out imports every package, which
+    /// takes about half a second, and each check needs to know it several times.
+    final class KnownPythons: @unchecked Sendable {
+        static let shared = KnownPythons()
+        private let lock = NSLock()
+        private var found: [String: (status: EnvironmentStatus, marks: [String: [Int]])] = [:]
+
+        func status(of path: String) -> EnvironmentStatus? {
+            guard let known = lock.withLock({ found[path] }), known.marks.allSatisfy({ Self.mark($0.key) == $0.value }) else { return nil }
+            return known.status
+        }
+
+        func remember(_ status: EnvironmentStatus, folders: [String]) {
+            let marks = Dictionary((folders + [status.pythonPath]).map { ($0, Self.mark($0)) }) { first, _ in first }
+            lock.withLock { found[status.pythonPath] = status.isReadyForCheck && !folders.isEmpty ? (status, marks) : nil }
+        }
+
+        func forget(_ path: String) { lock.withLock { found[path] = nil } }
+
+        /// Changes when something is put into the folder or taken out, as installing, upgrading and removing a package do.
+        private static func mark(_ path: String) -> [Int] {
+            var info = stat()
+            return stat(path, &info) == 0 ? [Int(info.st_ino), info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec] : []
+        }
     }
 
     /// Creates or replaces the managed SymPy venv under `~/Library/Application Support/Quod/sympy-venv`.
@@ -269,7 +298,17 @@ print(json.dumps(out))
             let need = requirePlot ? "SymPy, NumPy, and Matplotlib" : "SymPy"
             throw QuodError("\(need) isn't set up yet. Open Settings → Math Engine to install SymPy automatically or choose a Python path.")
         }
-        return try await run(request: request, on: resolved.path)
+        do { return try await run(request: request, on: resolved.path) } catch let error as QuodError {
+            // The environment may be what is broken, so it is looked at again next time.
+            KnownPythons.shared.forget(resolved.path)
+            throw error
+        }
+    }
+
+    /// Gets the worker that the next job will use ready for it.
+    static func prepare(_ name: String, request: JSONValue, requirePlot: Bool) async {
+        guard let python = await resolvePython(requirePlot: requirePlot) else { return }
+        await WarmSymPyPool.shared.prepare(name, request: request, on: python.path)
     }
 
     public func run(request: JSONValue, on pythonPath: String) async throws -> Answer {
@@ -525,6 +564,8 @@ public actor WarmSymPyPool {
         let lines: LineReader
         let stderr: ErrorCollector
         var counter: Int = 0
+        /// What `prepare` has already loaded into it.
+        var prepared: Set<String> = []
 
         init(pythonPath: String, process: Process, workDir: String, stdinHandle: FileHandle, stdoutHandle: FileHandle, stderrHandle: FileHandle, lines: LineReader, stderr: ErrorCollector) {
             self.pythonPath = pythonPath
@@ -563,6 +604,7 @@ public actor WarmSymPyPool {
 
     private var session: WorkerSession?
     private var isBusy = false
+    private var isPreparing = false
     private var queue: [CheckedContinuation<Void, Never>] = []
     private var idleTask: Task<Void, Never>?
 
@@ -574,7 +616,23 @@ public actor WarmSymPyPool {
         session?.isAlive == true
     }
 
-    var isWorking: Bool { isBusy }
+    /// Whether a job that came now would have to wait for another job. Waiting for what `prepare` began is quicker than starting anew.
+    var isWorking: Bool { isBusy && (!isPreparing || !queue.isEmpty) }
+
+    /// Starts the worker and runs `request` on it while something else is waited for, so that the job to come finds it loaded. It
+    /// stops when nothing comes, as after any job.
+    func prepare(_ name: String, request: JSONValue, on pythonPath: String) async {
+        guard !isBusy else { return }
+        (isBusy, isPreparing) = (true, true)
+        defer {
+            isPreparing = false
+            finish()
+        }
+        idleTask?.cancel()
+        idleTask = nil
+        if let session, session.pythonPath == pythonPath, session.isAlive, session.prepared.contains(name) { return }
+        if (try? await perform(request: request, on: pythonPath, timeLimit: 30)) != nil { session?.prepared.insert(name) }
+    }
 
     public func shutdown() {
         idleTask?.cancel()
@@ -604,6 +662,12 @@ public actor WarmSymPyPool {
         }
     }
 
+    /// However a job ended, a worker that is still there stops once nothing more comes.
+    private func finish() {
+        if session != nil { scheduleIdleShutdown() }
+        release()
+    }
+
     private func scheduleIdleShutdown() {
         idleTask?.cancel()
         let timeout = idleTimeout
@@ -621,11 +685,14 @@ public actor WarmSymPyPool {
 
     func run(request: JSONValue, on pythonPath: String, timeLimit: Int) async throws -> SymPyRunner.Answer {
         await acquire()
-        defer { release() }
+        defer { finish() }
         try Task.checkCancellation()
         idleTask?.cancel()
         idleTask = nil
+        return try await perform(request: request, on: pythonPath, timeLimit: timeLimit)
+    }
 
+    private func perform(request: JSONValue, on pythonPath: String, timeLimit: Int) async throws -> SymPyRunner.Answer {
         let worker = try await ensureSession(for: pythonPath)
         worker.counter += 1
         let requestID = worker.counter
@@ -678,8 +745,6 @@ public actor WarmSymPyPool {
         }
 
         let answer = try JSONValue.parse(data)
-        scheduleIdleShutdown()
-
         guard answer["ok"]?.boolValue == true, let text = answer["text"]?.stringValue else {
             throw WolframRefusal(message: answer["error"]?.stringValue ?? "SymPy gave no answer.", fromSymPy: true)
         }

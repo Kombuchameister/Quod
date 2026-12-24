@@ -21,7 +21,6 @@ if _HOST_DIR not in sys.path:
 import sympy as sp
 import wl_to_sympy as wl
 import sympy_check
-import sympy_plot
 
 
 class _RequestTimeout(BaseException):
@@ -77,6 +76,9 @@ def _handle_request(body: dict, time_limit: int) -> dict:
                 "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
                 "seconds": round(time.monotonic() - start, 3),
             }
+        # Matplotlib takes longer to load than all the rest, and a check does without it.
+        if mode in ("plot", "plot_pdf"):
+            import sympy_plot
         if mode == "plot":
             res = sympy_plot.run_plot(body, fmt="png")
             return {
@@ -110,11 +112,12 @@ def _handle_request(body: dict, time_limit: int) -> dict:
             sp.core.cache.clear_cache()
         except Exception:
             pass
-        try:
-            import matplotlib.pyplot as plt
-            plt.close("all")
-        except Exception:
-            pass
+        plt = sys.modules.get("matplotlib.pyplot")
+        if plt is not None:
+            try:
+                plt.close("all")
+            except Exception:
+                pass
 
 
 def _execute_file(req_path: str, res_path: str, time_limit: int) -> None:

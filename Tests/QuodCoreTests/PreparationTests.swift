@@ -1,0 +1,129 @@
+import AppKit
+import XCTest
+@testable import QuodCore
+
+final class PaperLookupTests: XCTestCase {
+    /// The search as it reads: every stretch of the page, one by one.
+    private func plainly(_ target: Set<String>, _ page: [String], _ length: Int) -> Bool {
+        (0...max(0, page.count - length)).contains { start in
+            Double(target.intersection(page[start..<min(start + length, page.count)]).count) >= 0.85 * Double(target.count)
+        }
+    }
+
+    func testAStretchIsFoundWhereverTheSlowSearchFindsIt() {
+        var random = SystemRandomNumberGenerator(), found = 0
+        for _ in 0..<3000 {
+            let words = (0..<Int.random(in: 6...14, using: &random)).map { "w\($0)" }
+            let target = Set((0..<Int.random(in: 5...8, using: &random)).map { _ in words.randomElement()! })
+            let page = (0..<Int.random(in: 5...60, using: &random)).map { _ in words.randomElement()! }
+            let length = Int.random(in: 5...11, using: &random)
+            let expected = plainly(target, page, length)
+            found += expected ? 1 : 0
+            XCTAssertEqual(Paper.stands(target, in: page, within: length), expected, "\(target) \(page) \(length)")
+        }
+        XCTAssertTrue((300...2700).contains(found), "Both answers should come up often: \(found)")
+    }
+
+    func testAskingAgainGivesTheSamePage() {
+        let paper = Paper(title: "p", pages: ["The mass of the particle is positive and constant throughout this section.",
+                                              "We assume the damping rate is small compared with the resonance frequency 41 here."])
+        for _ in 0..<2 {
+            XCTAssertEqual(paper.page(showing: "damping rate small", window: "resonance frequency 41"), 2)
+            XCTAssertEqual(paper.page(quoting: "mass of the particle is positive", hint: 2), 1)
+            XCTAssertEqual(paper.page(quoting: "assume the damping rate is smaII compared with the resonance frequency", hint: 1), 2)
+            XCTAssertNil(paper.page(quoting: "nothing in either page says anything like this sentence", hint: nil))
+        }
+    }
+}
+
+final class KnownPythonTests: XCTestCase {
+    func testWhatWasFoundHoldsUntilAFolderChanges() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "quod-known-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let known = SymPyRunner.KnownPythons()
+        let status = SymPyRunner.EnvironmentStatus(pythonPath: "/usr/bin/true", sympyVersion: "1.13")
+        XCTAssertNil(known.status(of: "/usr/bin/true"))
+        known.remember(status, folders: [folder.path])
+        XCTAssertEqual(known.status(of: "/usr/bin/true"), status)
+        // A package is installed.
+        try FileManager.default.createDirectory(at: folder.appending(path: "matplotlib"), withIntermediateDirectories: true)
+        XCTAssertNil(known.status(of: "/usr/bin/true"))
+        known.remember(status, folders: [folder.path])
+        known.forget("/usr/bin/true")
+        XCTAssertNil(known.status(of: "/usr/bin/true"))
+        // An environment without SymPy is looked at anew each time.
+        known.remember(.init(pythonPath: "/usr/bin/true"), folders: [folder.path])
+        XCTAssertNil(known.status(of: "/usr/bin/true"))
+    }
+}
+
+final class PreparationSymPyTests: XCTestCase {
+    func testAPreparedWorkerIsWaitedForAndStopsWhenNothingComes() async throws {
+        guard let python = await SymPyRunner.resolvePython(requirePlot: true)?.path else { throw XCTSkip("SymPy environment not installed") }
+        let pool = WarmSymPyPool(idleTimeout: 1)
+        let preparing = Task { await pool.prepare("plot", request: Plotter.sympyRequest(Engine.samplePlot, mode: "plot"), on: python) }
+        try await Task.sleep(for: .milliseconds(100))
+        // The next job waits for the worker that is starting. A second one would wait for that job, so it is told to go elsewhere.
+        let before = await pool.isWorking
+        XCTAssertFalse(before)
+        let answer = try await pool.run(request: Engine.sampleRequest, on: python, timeLimit: 30)
+        XCTAssertTrue(answer.text.contains("VERIFIED"), answer.text)
+        await preparing.value
+        let running = await pool.isRunning
+        XCTAssertTrue(running)
+        await pool.prepare("check", request: Engine.sampleRequest, on: python)
+        try await Task.sleep(for: .seconds(2))
+        let after = await pool.isRunning
+        XCTAssertFalse(after, "Nothing came, so the worker should have stopped")
+    }
+}
+
+final class PreparationKernelTests: XCTestCase {
+    func testAPreparedKernelIsWaitedForAndStopsWhenNothingComes() async throws {
+        let kernel = try XCTUnwrap(WolframRunner.kernels.first, "No Wolfram kernel")
+        let pool = WarmWolframPool(idleTimeout: 1.5)
+        let code = try Plotter.rendering(Engine.samplePlot)
+        let preparing = Task { await pool.prepare("plot", code: code, on: kernel) }
+        try await Task.sleep(for: .milliseconds(200))
+        let before = await pool.isWorking
+        XCTAssertFalse(before)
+        let answer = try await pool.run(code: code, on: kernel, timeLimit: 30)
+        XCTAssertTrue(answer.text.contains("\"png\""), String(answer.text.prefix(200)))
+        await preparing.value
+        await pool.prepare("plot", code: code, on: kernel)
+        let running = await pool.isRunning
+        XCTAssertTrue(running)
+        try await Task.sleep(for: .seconds(2.5))
+        let after = await pool.isRunning
+        XCTAssertFalse(after, "Nothing came, so the kernel should have stopped")
+    }
+
+    func testTheSampleCheckRunsAndAnIntegralIsWorkedOutOnlyUnderItsConditions() async throws {
+        try XCTSkipIf(WolframRunner.kernels.isEmpty, "No Wolfram kernel")
+        let sample = try await Checker.run(steps: Engine.sampleSteps, context: Engine.sampleContext, missing: [], with: WolframRunner())
+        XCTAssertEqual(sample.results.map(\.verdict), [.verified, .wrong, .verified])
+        // Without its condition this one takes Wolfram several seconds. Building the statement used to work it out that way.
+        let step = PlannedStep(id: 1, left: "Integrate[Exp[-a t^2], {t, -Infinity, Infinity}]", right: "Sqrt[Pi/a]")
+        let context = [ContextItem(id: "a", kind: .domain, latex: "a>0", wolfram: "a > 0", grounding: .paper(page: 1))]
+        let checked = try await Checker.run(steps: [step], context: context, missing: [], with: WolframRunner())
+        XCTAssertEqual(checked.results.first?.verdict, .verified)
+        XCTAssertLessThan(try XCTUnwrap(checked.answer).seconds, 4)
+    }
+}
+
+final class ScreenTextTests: XCTestCase {
+    /// Without a paper, the model is asked at once, and what it quotes is still looked up in the text on screen.
+    func testQuotesAreFoundOnScreenWithoutAPaper() async throws {
+        let image = NSImage(size: NSSize(width: 900, height: 120), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill()
+            ("the damping rate gamma is always positive" as NSString).draw(at: NSPoint(x: 20, y: 40), withAttributes: [.font: NSFont.systemFont(ofSize: 36), .foregroundColor: NSColor.black])
+            return true
+        }
+        let picture = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        var engine = Engine(provider: .codex)
+        engine.client.standIn = { _ in (.object(["steps": .array([])]), "none") }
+        let reading = try await engine.read(Selection(image: picture), system: "", schema: .null, task: "", progress: { _ in })
+        XCTAssertEqual(Planner.grounding(of: "damping rate gamma is always positive", hint: nil, paper: nil, screen: reading.screen), .screen, reading.screen)
+    }
+}
