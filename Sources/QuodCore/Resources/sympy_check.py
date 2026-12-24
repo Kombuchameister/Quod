@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import cmath
+import functools
 import itertools
 import math
 import operator
@@ -3291,8 +3292,59 @@ def _far_points(
             yield point
 
 
+_PLAIN = (sp.Add, sp.Mul, sp.Pow, sp.exp, sp.log, sp.sin, sp.cos, sp.tan, sp.sinh, sp.cosh, sp.tanh, sp.Abs, sp.conjugate, sp.re, sp.im)
+
+
+@functools.lru_cache(maxsize=64)
+def _at_once(entries: Tuple[Any, ...]) -> Optional[Tuple[List[sp.Symbol], Any]]:
+    """The entries of a matrix as one function of their symbols, with what they share worked out once. None where one has more than
+    plain functions in it, whose values need more care."""
+    nodes = [n for e in entries for n in sp.preorder_traversal(e)]
+    if any(n.args and not isinstance(n, _PLAIN) for n in nodes) or any(n.has(sp.nan, sp.zoo, sp.oo) for n in entries):
+        return None
+    names = sorted({n for n in nodes if isinstance(n, sp.Symbol)}, key=str)
+    return names, sp.lambdify(names, list(entries), modules=["mpmath"], cse=True)
+
+
+def _table_value(expr: Any, point: Dict[sp.Symbol, Any]) -> Any:
+    """The values of a matrix's entries, worked out together with 60 digits and with 90. None where the two do not agree."""
+    rows = [[expr[r, c] for c in range(expr.cols)] for r in range(expr.rows)] if isinstance(expr, sp.MatrixBase) else expr
+    if not isinstance(rows, list) or not all(isinstance(row, list) and all(isinstance(e, sp.Expr) for e in row) for row in rows):
+        return None
+    try:
+        made = _at_once(tuple(e for row in rows for e in row))
+        if made is None:
+            return None
+        names, work = made
+        values = []
+        for digits in (60, 90):
+            with mpmath.workdps(digits):
+                at = []
+                for n in names:
+                    real, imag = _as_fractions(sp.sympify(point[n])).as_real_imag()
+                    if not (real.is_Rational and imag.is_Rational):
+                        return None
+                    real, imag = mpmath.mpf(real.p) / real.q, mpmath.mpf(imag.p) / imag.q
+                    at.append(mpmath.mpc(real, imag) if imag else real)
+                values.append([mpmath.mpmathify(v) for v in work(*at)])
+        with mpmath.workdps(60):
+            size = max([abs(v) for v in values[1]] + [mpmath.mpf(1)])
+            if not mpmath.isfinite(size) or any(abs(a - b) > mpmath.mpf(10) ** -35 * size for a, b in zip(*values)):
+                return None
+            # Terms that cancel leave a little that is no digit of the result.
+            clean = [mpmath.mpf(0) if abs(v) < mpmath.mpf(10) ** -35 * size else _clean_mp(v) for v in values[1]]
+        cells = iter(clean)
+        return [[next(cells) for _ in row] for row in rows]
+    except Exception:
+        return None
+
+
 def _exact_value(expr: Any, point: Dict[sp.Symbol, Any]) -> Any:
     """The value of `expr` at a point to 30 digits, or None where that many cannot be had."""
+    if isinstance(expr, (list, tuple)):
+        return [_exact_value(e, point) for e in expr]
+    if isinstance(expr, sp.MatrixBase):
+        return [[_exact_value(expr[r, c], point) for c in range(expr.cols)] for r in range(expr.rows)]
     try:
         exact = {k: sp.Rational(v) if isinstance(v, sp.Float) else v for k, v in point.items()}
         value = expr.subs(exact).evalf(30, maxn=3000, strict=True)
@@ -8423,6 +8475,16 @@ def _run_single_pass(
         open_vars = [v for v in own if v not in reals and v not in counted]
         signed_vars = [v for v in own if v in reals and v not in counted and v not in neg_only and v not in pos_only]
 
+        def both_at(pt: Dict[sp.Symbol, Any], value: Any) -> Tuple[Any, Any, Optional[bool]]:
+            """Both sides at a point and whether they agree. Two matrices are worked out at once, which is much faster, and one entry
+            at a time only where that finds them to differ or gives nothing."""
+            if isinstance(lhs_eval, (list, sp.MatrixBase)) and isinstance(rhs_eval, (list, sp.MatrixBase)):
+                lv, rv = _table_value(lhs_eval, pt), _table_value(rhs_eval, pt)
+                if lv is not None and rv is not None and _compare_numeric(lv, rv, tolerance=tol):
+                    return lv, rv, True
+            lv, rv = value(lhs_eval, pt), value(rhs_eval, pt)
+            return lv, rv, _compare_numeric(lv, rv, tolerance=tol)
+
         def sample(flips: Sequence[sp.Symbol], turned: Sequence[sp.Symbol]) -> Tuple[int, Optional[Tuple[Dict[sp.Symbol, Any], List[sp.Symbol], Any, Any]]]:
             if flips:
                 groups: List[List[sp.Symbol]] = [[f] for f in flips] + [list(flips)]
@@ -8443,9 +8505,7 @@ def _run_single_pass(
                 pt = _draw_point(vars_list, assump_map, rng, flipped=frozenset(grp), turned=frozenset(turned))
                 if any(_eval_pred(p, pt) is False for p in assum_parts):
                     continue
-                lv = _eval_numeric(lhs_eval, pt)
-                rv = _eval_numeric(rhs_eval, pt)
-                ok = _compare_numeric(lv, rv, tolerance=tol)
+                lv, rv, ok = both_at(pt, _eval_numeric)
                 if ok is False and rough and tol is None and isinstance(diff, sp.Expr):
                     ok = bool(abs(lv - rv) <= mpmath.mpf("1e-9") * (_term_size(lhs_eval, pt) + _term_size(rhs_eval, pt)))
                 if ok is None:
@@ -8467,8 +8527,7 @@ def _run_single_pass(
                         return count, None
                     if any(_eval_pred(p, pt) is False for p in assum_parts):
                         continue
-                    lv, rv = _exact_value(lhs_eval, pt), _exact_value(rhs_eval, pt)
-                    ok = _compare_numeric(lv, rv, tolerance=tol)
+                    lv, rv, ok = both_at(pt, _exact_value)
                     if ok:
                         count += 1
                     elif ok is False:
@@ -8564,8 +8623,7 @@ def _run_single_pass(
                     parted["missed"] = True
                     break
                 value = _eval_numeric if k < len(plain) else _exact_value
-                lv, rv = value(lhs_eval, pt), value(rhs_eval, pt)
-                ok = _compare_numeric(lv, rv, tolerance=tol)
+                lv, rv, ok = both_at(pt, value)
                 if ok is False and rough and tol is None and isinstance(diff, sp.Expr):
                     ok = bool(abs(lv - rv) <= mpmath.mpf("1e-9") * (_term_size(lhs_eval, pt) + _term_size(rhs_eval, pt)))
                 if ok:

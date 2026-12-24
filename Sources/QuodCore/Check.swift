@@ -445,7 +445,9 @@ public enum Checker {
         let routine = routine ?? Routine.items(in: context, for: [step])
         func passes(_ answer: JSONValue?) -> Bool { passing.contains(answer?["tag"]?.stringValue ?? "") }
         // A step that passes without what was not found is told by that answer alone: how it passed, and at how many points.
-        let answer = without.flatMap { passes(all) && passes($0) ? $0 : nil } ?? all
+        // One that passes without it, and with it was only left open, passes too: more that is known takes nothing away.
+        let leftOpen = ["INCONCLUSIVE", "TIMEOUT", "OUT_OF_TIME", "UNSURE_ASSUMPTIONS"].contains(all["tag"]?.stringValue ?? "")
+        let answer = without.flatMap { (passes(all) || leftOpen) && passes($0) ? $0 : nil } ?? all
         func text(_ key: String) -> String { answer[key]?.stringValue ?? "" }
         let tag = text("tag")
         var result = StepResult(step: step, verdict: .unchecked, finding: "", readLeft: tidy(text("readLeft")), readRight: tidy(text("readRight")),
@@ -511,12 +513,23 @@ public enum Checker {
                 case "sizes":
                     let sizes = (answer["sizesTeX"]?.arrayValue ?? []).compactMap(\.text).map(tidy).filter { !$0.isEmpty }.map { "$\($0)$" }
                     (result.verdict, result.finding) = (.numeric, "Both sides were worked out for \(sizes.joined(separator: "; ")), with random values for the rest, and agreed in all \(points) tests. This was not proved for other sizes.\(only)")
+                case "examples":
+                    let sizes = (answer["sizesTeX"]?.arrayValue ?? []).compactMap(\.text).map(tidy).filter { !$0.isEmpty }.map { "$\($0)$" }
+                    let left = answer["unsettled"]?.intValue ?? 0
+                    (result.verdict, result.finding) = (.numeric, "Agrees in \(points) random example\(points == 1 ? "" : "s") that meet the assumptions"
+                        + (sizes.isEmpty ? "" : " (\(sizes.joined(separator: "; ")))") + ", but was not proved."
+                        + (left == 0 ? "" : " \(left) more \(left == 1 ? "was" : "were") left out, because a sum or a limit in \(left == 1 ? "it" : "them") did not settle on a value."))
                 case "operators":
                     (result.verdict, result.finding) = (.numeric, "Agrees across \(points) truncated operator test\(points == 1 ? "" : "s"), but was not proved.\(only)")
                 default:
                     (result.verdict, result.finding) = (.numeric, "Agrees at \(points) test point\(points == 1 ? "" : "s"), but was not proved.\(only)")
                 }
             }
+        case "SAMPLE":
+            let names = (answer["namesTeX"]?.arrayValue ?? []).compactMap(\.text).map { "$\(tidy($0))$" }.joined(separator: ", ")
+            result.verdict = .conditional
+            result.finding = "Agrees in \(answer["points"]?.intValue ?? 1) random examples if the members of the sample \(names) are independent of each other and all follow one distribution, "
+                + "which the context does not state. This was not proved."
         case "CONDITIONAL", "HOLDS_IF":
             result.verdict = .conditional
             let proved = answer["conditionProved"]?.boolValue ?? true
@@ -541,6 +554,8 @@ public enum Checker {
                 lead = !offsetTeX.isEmpty
                     ? "The two sides differ by a constant offset of $\(offsetTeX)$. "
                     : "The two sides differ. "
+            } else if relation == "order" {
+                lead = "The two sides differ by $\(tidy(text("termTeX")))$, which is not of the order of the remainder, $\(tidy(text("orderTeX")))$. "
             } else {
                 lead = relation == "claim" ? "The statement is false. " : "The two sides differ. "
             }
@@ -660,6 +675,12 @@ let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(
             }
             return result
         }
+        // What was taken to be a matrix or a vector from the way it is used, since the context does not say so.
+        let read = (answer["readAsTeX"]?.arrayValue ?? []).map { ($0.arrayValue ?? []).compactMap(\.text).map(tidy).filter { !$0.isEmpty }.map { "$\($0)$" }.joined(separator: ", ") }
+        if read.count == 2, read.contains(where: { !$0.isEmpty }), result.verdict != .unchecked {
+            result.finding += " The context does not say what everything is. From its use, "
+                + [read[0].isEmpty ? "" : "\(read[0]) was read as a matrix", read[1].isEmpty ? "" : "\(read[1]) was read as a vector"].filter { !$0.isEmpty }.joined(separator: " and ") + "."
+        }
         // A name on the left that means nothing elsewhere is given its meaning here, as in "Z = ...".
         if result.verdict == .wrong, isName(step.left), !mentions(step.left, in: step.right), !context.contains(where: { mentions(step.left, in: $0.code) }),
            !context.contains(where: { $0.gives(step.left, in: ([step.right] + context.map(\.wolfram)).joined(separator: " ; ")) }) {
@@ -670,7 +691,11 @@ let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(
         if result.verdict == .wrong {
             let expression = result.usedLeft + " " + result.usedRight + " " + step.left + " " + step.right
             let unknown = missing.filter { !$0.wolfram.isEmpty && mentions($0.wolfram, in: expression) }
-            if !unknown.isEmpty {
+            // Sides that differ by a number such as 2 are equal only where both are zero, whatever the names in them mean. A number of
+            // size 1 does not count, since a = -a is how papers show that a is zero.
+            let apart = answer["tag"]?.stringValue == "COUNTEREXAMPLE" && text("relation") == "ratio"
+                && !["-1", "I", "-I", "Complex(0,1)", "Complex(0,-1)", "", "1"].contains(text("factor").filter { $0 != " " })
+            if !unknown.isEmpty, !apart {
                 result.verdict = .needsContext
                 result.finding = "It does not hold as it stands, but the meaning of " + unknown.map { "$\($0.latex)$" }.joined(separator: ", ")
                     + " was not found, so that may be why. " + unknown.map(\.why).filter { !$0.isEmpty }.joined(separator: " ")
