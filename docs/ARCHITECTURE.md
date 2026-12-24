@@ -31,7 +31,21 @@ Plots take the same way through `Plot.swift`. **Check Again** starts at step 5 a
 
 These files are in `Sources/QuodCore/Resources`. The model always writes Wolfram Language, for both engines.
 
-A worker stays ready between checks and stops after a few minutes without work. It runs under `sandbox-exec`: no network, no writing to the home folder except for what Wolfram's license needs, and no reading of folders such as Documents, Mail and the keychains.
+A worker stays ready between checks and stops after a few minutes without work. If it says nothing until its time limit is over, it is ended and the next check gets a new one. It runs under `sandbox-exec`.
+
+### What the sandboxes allow
+
+| | Wolfram | SymPy |
+|---|---|---|
+| Network | Only this Mac (localhost) | None |
+| Writing | Its own temporary folder, `/tmp/MathLink`, and the folder `Paclets/Temporary` of Wolfram in `~/Library` | Its own temporary folder, and places outside the home folder that you can write to, such as `/tmp` |
+| Reading | Everything you can read, except the private folders | The same |
+
+The private folders are Documents, Desktop, Downloads, Pictures, Mail, Messages, Safari, the keychains, iCloud Drive, the data of sandboxed apps, and a few that hold keys or sign-ins, such as `~/.ssh`. They are listed in the two profiles.
+
+Wolfram's kernel draws pictures through a second program, its front end, and talks to it through localhost and `/tmp/MathLink`. The profile can not tell the front end from other programs, so the kernel could also reach a server that you run on this Mac. Checking the license takes neither writing nor a network.
+
+Before Wolfram code runs, `worker.wl` also refuses it by name if it uses functions that reach files, programs, connections or other kernels, or that run code held in text. That list is a second barrier and may miss something. The sandbox is what limits the damage.
 
 ### If macOS drops `sandbox-exec`
 

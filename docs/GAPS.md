@@ -15,10 +15,10 @@ What is missing or weak in Quod, and what has to be done about it before each st
 | Area | Public repository | Next | Later |
 |---|---|---|---|
 | Setup | | | |
-| Checking | | | |
+| Checking | | C14 | C15 |
 | Reading | | P1, P2, P3, P4, P5 | |
 | Distribution | D1 | D6 | |
-| App | | A4 | A5 |
+| App | | A4, A13, A14 | A5 |
 | Documentation | | | |
 
 Quod is meant to be built from source. A signed download and tests on other Macs are not planned, so S2, S5, D2 and D5 were dropped.
@@ -53,6 +53,15 @@ Recorded answers for 21 equations from papers, checked again without a model. A 
 - [x] **C6. False steps were often left open.** Wolfram now calls 37 of 47 wrong, and SymPy 23. Part of this is a new rule: a step whose sides differ by one constant factor is wrong, even with unnamed functions in it. Most of the 47 were made false by a constant factor, so errors of other kinds are caught less often than this figure says.
 - [x] **C7. Some checks were slow.** The slowest recorded equation takes 20 s on Wolfram (40 s before) and 14 s on SymPy (61 s before).
 - [x] **C8. A false step could pass by luck, and a true one could be called wrong.** Random numbers rarely met some signs and never a condition such as `c == 3`, and a false inequality about vectors could hold in the few examples tried. These cases are now looked for. A step such as `Sqrt[c^2] = c` in front of a matrix was called wrong when nothing was said about `c`, and is now Conditional. Fixed on both engines, and tested in true and false versions.
+- [x] **C9. A quote was found on a page that says the opposite.** Looking it up ignored signs, numbers and "not", so "x > 0" was found where the page says "x < 0", and what relied on it was Verified. A quote is now refused where the page has another sign, number, exponent or negation in its place. Symbols that the PDF's text lost still do not matter. (`afb1a94`)
+- [x] **C10. Two assumptions under one name passed for one.** If only one of them was in the paper, the other counted as found too. Each is now kept apart, and a step that relies on one that was not found is Conditional and names it. (`ba7b5ae`)
+- [x] **C11. A second reading could drop a step already found wrong.** When some steps can not be read, the model is asked again. Its second answer now counts only if every step that could be read is still there with the same claim and the same outcome. (`a97928a`)
+- [x] **C12. `Pi = 3` was True by Definition.** Wolfram's built-in constants are no longer taken as new names. Where the letter may be the paper's own, as in `E = m c^2`, the step is Missing Context and says that the letter was read as the constant. (`ba7b5ae`, `e80666b`)
+- [x] **C13. Sums without a value passed.** A geometric sum for `x > 1` was Verified by Wolfram and Numerically Consistent with SymPy, which also passed `1 - 1 + 1 - … = 1/2`. Both engines now look at the terms far out. A sum or integral to infinity that has no value is Could Not Check, and one that has a value only for some letters is Conditional, or Could Not Check where the condition was not found. SymPy may miss a sum that grows very slowly, such as that of `1/(n Log[n])`. (`a408ec9`)
+- [ ] **C14. The script exported for SymPy can disagree with the check.** It keeps some assumptions only as comments and takes the first of several solutions, so it can print `True` where the check found several cases. The app says that the script is shorter and does not repeat all tests.
+  *Done when:* the script gives the check's own conclusion for several solutions, for assumptions and for conditional steps, or is not offered there.
+- [ ] **C15. The figures above can hide a missing trial.** `Scripts/papers.py` counts the false steps it planned, not those that were tried, and changing a side that is zero in disguise changes nothing.
+  *Done when:* missing, failed and unchanged trials are counted on their own, and the totals must add up.
 
 ## Reading the page
 
@@ -81,6 +90,7 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 - [x] **D7. There was no way to learn of a new version.** The README now says how to update and how to follow releases on GitHub.
 - [x] **D8. The engines' sandbox uses `sandbox-exec`,** which Apple has marked as deprecated. There is now a [tested plan](ARCHITECTURE.md#if-macos-drops-sandbox-exec) for replacing it. If the tool is missing, Quod says so and runs nothing.
 - [x] **D9. Every commit shows the author's email address.** Decided: it stays, and the history is not rewritten.
+- [x] **D10. Wolfram's sandbox was wider than the documents said.** The kernel could write to most of `~/Library`, including Quod's own folder, and functions such as `CopyDirectory` were not refused by name. It can now write only to its own temporary folder, to `/tmp/MathLink` and to one scratch folder of Wolfram, and many more functions are refused. Wolfram 15.0 and Mathematica 13.2 still start, find their license and draw. What stays open is listed in [ARCHITECTURE.md](ARCHITECTURE.md#what-the-sandboxes-allow). (`3ddce6c`)
 
 ## App
 
@@ -92,6 +102,16 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 - [ ] **A5. Use with VoiceOver has not been tried by ear.** Low priority: take it after the other entries under Later. The selection can now be made with the keyboard, results are announced, and a test checks that every control in the result window and the setup guide has a name.
   *Done when:* a check has been made, read and corrected with VoiceOver on (step 8 of [LIVE_TESTS.md](LIVE_TESTS.md)).
 - [x] **A6. Messages had contractions.** Decided: Quod shows none. A test keeps them out. The instructions for the model still have some, since changing those would make every recording outdated.
+- [x] **A7. Attaching or removing a PDF skipped the notice for a new provider.** Both now ask first, and each request goes to the provider that was agreed to, even if another is chosen meanwhile. (`3101c83`)
+- [x] **A8. With two open PDFs of the same name, either could be taken for the paper.** Now neither is. (`74405d1`)
+- [x] **A9. A check that was stopped could still ask the model.** It now starts no program and sends nothing, and it does not overwrite a newer selection. (`3101c83`)
+- [x] **A10. A math engine that fell silent held up the check past its time limit.** The limit itself now ends the wait, and the next check gets a new worker. (`f79ca4e`)
+- [x] **A11. The panel said that only the selection was read, though a picture of the window was sent too.** It now says what was sent. Results saved earlier keep the old text. (`023ea7a`)
+- [x] **A12. An edited plan could be copied or saved with the old results.** Copy Markdown and the plot's exports are now off until it has been checked or drawn again. (`4e217e3`)
+- [ ] **A13. History can pair a result with the wrong paper, and clearing it can leave files behind.** After a PDF was attached or removed, an entry opened again in the same session still has the earlier paper, so Read Again uses that one. If the history's index can not be read, clearing it leaves the saved results in `~/Library/Application Support/Quod`.
+  *Done when:* a result and its selection are saved together, and clearing removes every file of the history, both with tests.
+- [ ] **A14. A clipboard check may take an unrelated paper.** It uses the document in the frontmost window, even if the formula was copied from another one, and sends that document's text to the model.
+  *Done when:* the user sees which paper would be sent and can leave it out, or it is sent only if the formula is found in it.
 
 ## Documentation
 

@@ -142,7 +142,7 @@ If you do not already have Mathematica installed, you can set up the free **Wolf
 
 Quod says what it sends, and to whom, before your first check with each provider.
 
-**Sent to your chosen AI provider on each check or plot:** your selection, the paper's text, and images of relevant pages. If no backing paper is found, a screenshot of the window is sent instead. Do not use Quod on unpublished manuscripts or confidential documents you are not permitted to share with that provider.
+**Sent to your chosen AI provider on each check or plot:** your selection, the paper's text, and images of relevant pages. If no backing paper is found, a screenshot of the window is sent instead, and the result says so. A check of the clipboard sends no screenshot, but it does send the paper in the frontmost window if there is one. Do not use Quod on unpublished manuscripts or confidential documents you are not permitted to share with that provider.
 
 **Stored locally on your Mac:**
 
@@ -150,7 +150,9 @@ Quod says what it sends, and to whom, before your first check with each provider
 - Remembered definitions per paper, clearable in Settings.
 - Your API key, if used, in the macOS Keychain.
 
-All symbolic and numeric execution runs inside a macOS sandbox with no network access. Quod has no backend server and collects no telemetry.
+The math runs on your Mac in a macOS sandbox. SymPy has no network access. Wolfram can not reach the internet, but it can reach other programs on your Mac through localhost, which it needs to draw plots. Neither engine can change your files in the home folder or read folders such as Documents, Mail and the keychains. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#what-the-sandboxes-allow) lists exactly what they can do.
+
+Quod has no backend server and collects no telemetry.
 
 ## Development
 

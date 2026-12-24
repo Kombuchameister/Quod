@@ -25,7 +25,7 @@ Active implementation plan for the selected **Tier 1** improvements and all **Ti
   - `check.wl` — Symbolic/numeric verification, assumption consistency check, equation solving, counterexample detection
   - `plot.wl` — Plotting pipeline (line, parametric, surface, contour, density, vector, implicit) + PNG/PDF rendering
   - `worker.wl` — Sandboxed Wolfram worker (context isolation, blocked host symbols, time/memory limits)
-  - `sandbox.sb` — `sandbox-exec` profile denying sensitive reads, writes outside `~/Library` & `WORK_DIR`, and non-localhost network
+  - `sandbox.sb` — `sandbox-exec` profile denying sensitive reads, writes outside `WORK_DIR` and what the front end needs, and non-localhost network
 - **`Sources/Quod/`** — macOS menu bar app (SwiftUI + AppKit):
   - `QuodApp.swift` — Menu bar status item, global hotkeys, floating `ResultPanel` management
   - `CheckModel.swift` / `PlotModel.swift` — `@MainActor` state machines for check & plot flows
