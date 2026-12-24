@@ -34,9 +34,9 @@ struct Routine: Equatable {
     func concerns(_ step: PlannedStep, _ context: [ContextItem]) -> Bool {
         var text = Self.text(of: step, context)
         // A size stands in the declaration of a matrix, not in the step.
-        for item in context where item.kind == .domain && item.wolfram.hasPrefix("Element[") {
-            let declared = Self.split(String(item.wolfram.dropFirst(8).dropLast()), at: ",")
-            if declared.count == 2, Self.names(in: declared[0]).contains(where: { Checker.mentions($0, in: text) }) { text += " ; " + item.wolfram }
+        for part in context.filter({ $0.kind == .domain }).flatMap({ Self.conjuncts($0.wolfram) }) {
+            let declared = Self.inside("Element[", part).map { Self.split($0, at: ",") } ?? []
+            if declared.count == 2, Self.names(in: declared[0]).contains(where: { Checker.mentions($0, in: text) }) { text += " ; " + part }
         }
         return parts.contains { part in Self.names(in: part.subject).contains { Checker.mentions($0, in: text) } }
     }
@@ -87,22 +87,38 @@ struct Routine: Equatable {
         return pieces.map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
+    /// What stands inside the bracket that ends `opening`, as in "Element[", where the code begins with it and that very bracket is closed
+    /// by the last character. So (a) + (b) isn't taken for one bracket, nor f[x] f[y] for one call.
+    static func inside(_ opening: String, _ code: String) -> String? {
+        let code = code.trimmingCharacters(in: .whitespaces)
+        guard code.hasPrefix(opening), code.count > opening.count else { return nil }
+        var depth = 1
+        let rest = code.dropFirst(opening.count)
+        for at in rest.indices {
+            if "([{".contains(rest[at]) { depth += 1 } else if ")]}".contains(rest[at]) { depth -= 1 }
+            if depth == 0 { return rest.index(after: at) == rest.endIndex ? String(rest[..<at]) : nil }
+        }
+        return nil
+    }
+
     static func conjuncts(_ code: String) -> [String] {
         let code = code.trimmingCharacters(in: .whitespaces)
-        if code.hasPrefix("And["), code.hasSuffix("]") { return split(String(code.dropFirst(4).dropLast()), at: ",").flatMap(conjuncts) }
-        return split(code, at: "&&").flatMap { $0.hasPrefix("(") && $0.hasSuffix(")") ? conjuncts(String($0.dropFirst().dropLast())) : [$0] }
+        if let all = inside("And[", code) { return split(all, at: ",").flatMap(conjuncts) }
+        if let all = inside("(", code) { return conjuncts(all) }
+        let parts = split(code, at: "&&")
+        return parts.count == 1 ? parts : parts.flatMap(conjuncts)
     }
 
     /// One condition, or nil where it says more than a routine one does.
     private static func read(_ code: String, defined: Set<String>, sizes: Set<String>, divisors: Set<String>) -> [Part]? {
         // A name that stands for something is not free to be real or positive: that would say something of what it stands for.
         func free(_ name: String) -> Bool { Checker.isName(name) && !defined.contains(bare(name)) }
-        if code.hasPrefix("Element["), code.hasSuffix("]") {
-            let arguments = split(String(code.dropFirst(8).dropLast()), at: ",")
+        if let element = inside("Element[", code) {
+            let arguments = split(element, at: ",")
             guard arguments.count == 2 else { return nil }
             var subject = arguments[0]
-            if subject.hasPrefix("{"), subject.hasSuffix("}") { subject = String(subject.dropFirst().dropLast()) }
-            if subject.hasPrefix("Alternatives["), subject.hasSuffix("]") { subject = String(subject.dropFirst(13).dropLast()) }
+            subject = inside("{", subject) ?? subject
+            subject = inside("Alternatives[", subject) ?? subject
             let names = split(subject, at: ",").flatMap { split($0, at: "|") }
             guard !names.isEmpty, names.allSatisfy(free) else { return nil }
             switch arguments[1] {
@@ -121,13 +137,12 @@ struct Routine: Equatable {
         }
         let finite = split(code, at: "<")
         if finite.count == 2, finite[1] == "Infinity" {
-            var moment = finite[0]
-            if moment.hasPrefix("Abs["), moment.hasSuffix("]") { moment = String(moment.dropFirst(4).dropLast()) }
-            return moment.range(of: #"^(Expectation|Variance)\[.*\]$"#, options: .regularExpression) != nil ? [Part(kind: .finite, subject: finite[0])] : nil
+            let moment = inside("Abs[", finite[0]) ?? finite[0]
+            return (inside("Expectation[", moment) ?? inside("Variance[", moment)) != nil ? [Part(kind: .finite, subject: finite[0])] : nil
         }
         var sides = split(code, at: "!=")
         if sides.count == 1 { sides = split(code, at: #"\[NotEqual]"#) }
-        if code.hasPrefix("Unequal["), code.hasSuffix("]") { sides = split(String(code.dropFirst(8).dropLast()), at: ",") }
+        if let unequal = inside("Unequal[", code) { sides = split(unequal, at: ",") }
         if sides.count == 2, let at = sides.firstIndex(of: "0"), divisors.contains(bare(sides[1 - at])) { return [Part(kind: .nonzero, subject: sides[1 - at])] }
         return nil
     }
@@ -153,8 +168,8 @@ struct Routine: Equatable {
                     if "([{".contains(rest[end]) { depth += 1 } else if ")]}".contains(rest[end]) { if depth == 0 { break }; depth -= 1 }
                     end = rest.index(after: end)
                 }
-                for range in split(String(rest[..<end]), at: ",").dropFirst() where range.hasPrefix("{") && range.hasSuffix("}") {
-                    let limits = split(String(range.dropFirst().dropLast()), at: ",")
+                for range in split(String(rest[..<end]), at: ",").dropFirst().compactMap({ inside("{", $0) }) {
+                    let limits = split(range, at: ",")
                     if limits.count >= 2 { found.insert(limits.count == 2 ? limits[1] : limits[2]) }
                 }
             }
@@ -185,7 +200,7 @@ struct Routine: Equatable {
         }
         func add(_ divisor: String) {
             var divisor = divisor.trimmingCharacters(in: .whitespaces)
-            if divisor.hasPrefix("("), divisor.hasSuffix(")") { divisor = String(divisor.dropFirst().dropLast()) }
+            while let bare = inside("(", divisor) { divisor = bare.trimmingCharacters(in: .whitespaces) }
             guard !divisor.isEmpty else { return }
             found.insert(bare(divisor))
             // A product is not zero only where no factor is, so each factor is divided by as well. A sum is divided by only whole.
@@ -230,10 +245,10 @@ struct Routine: Equatable {
         // A product factor by factor. The signs of a sum stand between spaces, and stay as they are.
         let factors = split(code, at: "*").flatMap { split($0, at: " ") }.filter { !$0.isEmpty }
         if factors.count > 1 { return factors.map(tex).joined(separator: " ") }
-        if code.hasPrefix("("), code.hasSuffix(")") { return "\\left(" + tex(String(code.dropFirst().dropLast())) + "\\right)" }
-        if code.hasPrefix("Sqrt["), code.hasSuffix("]") { return "\\sqrt{" + tex(String(code.dropFirst(5).dropLast())) + "}" }
-        if code.hasPrefix("Subscript["), code.hasSuffix("]") {
-            let arguments = split(String(code.dropFirst(10).dropLast()), at: ",")
+        if let bracket = inside("(", code) { return "\\left(" + tex(bracket) + "\\right)" }
+        if let root = inside("Sqrt[", code) { return "\\sqrt{" + tex(root) + "}" }
+        if let whole = inside("Subscript[", code) {
+            let arguments = split(whole, at: ",")
             if arguments.count > 1 { return tex(arguments[0]) + "_{" + arguments.dropFirst().map { tex($0.replacingOccurrences(of: "\"", with: "")) }.joined(separator: ",") + "}" }
         }
         for (head, open, close) in [("Expectation[", #"\mathbb{E}\left["#, #"\right]"#), ("Variance[", #"\operatorname{Var}\left["#, #"\right]"#),
@@ -241,12 +256,11 @@ struct Routine: Equatable {
             // The call may be raised to a power, as in Abs[A]^2.
             let whole = split(code, at: "^")
             if whole.count == 2 { return tex(whole[0]) + "^{" + tex(whole[1]) + "}" }
-            if code.hasSuffix("]") { return open + tex(String(code.dropFirst(head.count).dropLast())) + close }
+            if let argument = inside(head, code) { return open + tex(argument) + close }
         }
         let powers = split(code, at: "^")
         if powers.count == 2 { return tex(powers[0]) + "^{" + tex(powers[1]) + "}" }
-        if code.hasPrefix("\\["), code.hasSuffix("]") {
-            var name = String(code.dropFirst(2).dropLast())
+        if var name = inside("\\[", code) {
             if name == "HBar" { return "\\hbar" }
             if name.hasPrefix("Curly") { return "\\var" + name.dropFirst(5).lowercased() }
             let capital = name.hasPrefix("Capital")

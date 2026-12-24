@@ -14,10 +14,7 @@ struct Premise {
     /// The statements of an item read off the selection without a quote, and what else it says.
     static func split(_ item: ContextItem, claims: [String]) -> (stated: [String], declared: [String]) {
         guard item.grounding == .screen, item.quote.isEmpty else { return ([], [item.wolfram]) }
-        if item.kind == .definition {
-            let name = item.parameters.isEmpty ? item.symbol : "\(item.symbol)[\(item.parameters.joined(separator: ", "))]"
-            return (["\(name) == (\(item.wolfram))"], [])
-        }
+        if item.kind == .definition { return ([ContextItem.equation(of: item.symbol, parameters: item.parameters, as: item.wolfram)], []) }
         // Where a step claims a property, such as that something is real, a declaration can be its claim again.
         let onlyComparisons = claims.allSatisfy(compares)
         var stated: [String] = [], declared: [String] = []
@@ -46,8 +43,10 @@ struct Premise {
     }
 
     /// The context without what only the selection states, the steps as they are checked with that, what was held back, and what each
-    /// step can be tried with.
-    static func apart(_ steps: [PlannedStep], _ grounded: [ContextItem]) -> (context: [ContextItem], steps: [PlannedStep], held: Set<String>, premises: [Premise]) {
+    /// step can be tried with. An equation that is itself what a step claims is among "claimed": the step is checked for it, not with
+    /// it, so it is neither held back from that step nor given to any other.
+    static func apart(_ steps: [PlannedStep], _ grounded: [ContextItem])
+        -> (context: [ContextItem], claimed: [ContextItem], steps: [PlannedStep], held: Set<String>, premises: [Premise]) {
         let claims = steps.compactMap(claim(of:))
         var context: [ContextItem] = [], stated: [(item: ContextItem, parts: [String], declared: [String])] = []
         for item in grounded {
@@ -82,7 +81,8 @@ struct Premise {
             }
             premises += tried.prefix(4)
         }
-        return (context, alone, held, premises)
+        let own = Set(steps.filter { claim(of: $0) == nil }.flatMap(\.equations))
+        return (context, grounded.filter { held.contains($0.id) && own.contains($0.id) && $0.kind != .definition }, alone, held, premises)
     }
 
     /// The step with this one statement, and the context to check it with.

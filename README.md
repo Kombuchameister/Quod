@@ -22,7 +22,9 @@ The floating result panel displays:
 
 - A verdict for each step, with diagnostic details (such as sign flips, constant factors, or offsets) when a step fails.
 - The exact expressions and assumptions passed to the algebra engine, each linked to the page where it appeared. Click a page badge to inspect the highlighted quote in context.
-- Controls to edit any expression or assumption and re-verify without calling the AI, copy the CAS script or a Markdown summary, pin the window for side-by-side comparison, or check an equation from your clipboard.
+- Controls to edit any expression or assumption and re-verify without calling the AI, copy the CAS script or a Markdown summary, or pin the window for side-by-side comparison.
+
+You can also check an equation from your clipboard, from the menu bar menu.
 
 ### What a green badge means
 
@@ -46,7 +48,7 @@ Quod's end-to-end accuracy has not yet been formally benchmarked on published pa
 
 When you want intuition for a formula rather than a proof, press `⌃⌥P` (or press `Tab` while dragging) and select the expression. Quod reads the formula and its parameter definitions from the paper and draws it in a floating panel.
 
-You get interactive sliders for constants and parameters (with log-scale toggles and range zoom), and you can export the plot as PNG, vector PDF, LaTeX, or a Mathematica script.
+You get interactive sliders for constants and parameters (with log-scale toggles and range zoom), and you can export the plot as PNG, vector PDF, LaTeX, or a script for the engine that drew it (Mathematica or Python).
 
 ## How Quod finds the paper
 

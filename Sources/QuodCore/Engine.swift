@@ -147,6 +147,34 @@ public struct Engine: Sendable {
         }
     }
 
+    typealias Checked = (results: [StepResult], kernel: String, shown: [String: String], script: String, active: ActiveMathBackend)
+
+    /// Checks a plan. Where code can't be read, the model gets one chance to write it properly. "again" asks it and gives the plan to
+    /// use then. If only some steps couldn't be read, the rest are done, and a second try that is no better leaves them as they are.
+    func checked(_ plan: Plan, again: (WolframRefusal) async throws -> Plan,
+                 run: (Plan) async throws -> Checked) async throws -> (plan: Plan, checked: Checked) {
+        var first: Checked?
+        var refusal: WolframRefusal
+        func unread(_ checked: Checked) -> Int { checked.results.filter { $0.refusal != nil }.count }
+        do {
+            let done = try await run(plan)
+            guard let message = done.results.compactMap(\.refusal).first else { return (plan, done) }
+            first = done
+            refusal = WolframRefusal(message: message, fromSymPy: done.active == .sympy)
+        } catch let whole as WolframRefusal {
+            refusal = whole
+        }
+        do {
+            let better = try await again(refusal)
+            let second = try await run(better)
+            if let first, second.results.isEmpty || unread(second) >= unread(first) { return (plan, first) }
+            return (better, second)
+        } catch {
+            guard let first, !(error is CancellationError), !Task.isCancelled else { throw error }
+            return (plan, first)
+        }
+    }
+
     /// What the model answered about a selection, with what is needed to judge the answer and to ask once more.
     struct Reading {
         var question: Question
@@ -260,21 +288,18 @@ public struct Engine: Sendable {
                           kernel: "", seconds: Date().timeIntervalSince(start), paperKey: paper?.key, contextStatus: selection.contextStatus)
         }
 
-        var checked: (results: [StepResult], kernel: String, shown: [String: String], script: String, active: ActiveMathBackend)
-        do {
-            checked = try await runCheckWithBackend(steps: plan.steps, context: plan.context, missing: plan.missing, progress: progress)
-        } catch let refusal as WolframRefusal {
-            // The expression syntax was at fault: the model gets one chance to write it properly.
+        let checked: Checked
+        (plan, checked) = try await self.checked(plan, again: { refusal in
             question.ask = """
             Prepare the selection for checking. An earlier answer was refused: \(refusal.message)
             That answer was: \(String(decoding: try answer.data(), as: UTF8.self))
             \(refusal.correction)
             """
             (answer, model) = try await client.ask(question)
-            plan = Planner.plan(from: answer, model: model, paper: paper, page: page, screen: screen)
+            var plan = Planner.plan(from: answer, model: model, paper: paper, page: page, screen: screen)
             Self.applyUserGlossary(&plan.context, from: savedGlossary)
-            checked = try await runCheckWithBackend(steps: plan.steps, context: plan.context, missing: plan.missing, progress: progress)
-        }
+            return plan
+        }, run: { try await self.runCheckWithBackend(steps: $0.steps, context: $0.context, missing: $0.missing, progress: progress) })
         var report = Report(plan: plan, results: checked.results, script: checked.script, paperTitle: paper?.title,
                             effort: client.effort, page: page, limits: limits, kernel: checked.kernel,
                             seconds: Date().timeIntervalSince(start), paperKey: paper?.key, contextStatus: selection.contextStatus,
@@ -358,10 +383,8 @@ public struct Engine: Sendable {
                           paperKey: report.paperKey ?? paper?.key, contextStatus: report.contextStatus)
         }
 
-        var checked: (results: [StepResult], kernel: String, shown: [String: String], script: String, active: ActiveMathBackend)
-        do {
-            checked = try await runCheckWithBackend(steps: plan.steps, context: plan.context, missing: plan.missing, progress: progress)
-        } catch let refusal as WolframRefusal {
+        let checked: Checked
+        (plan, checked) = try await self.checked(plan, again: { refusal in
             question.ask = """
             The updated answer was refused: \(refusal.message)
             That answer was: \(String(decoding: try answer.data(), as: UTF8.self))
@@ -369,11 +392,11 @@ public struct Engine: Sendable {
             Keep the user's instruction: "\(instruction)"
             """
             (answer, model) = try await client.ask(question)
-            plan = Planner.plan(from: answer, model: model, paper: paper, page: report.page, screen: screen)
+            var plan = Planner.plan(from: answer, model: model, paper: paper, page: report.page, screen: screen)
             Self.preserveUserGrounding(&plan.context, from: report.plan.context)
             Self.applyUserGlossary(&plan.context, from: savedGlossary)
-            checked = try await runCheckWithBackend(steps: plan.steps, context: plan.context, missing: plan.missing, progress: progress)
-        }
+            return plan
+        }, run: { try await self.runCheckWithBackend(steps: $0.steps, context: $0.context, missing: $0.missing, progress: progress) })
         var updated = Report(plan: plan, results: checked.results, script: checked.script,
                              paperTitle: report.paperTitle, effort: client.effort, page: report.page, limits: report.limits,
                              kernel: checked.kernel, seconds: Date().timeIntervalSince(start),
