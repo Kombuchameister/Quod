@@ -81,7 +81,7 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 - [x] **D3. The app's identifier was a placeholder.** It is now `io.github.kombuchameister.quod`.
 - [x] **D4. It was not said that Quod is for Apple silicon.** The README now says so, and that Intel Macs are not tested.
 - [ ] **D6. Tests run only by hand.** `.github/workflows/tests.yml` now runs them on every push, with SymPy on Python 3.9 and 3.13. A rehearsal on this Mac, without Wolfram and on Python 3.9, passed: 208 tests passed, and the 119 that need Wolfram were skipped. The one that needs a keychain was run separately.
-  *Done when:* it has passed on GitHub.
+  *Done when:* it has passed on GitHub. That waits for D1, since test minutes on Macs count tenfold while the repository is private.
 - [x] **D7. There was no way to learn of a new version.** The README now says how to update and how to follow releases on GitHub.
 - [x] **D8. The engines' sandbox uses `sandbox-exec`,** which Apple has marked as deprecated. There is now a [tested plan](ARCHITECTURE.md#if-macos-drops-sandbox-exec) for replacing it. If the tool is missing, Quod says so and runs nothing.
 - [x] **D9. Every commit shows the author's email address.** Decided: it stays, and the history is not rewritten.
@@ -93,7 +93,7 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 - [x] **A3. There was no About window.** The menu now has one, with the version, the license and where to report a problem.
 - [ ] **A4. The live app has not been tested as a whole since the latest changes to the checker.** The list is in [LIVE_TESTS.md](LIVE_TESTS.md). Done so far: Quod finds and reads the sample page in Preview, Safari and Chrome. Open: Firefox, where the one try found no paper, Zotero, Skim, two displays, light mode, and everything that needs a model request.
   *Done when:* the whole list has been gone through.
-- [ ] **A5. Use with VoiceOver has not been tried by ear.** The selection can now be made with the keyboard, results are announced, and a test checks that every control in the result window and the setup guide has a name.
+- [ ] **A5. Use with VoiceOver has not been tried by ear.** Low priority: take it after the other entries under Later. The selection can now be made with the keyboard, results are announced, and a test checks that every control in the result window and the setup guide has a name.
   *Done when:* a check has been made, read and corrected with VoiceOver on (step 8 of [LIVE_TESTS.md](LIVE_TESTS.md)).
 - [x] **A6. Messages had contractions.** Decided: Quod shows none. A test keeps them out. The instructions for the model still have some, since changing those would make every recording outdated.
 
