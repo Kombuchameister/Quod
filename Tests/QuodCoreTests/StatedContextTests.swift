@@ -31,9 +31,9 @@ final class StatedContextTests: XCTestCase {
         ]).check(sympy: false)
     }
 
-    func testSymPyLeavesNamedDistributionsOpen() async throws {
+    func testSymPyWritesNamedDistributionsOut() async throws {
         try await StepTable(given: ["x \\[Distributed] UniformDistribution[{0, 1}]"], steps: [
-            ("Expectation[x^2]", "1/3", StepTable.open), ("Floor[x/2]", "0", StepTable.open),
+            ("Expectation[x^2]", "1/3", [.verified, .numeric]), ("Expectation[x^2]", "1/2", [.wrong]), ("Floor[x/2]", "0", StepTable.open),
             ("(x + 1)^2", "x^2 + 2 x + 1", [.verified]), ("y + y", "3 y", [.wrong]),
         ]).check(sympy: true)
     }
@@ -41,7 +41,7 @@ final class StatedContextTests: XCTestCase {
     private func checkMatrixEquations(sympy: Bool) async throws {
         let square = "Element[A, Matrices[{n, n}, Reals]]", vector = "Element[v, Vectors[n, Reals]]"
         let eigen: [(String, String, Set<Verdict>)] = [
-            ("A . A . v", "l^2 v", StepTable.open.union([.verified])), ("A . A . v", "l^3 v", StepTable.notPassed),
+            ("A . A . v", "l^2 v", StepTable.open.union([.verified, .numeric])), ("A . A . v", "l^3 v", StepTable.notPassed),
             ("A . A . v", "A . (A . v)", [.verified, .numeric]),
         ]
         try await StepTable(given: [square, vector, "A . v == l v"], steps: eigen).check(sympy: sympy)

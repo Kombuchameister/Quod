@@ -67,7 +67,7 @@ final class OldPythonTests: XCTestCase {
 
     func testEveryScriptIsReadByTheSystemPython() async throws {
         guard FileManager.default.isExecutableFile(atPath: system) else { throw XCTSkip("There is no system Python") }
-        for name in ["sympy_worker.py", "sympy_check.py", "sympy_plot.py", "wl_to_sympy.py"] {
+        for name in ["sympy_worker.py", "sympy_check.py", "sympy_examples.py", "sympy_plot.py", "wl_to_sympy.py"] {
             let file = try SymPyRunner.resource(name)
             let done = try await Subprocess.run(system, ["-I", "-c", "import sys; compile(open(sys.argv[1], encoding='utf-8').read(), sys.argv[1], 'exec')", file.path],
                                                 environment: Subprocess.environment(), directory: FileManager.default.temporaryDirectory, timeout: 60)

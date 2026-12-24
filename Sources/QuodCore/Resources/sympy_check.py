@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import cmath
+import functools
 import itertools
 import math
 import operator
@@ -19,6 +20,7 @@ try:
 except Exception:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
+import sympy_examples as examples
 import wl_to_sympy as wl
 
 
@@ -3291,8 +3293,59 @@ def _far_points(
             yield point
 
 
+_PLAIN = (sp.Add, sp.Mul, sp.Pow, sp.exp, sp.log, sp.sin, sp.cos, sp.tan, sp.sinh, sp.cosh, sp.tanh, sp.Abs, sp.conjugate, sp.re, sp.im)
+
+
+@functools.lru_cache(maxsize=64)
+def _at_once(entries: Tuple[Any, ...]) -> Optional[Tuple[List[sp.Symbol], Any]]:
+    """The entries of a matrix as one function of their symbols, with what they share worked out once. None where one has more than
+    plain functions in it, whose values need more care."""
+    nodes = [n for e in entries for n in sp.preorder_traversal(e)]
+    if any(n.args and not isinstance(n, _PLAIN) for n in nodes) or any(n.has(sp.nan, sp.zoo, sp.oo) for n in entries):
+        return None
+    names = sorted({n for n in nodes if isinstance(n, sp.Symbol)}, key=str)
+    return names, sp.lambdify(names, list(entries), modules=["mpmath"], cse=True)
+
+
+def _table_value(expr: Any, point: Dict[sp.Symbol, Any]) -> Any:
+    """The values of a matrix's entries, worked out together with 60 digits and with 90. None where the two do not agree."""
+    rows = [[expr[r, c] for c in range(expr.cols)] for r in range(expr.rows)] if isinstance(expr, sp.MatrixBase) else expr
+    if not isinstance(rows, list) or not all(isinstance(row, list) and all(isinstance(e, sp.Expr) for e in row) for row in rows):
+        return None
+    try:
+        made = _at_once(tuple(e for row in rows for e in row))
+        if made is None:
+            return None
+        names, work = made
+        values = []
+        for digits in (60, 90):
+            with mpmath.workdps(digits):
+                at = []
+                for n in names:
+                    real, imag = _as_fractions(sp.sympify(point[n])).as_real_imag()
+                    if not (real.is_Rational and imag.is_Rational):
+                        return None
+                    real, imag = mpmath.mpf(real.p) / real.q, mpmath.mpf(imag.p) / imag.q
+                    at.append(mpmath.mpc(real, imag) if imag else real)
+                values.append([mpmath.mpmathify(v) for v in work(*at)])
+        with mpmath.workdps(60):
+            size = max([abs(v) for v in values[1]] + [mpmath.mpf(1)])
+            if not mpmath.isfinite(size) or any(abs(a - b) > mpmath.mpf(10) ** -35 * size for a, b in zip(*values)):
+                return None
+            # Terms that cancel leave a little that is no digit of the result.
+            clean = [mpmath.mpf(0) if abs(v) < mpmath.mpf(10) ** -35 * size else _clean_mp(v) for v in values[1]]
+        cells = iter(clean)
+        return [[next(cells) for _ in row] for row in rows]
+    except Exception:
+        return None
+
+
 def _exact_value(expr: Any, point: Dict[sp.Symbol, Any]) -> Any:
     """The value of `expr` at a point to 30 digits, or None where that many cannot be had."""
+    if isinstance(expr, (list, tuple)):
+        return [_exact_value(e, point) for e in expr]
+    if isinstance(expr, sp.MatrixBase):
+        return [[_exact_value(expr[r, c], point) for c in range(expr.cols)] for r in range(expr.rows)]
     try:
         exact = {k: sp.Rational(v) if isinstance(v, sp.Float) else v for k, v in point.items()}
         value = expr.subs(exact).evalf(30, maxn=3000, strict=True)
@@ -6241,6 +6294,13 @@ class _Averages:
         def off(x: Any) -> Any:
             return _call("Plus", x, _call("Times", _MINUS, _call("Expectation", x)))
 
+        if h in _AVERAGE_HEADS and h != "Probability" and any(_head_name(a) == "Conditioned" for a in args):
+            # Given an event, an average is taken over the outcomes in it. Given another random quantity it is itself random, which the
+            # rules here know nothing of: see examples.outcomes.
+            a, b = args[0].args if _head_name(args[0]) == "Conditioned" else (None, None)
+            if h != "Expectation" or _head_name(b) not in ("Equal", "Unequal", "Less", "LessEqual", "Greater", "GreaterEqual", "And", "Or", "Not", "Element"):
+                raise _NoAverage()
+            return _call("Divide", _call("Expectation", _call("Times", a, _call("Boole", b))), _call("Expectation", _call("Boole", b)))
         if h == "Variance" and len(args) == 1:
             return _call("Expectation", _call("Power", off(args[0]), wl.Num("2")))
         if h == "StandardDeviation" and len(args) == 1:
@@ -7223,8 +7283,10 @@ def _run_single_pass(
     steps_in: Sequence[Dict[str, Any]],
     deadline: float,
     settled: Optional[Dict[int, Dict[str, Any]]] = None,
+    replaced: Optional[Dict[int, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """One answer for each step. The facts and the sides may be ASTs. Steps that are settled already are only written as maths here."""
+    """One answer for each step. The facts and the sides may be ASTs. Steps that are settled already are only written as maths here.
+    `replaced` has what some of the facts come to, such as those that name a distribution. They are shown as they were."""
     ctx = wl.WLContext()
     rng = random.Random(1)
 
@@ -7254,6 +7316,9 @@ def _run_single_pass(
             # the values themselves, so it stays, and leaves a step open that fails at other values.
             about_averages = _ast_has_head(read, _AVERAGE_HEADS | _SAID_HEADS) and not _ast_has_head(read, {"Distributed"})
             shown_instead[len(assum_asts)] = read if about_averages else None
+            if replaced and len(assum_asts) in replaced:
+                shown_instead[len(assum_asts)] = read
+                read, about_averages = replaced[len(assum_asts)], False
             assum_asts.append(wl.Sym("True") if about_averages else read)
         except wl.WLParseError as exc:
             unread.append((None, "", str(exc)))
@@ -8423,6 +8488,16 @@ def _run_single_pass(
         open_vars = [v for v in own if v not in reals and v not in counted]
         signed_vars = [v for v in own if v in reals and v not in counted and v not in neg_only and v not in pos_only]
 
+        def both_at(pt: Dict[sp.Symbol, Any], value: Any) -> Tuple[Any, Any, Optional[bool]]:
+            """Both sides at a point and whether they agree. Two matrices are worked out at once, which is much faster, and one entry
+            at a time only where that finds them to differ or gives nothing."""
+            if isinstance(lhs_eval, (list, sp.MatrixBase)) and isinstance(rhs_eval, (list, sp.MatrixBase)):
+                lv, rv = _table_value(lhs_eval, pt), _table_value(rhs_eval, pt)
+                if lv is not None and rv is not None and _compare_numeric(lv, rv, tolerance=tol):
+                    return lv, rv, True
+            lv, rv = value(lhs_eval, pt), value(rhs_eval, pt)
+            return lv, rv, _compare_numeric(lv, rv, tolerance=tol)
+
         def sample(flips: Sequence[sp.Symbol], turned: Sequence[sp.Symbol]) -> Tuple[int, Optional[Tuple[Dict[sp.Symbol, Any], List[sp.Symbol], Any, Any]]]:
             if flips:
                 groups: List[List[sp.Symbol]] = [[f] for f in flips] + [list(flips)]
@@ -8443,9 +8518,7 @@ def _run_single_pass(
                 pt = _draw_point(vars_list, assump_map, rng, flipped=frozenset(grp), turned=frozenset(turned))
                 if any(_eval_pred(p, pt) is False for p in assum_parts):
                     continue
-                lv = _eval_numeric(lhs_eval, pt)
-                rv = _eval_numeric(rhs_eval, pt)
-                ok = _compare_numeric(lv, rv, tolerance=tol)
+                lv, rv, ok = both_at(pt, _eval_numeric)
                 if ok is False and rough and tol is None and isinstance(diff, sp.Expr):
                     ok = bool(abs(lv - rv) <= mpmath.mpf("1e-9") * (_term_size(lhs_eval, pt) + _term_size(rhs_eval, pt)))
                 if ok is None:
@@ -8467,8 +8540,7 @@ def _run_single_pass(
                         return count, None
                     if any(_eval_pred(p, pt) is False for p in assum_parts):
                         continue
-                    lv, rv = _exact_value(lhs_eval, pt), _exact_value(rhs_eval, pt)
-                    ok = _compare_numeric(lv, rv, tolerance=tol)
+                    lv, rv, ok = both_at(pt, _exact_value)
                     if ok:
                         count += 1
                     elif ok is False:
@@ -8564,8 +8636,7 @@ def _run_single_pass(
                     parted["missed"] = True
                     break
                 value = _eval_numeric if k < len(plain) else _exact_value
-                lv, rv = value(lhs_eval, pt), value(rhs_eval, pt)
-                ok = _compare_numeric(lv, rv, tolerance=tol)
+                lv, rv, ok = both_at(pt, value)
                 if ok is False and rough and tol is None and isinstance(diff, sp.Expr):
                     ok = bool(abs(lv - rv) <= mpmath.mpf("1e-9") * (_term_size(lhs_eval, pt) + _term_size(rhs_eval, pt)))
                 if ok:
@@ -8945,13 +9016,301 @@ def _stands_apart(definitions: Sequence[str], facts: Sequence[str], claim: str, 
     return False
 
 
+def _principal_values(node: Any) -> Any:
+    """Integrals marked as principal values, put in as the numbers they are."""
+    def turned(n: Any) -> Any:
+        if _head_name(n) != "Integrate" or not any(_head_name(a) == "Rule" and a.args == (wl.Sym("PrincipalValue"), wl.Sym("True")) for a in n.args):
+            return n
+        refused = wl.WLParseError("Quod supports a principal value with SymPy only where it is over one variable and has no letters in it.")
+        over = [a for a in n.args[1:] if isinstance(a, wl.Lst)]
+        if len(over) != 1 or len(over[0].items) != 3 or examples.names(wl.Lst((n.args[0], *over[0].items))) != {getattr(over[0].items[0], "name", "")} or not isinstance(over[0].items[0], wl.Sym):
+            raise refused
+        ctx = wl.WLContext()
+        x = sp.Dummy("x", real=True)
+        body, low, high = (ctx.to_sympy(e, evaluate=True).subs(ctx.get_symbol(over[0].items[0].name), x) for e in (n.args[0], *over[0].items[1:]))
+        poles = _with_timeout(4.0, lambda: sorted(r for r in sp.solveset(1 / sp.together(body), x, sp.Interval.open(low, high))), None)
+        if poles is None or not all(p.is_real for p in poles) or not (low.is_finite and high.is_finite):
+            raise refused
+        # Around each pole, what is on its two sides is added up before it is integrated. The parts between them are as usual.
+        total = mpmath.mpf(0)
+        f = sp.lambdify(x, body, "mpmath")
+        with mpmath.workdps(30):
+            ends = [low, *poles, high]
+            at = [mpmath.mpf(sp.N(e, 30)) for e in ends]
+            gaps = [min(at[i] - at[i - 1], at[i + 1] - at[i]) / 3 for i in range(1, len(at) - 1)]
+            for i, gap in enumerate(gaps, 1):
+                near = [f(at[i] + gap / 10 ** k) + f(at[i] - gap / 10 ** k) for k in (4, 6)]
+                if abs(near[1]) > 100 * (1 + abs(near[0])):
+                    raise wl.WLParseError("This principal value does not exist: the integral diverges at a pole.")
+                total += mpmath.quad(lambda u, i=i: f(at[i] + u) + f(at[i] - u), [gap / 10 ** 12, gap / 100, gap])
+            for i in range(len(at) - 1):
+                start = at[i] + (gaps[i - 1] if i else 0)
+                stop = at[i + 1] - (gaps[i] if i < len(gaps) else 0)
+                total += mpmath.quad(f, mpmath.linspace(start, stop, 5))
+        if abs(total) < 1e-14:
+            return wl.Num("0")
+        return wl.Num(mpmath.nstr(total, 12, strip_zeros=False, min_fixed=-30, max_fixed=30))
+
+    return examples.rebuilt(node, turned)
+
+
+def _by_order(sides: Sequence[Any]) -> Optional[Dict[str, Any]]:
+    """Sides with a remainder such as O[x]^3 are equal where their difference has no term below it."""
+    if len(sides) != 2 or not any(_head_name(n) == "O" for s in sides for n in _ast_walk(s)):
+        return None
+    refused = {**_blank_answer(), "tag": "ERROR", "error": "", "reason": "SymPy could not expand both sides in one series, so the order of the remainder was not tested."}
+    orders: List[Tuple[str, int]] = []
+    around: Set[str] = set()
+    ctx = wl.WLContext()
+
+    def without(node: Any) -> Any:
+        """The side without its remainder, which may only stand as a term of its own."""
+        power = 1
+        inner = node
+        if _head_name(inner) == "Power" and _head_name(inner.args[0]) == "O" and isinstance(inner.args[1], wl.Num) and inner.args[1].raw.isdigit():
+            power, inner = int(inner.args[1].raw), inner.args[0]
+        if _head_name(inner) == "O" and len(inner.args) == 1:
+            of = inner.args[0]
+            if _head_name(of) == "Power" and isinstance(of.args[1], wl.Num) and of.args[1].raw.isdigit():
+                power, of = power * int(of.args[1].raw), of.args[0]
+            about = "0"
+            if _head_name(of) == "Divide" and of.args[0] == wl.Num("1"):  # O[1/n], for large n.
+                about, of = "large", of.args[1]
+                if _head_name(of) == "Power" and isinstance(of.args[1], wl.Num) and of.args[1].raw.isdigit():
+                    power, of = power * int(of.args[1].raw), of.args[0]
+            elif _head_name(of) == "Plus" and len(of.args) == 2 and isinstance(of.args[0], wl.Sym) and not _names_of(of.args[1]):  # O[x - 1]
+                about, of = str(-ctx.to_sympy(of.args[1], evaluate=True)), of.args[0]
+            if not isinstance(of, wl.Sym):
+                raise ValueError
+            around.add(about)
+            orders.append((of.name, power))
+            return wl.Num("0")
+        if _head_name(node) == "Plus":
+            return wl.Call(node.head, tuple(without(a) for a in node.args))
+        if any(_head_name(n) == "O" for n in _ast_walk(node)):
+            raise ValueError
+        return node
+
+    try:
+        plain = [without(s) for s in sides]
+        if len({n for n, _ in orders}) != 1 or len(around) != 1:
+            return refused
+        name, order = orders[0][0], min(k for _, k in orders)
+        x = ctx.get_symbol(name)
+        gap = ctx.to_sympy(plain[0], evaluate=True) - ctx.to_sympy(plain[1], evaluate=True)
+        if gap.atoms(sp.core.function.AppliedUndef):
+            return refused
+        at = next(iter(around))
+        u = sp.Dummy("u", positive=True) if at == "large" else sp.Dummy("u")
+        back = 1 / x if at == "large" else x - sp.sympify(at)
+        gap, x = gap.subs(x, 1 / u if at == "large" else u + sp.sympify(at)), u
+        # Enough terms are asked for, since a series by its first ones can lose some.
+        shown = _with_timeout(8.0, lambda: sp.expand(sp.series(gap, x, 0, order + 2).removeO()), None)
+        if shown is None or shown.has(sp.Integral, sp.Limit, sp.zoo, sp.nan, sp.oo):
+            return refused
+        low = [(sp.degree(t, x) if t.is_polynomial(x) else t.as_coeff_exponent(x)[1], t) for t in sp.Add.make_args(sp.collect(shown, x))]
+        if not all(k.is_number for k, _ in ((sp.sympify(k), t) for k, t in low)):
+            return refused
+        kept: Dict[Any, Any] = {}
+        for k, t in low:
+            if t != 0 and k < order:
+                kept[k] = kept.get(k, 0) + t
+        left = {k: t for k, t in ((k, sp.simplify(t)) for k, t in kept.items()) if t != 0}
+        if not left:
+            return {**_blank_answer(), "tag": "VERIFIED"}
+        first = left[min(left)]
+        point = {v: sp.Rational(7 + 3 * i, 5) for i, v in enumerate(sorted(first.free_symbols, key=str))}
+        if not abs(sp.N(first.subs(point), 20)) > 1e-12:
+            return refused
+        return {**_blank_answer(), "tag": "COUNTEREXAMPLE", "relation": "order", "at": "", "leftValue": "", "rightValue": "", "termTeX": ctx.format_latex(first.subs(x, back)), "orderTeX": ctx.format_latex(back ** order)}
+    except (wl.WLParseError, ValueError, TypeError, AttributeError, NotImplementedError, sp.PolynomialError):
+        return refused
+
+
+_OPEN = {"INCONCLUSIVE", "TIMEOUT", "NOTHING_RANDOM", "ERROR"}
+
+
+def _example_answer(found: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """What concrete examples showed, as an answer."""
+    ctx = wl.WLContext()
+
+    def shown_name(name: str) -> str:
+        name = re.sub(r"^WL_(.*)_given_\d+$", r"\1", name)
+        return name[3:].replace("_", " ") if name.startswith("WL_") else ctx.format_display(sp.Symbol(name))
+
+    def number(v: Any) -> str:
+        v = complex(v)
+        return f"{v.real:.6g}" if abs(v.imag) <= 1e-12 * (1 + abs(v)) else f"{v.real:.4g}{v.imag:+.4g}i"
+
+    def shown(v: Any) -> str:
+        if isinstance(v, bool):
+            return str(v)
+        v = v.of if isinstance(v, examples.Row) else v
+        if np.ndim(v) == 0:
+            return number(v)
+        return "{" + ", ".join(shown(x) for x in v) + "}"
+
+    if "layout" in found:
+        return {"tag": "ERROR", "reason": "Each side is the transpose of the other. Which one is right depends on how a derivative by a vector or a matrix is laid out, and the context does not say that."}
+    if "agrees" in found:
+        sizes = [", ".join(f"{_ident_latex_name(n)}={v}" for n, v in size) for size in found["sizes"]]
+        return {"tag": "NUMERIC_OK", "points": found["agrees"], "only": "", "domainKind": "examples", "unsettled": found["unsettled"], "sizesTeX": [s for s in sizes if s]}
+    if found["unread"]:
+        return {"tag": "UNREAD_ASSUMPTIONS", "unreadTeX": [_plain_tex(f) for f in found["unread"][:2]]}
+    left, right = ("", "") if found["claim"] else map(shown, found["differs"])
+    at = ", ".join(f"{shown_name(k)} = {shown(v)}" for k, v in list(found["at"].items())[:5] if np.size(v) <= 9)
+    out = {"tag": "NOT_FOR_ALL" if found["heads"] else "COUNTEREXAMPLE", "relation": "claim" if found["claim"] else "", "at": at, "leftValue": left, "rightValue": right}
+    if found["heads"]:
+        out.update({"withTeX": [], "namesTeX": sorted({_ident_latex_name(re.sub(r"^WL_(.*)_given_\d+$", r"\1", n)) for n in found["heads"]})})
+    return out
+
+
+def _outcome_answer(found: Dict[str, Any]) -> Dict[str, Any]:
+    if "differs" in found:
+        left, right = ("", "") if found["claim"] else (f"{float(v):.6g}" for v in found["differs"])
+        return {"tag": "COUNTEREXAMPLE", "relation": "claim" if found["claim"] else "", "at": "", "leftValue": left, "rightValue": right}
+    if found["sample"]:  # That they all follow one distribution is never said by being independent.
+        return {"tag": "SAMPLE", "apart": found["stated"], "namesTeX": [_ident_latex_name(n) for n in found["sample"]], "points": found["agrees"]}
+    return {"tag": "NUMERIC_OK", "points": found["agrees"], "only": "", "domainKind": "averages"}
+
+
 def _run_pass(p: Dict[str, Any], deadline: float) -> List[Dict[str, Any]]:
+    """One answer for each step. Those that a named distribution can be written out in go apart from the others, which may speak of the same
+    quantity outside an average."""
+    steps = p.get("steps", [])
+    if len(steps) < 2 or "Distributed" not in repr((steps, p.get("assumptions", []))):
+        return _run_group(p, deadline)
+    try:
+        rules = [r for r in (wl.parse_rule_ast(c) for c in p.get("definitions", [])) if r is not None and not wl.says_nothing(r)]
+        facts = [wl.parse_wl(a) if isinstance(a, str) else a for a in p.get("assumptions", [])]
+    except wl.WLParseError:
+        return _run_group(p, deadline)
+
+    def written_out(st: Dict[str, Any]) -> bool:
+        try:
+            sides = [wl.parse_wl(c) if isinstance(c, str) else c for c in ([st["claim"]] if st.get("claim") else [st["left"], st["right"]])]
+            return examples.with_laws([wl.substitute_ast(s, rules) for s in sides], facts) is not None
+        except (wl.WLParseError, KeyError):
+            return False
+
+    apart = [i for i, st in enumerate(steps) if written_out(st)]
+    if not 0 < len(apart) < len(steps):
+        return _run_group(p, deadline)
+    results: List[Dict[str, Any]] = [{} for _ in steps]
+    listed: Dict[str, Any] = {}
+    for group in (apart, [i for i in range(len(steps)) if i not in apart]):
+        share = 1.0 if results[apart[0]] else len(group) / len(steps)
+        got = _run_group({**p, "steps": [steps[i] for i in group]}, time.monotonic() + share * max(0.0, deadline - time.monotonic()))
+        listed.update({k: got[0].pop(k) for k in ("defsTeX", "assumTeX") if k in got[0]})
+        for i, answer in zip(group, got):
+            results[i] = answer
+    results[0].update(listed)
+    return results
+
+
+def _run_group(p: Dict[str, Any], deadline: float) -> List[Dict[str, Any]]:
     definitions, assumptions, steps = p.get("definitions", []), p.get("assumptions", []), p.get("steps", [])
     early = deadline - 0.2 * max(0.0, deadline - time.monotonic())
-    settled = _with_averages(definitions, assumptions, steps, early)
+
+    def read(code: Any) -> Any:
+        try:
+            return wl.parse_wl(code) if isinstance(code, str) else code
+        except wl.WLParseError:
+            return None
+
+    rules: List[wl.Rule] = []
+    lost = False
+    for c in definitions:
+        try:
+            rule = wl.parse_rule_ast(c)
+            if rule is not None and not wl.says_nothing(rule):
+                rules.append(rule)
+        except wl.WLParseError:
+            lost = True
+    lost = lost or any(rule.index for rule in rules) or wl.rules_are_circular(rules)
+    facts = [read(a) for a in assumptions]
+    asked: List[Optional[List[Any]]] = []
+    for st in steps:
+        claim = read(st["claim"]) if st.get("claim") else None
+        sides = list(claim.args) if _head_name(claim) == "Equal" and len(claim.args) == 2 else [claim] if st.get("claim") else [read(st.get("left") or ""), read(st.get("right") or "")]
+        asked.append(None if lost or None in sides or None in facts or st.get("equations") or st.get("tolerance") is not None else sides)
+    # Steps written anew first: averages over a named distribution, derivatives of a function that is given, and principal values.
+    anew, replaced, refused = list(steps), {}, {}  # type: List[Dict[str, Any]], Dict[int, Any], Dict[int, str]
+    ready = [i for i, a in enumerate(asked) if a is not None]
+    if len(ready) == len(steps):
+        plain = [s for a in asked for s in a or []]
+        known = [f for f in facts if f is not None]
+        put = [wl.substitute_ast(s, rules) for s in plain] if any(_ast_has_head(s, {"Distributed"}) for s in plain + known) else plain
+        law = examples.with_laws(put, known)
+        if law is not None:
+            put, replaced = law
+        else:
+            put = examples.with_slopes(plain, rules)
+            motions, used = examples.solutions(put, known, rules)
+            replaced = {i: wl.Sym("True") for i in used}
+            put = [wl.substitute_ast(s, motions) for s in put] if motions else put
+        place = 0
+        for i, sides in enumerate(asked):
+            mine = put[place:place + len(sides or [])]
+            place += len(mine)
+            try:
+                mine = [_principal_values(m) for m in mine]
+            except wl.WLParseError as exc:
+                refused[i] = str(exc)
+            except Exception:
+                refused[i] = "Quod could not work out this principal value with SymPy."
+            if mine != sides:
+                asked[i] = mine
+                numeric = any(_ast_has_head(m, {"Integrate"}) and "PrincipalValue" in repr(m) for m in sides or [])
+                anew[i] = {**({"claim": mine[0]} if len(mine) == 1 else {"left": mine[0], "right": mine[1]}), "tolerance": 1e-9 if numeric else None}
+    given_now = [_said for i, f in enumerate(facts) if f is not None for _said in [replaced.get(i, f)]]
+    settled = _with_averages(definitions, assumptions, anew, early) if not replaced else {}
     if not settled:
-        settled = _in_components(definitions, assumptions, steps, early) or _in_motion(definitions, assumptions, steps, early)
-    return _run_single_pass(definitions, assumptions, steps, deadline, settled)
+        settled = _in_components(definitions, assumptions, anew, early) or _in_motion(definitions, assumptions, anew, early) if anew == list(steps) else {}
+    settled = dict(settled or {})
+    put_in = [wl.substitute_ast(f, rules) for f in given_now] if not lost else []
+    rng = random.Random(7)
+    for i, sides in enumerate(asked):
+        if i in refused:
+            settled[i] = {**_blank_answer(), "tag": "ERROR", "error": refused[i], "reason": refused[i]}
+        elif sides is not None:
+            order = _by_order([wl.substitute_ast(s, rules) for s in sides])
+            if order is not None:
+                settled[i] = order
+            elif settled.get(i, {}).get("tag") in _OPEN and time.monotonic() < deadline - 2:
+                found = examples.outcomes([wl.substitute_ast(s, rules) for s in sides], put_in, rng, 5.0)
+                if found is not None:
+                    settled[i] = {**settled[i], "error": "", "reason": "", **_outcome_answer(found)}
+    results = _run_single_pass(definitions, assumptions, anew, deadline - min(8.0, 0.2 * max(0.0, deadline - time.monotonic())), settled, replaced)
+    for i, (answer, sides) in enumerate(zip(results, asked)):
+        if anew[i] is not steps[i]:
+            _as_written(answer, steps[i])
+        if sides is None or i in refused or answer.get("tag") not in _OPEN | {"UNREAD_ASSUMPTIONS", "NOT_FOR_ALL"} or answer.get("reason") and answer["tag"] != "ERROR":
+            continue
+        whole = [wl.substitute_ast(s, rules) for s in sides]
+        found = examples.tried(whole, put_in, rng, min(8.0, deadline - time.monotonic())) if time.monotonic() < deadline - 1 else None
+        said = _example_answer(found) if found is not None else None
+        # What was seen to fail for some functions stays so, unless the examples say more.
+        if said is not None and not (answer["tag"] == "NOT_FOR_ALL" and said["tag"] != "NUMERIC_OK") and not (answer["tag"] == "UNREAD_ASSUMPTIONS" and said["tag"] == "ERROR"):
+            for k in ("error", "reason", "unreadTeX", "namesTeX", "withTeX", "factor", "factorTeX", "relation", "at", "leftValue", "rightValue"):
+                answer.pop(k, None)
+            answer.update(said)
+        elif answer["tag"] == "INCONCLUSIVE" and not answer.get("at"):
+            answer["reason"] = examples.unsupported(whole)
+    return results
+
+
+def _as_written(answer: Dict[str, Any], st: Dict[str, Any]) -> None:
+    """A step that was written anew is shown as it was."""
+    ctx = wl.WLContext()
+    sides = [wl.parse_wl(st["claim"])] if st.get("claim") else [wl.parse_wl(st["left"]), wl.parse_wl(st["right"])]
+    if len(sides) == 1 and _head_name(sides[0]) == "Equal" and len(sides[0].args) == 2:
+        sides = list(sides[0].args)
+    for key, side in zip(("readLeft", "readRight"), sides):
+        try:
+            answer[key] = ctx.format_latex(ctx.to_sympy(ctx.normalize_subscript_key(side), evaluate=False))
+        except Exception:
+            answer[key] = _plain_tex(side)
 
 
 def run_check(payload: Dict[str, Any], time_limit: int = 90) -> Any:
