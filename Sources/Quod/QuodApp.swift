@@ -147,13 +147,13 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func selectToCheck() { select(for: .check) }
     @objc private func selectToPlot() { select(for: .plot) }
     @objc private func checkFromClipboard() {
-        guard SendingNotice.accepted() else { return }
-        model.checkClipboard()
+        guard let provider = SendingNotice.agreed() else { return }
+        model.checkClipboard(with: provider)
         panel.showInFront()
     }
     @objc private func plotFromClipboard() {
-        guard SendingNotice.accepted() else { return }
-        plot.plotClipboard()
+        guard let provider = SendingNotice.agreed() else { return }
+        plot.plotClipboard(with: provider)
         plotPanel.showInFront()
     }
 
@@ -206,16 +206,16 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func select(for command: Shortcut.Command) {
         if overlay.isShown { return overlay.cancel() }
         guard Permissions.screen else { return showSettings() }
-        guard SendingNotice.accepted() else { return }
+        guard let provider = SendingNotice.agreed() else { return }
         Task {
             guard let picked = await overlay.select(initialMode: command) else { return }
             let takesKeys = overlay.usedKeys || Speech.isOn
             switch picked.mode {
             case .check:
-                model.check(picked.rect)
+                model.check(picked.rect, with: provider)
                 panel.show(beside: picked.rect, takingKeys: takesKeys)
             case .plot:
-                plot.plot(picked.rect)
+                plot.plot(picked.rect, with: provider)
                 plotPanel.show(beside: picked.rect, takingKeys: takesKeys)
             }
         }

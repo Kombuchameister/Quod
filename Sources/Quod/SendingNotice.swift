@@ -16,6 +16,12 @@ enum SendingNotice {
         return true
     }
 
+    /// The provider that the next request goes to, once the user has agreed to it. The request takes this one, whatever is set by the time it is made.
+    static func agreed(in defaults: UserDefaults = .standard, ask: @MainActor (ModelProvider) -> Bool = show) -> ModelProvider? {
+        let provider = ModelProvider.current
+        return accepted(for: provider, in: defaults, ask: ask) ? provider : nil
+    }
+
     static func message(for provider: ModelProvider) -> (title: String, text: String) {
         ("Send selections to \(provider.receiver)?",
          """
@@ -25,7 +31,7 @@ enum SendingNotice {
          """)
     }
 
-    private static func show(_ provider: ModelProvider) -> Bool {
+    static func show(_ provider: ModelProvider) -> Bool {
         let alert = NSAlert()
         (alert.messageText, alert.informativeText) = message(for: provider)
         alert.addButton(withTitle: "Continue")

@@ -6,6 +6,7 @@ enum Subprocess {
 
     static func run(_ executable: String, _ arguments: [String], environment: [String: String], directory: URL,
                     input: Data? = nil, timeout: TimeInterval) async throws -> Output {
+        try Task.checkCancellation()
         let files = FileManager.default
         let box = files.temporaryDirectory.appending(path: "quod-io-\(UUID().uuidString)")
         try files.createDirectory(at: box, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -22,29 +23,45 @@ enum Subprocess {
         process.standardOutput = try FileHandle(forWritingTo: outURL)
         process.standardError = try FileHandle(forWritingTo: errURL)
 
-        let expired = Flag()
+        let launch = Launch(process), expired = Flag()
         let watchdog = Task {
             try await Task.sleep(for: .seconds(timeout))
             expired.set()
-            stop(process)
+            launch.stop()
         }
         defer { watchdog.cancel() }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
                 process.terminationHandler = { _ in done.resume() }
-                do { try process.run() } catch { process.terminationHandler = nil; done.resume(throwing: error) }
+                do { try launch.start() } catch { process.terminationHandler = nil; done.resume(throwing: error) }
             }
-        } onCancel: { stop(process) }
+        } onCancel: { launch.stop() }
         try Task.checkCancellation()
         return Output(status: process.terminationStatus, out: (try? Data(contentsOf: outURL)) ?? Data(),
                       err: (try? Data(contentsOf: errURL)) ?? Data(), timedOut: expired.isSet)
     }
 
-    private static func stop(_ process: Process) {
-        guard process.isRunning else { return }
-        process.terminate()
-        let pid = process.processIdentifier
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if process.isRunning { kill(pid, SIGKILL) } }
+    /// A process that is started and stopped from different threads. One stopped before it was started never starts.
+    final class Launch: @unchecked Sendable {
+        private let lock = NSLock()
+        private let process: Process
+        private var isStopped = false
+        init(_ process: Process) { self.process = process }
+
+        func start() throws {
+            try lock.withLock {
+                if isStopped { throw CancellationError() }
+                try process.run()
+            }
+        }
+
+        func stop() {
+            lock.withLock { isStopped = true }
+            guard process.isRunning else { return }
+            process.terminate()
+            let (process, pid) = (process, process.processIdentifier)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if process.isRunning { kill(pid, SIGKILL) } }
+        }
     }
 
     final class Flag: @unchecked Sendable {

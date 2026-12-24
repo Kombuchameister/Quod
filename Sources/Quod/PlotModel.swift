@@ -16,20 +16,22 @@ final class PlotModel: ObservableObject {
     /// Why the last redraw, refine, or PDF attach failed; the old picture stays.
     @Published var redrawProblem = ""
     private var task: Task<Void, Never>?
-    private var selection: Selection?
+    private(set) var selection: Selection?
     private var sourceKey: String?
     /// The window the selection was made in, to read it again once an attached PDF is removed.
     private var window: WindowInfo?
     private let finder: PaperFinder
+    private let outside: Outside
     private let history: HistoryModel?
     private let glossary: GlossaryModel?
     private var activeHistoryID: UUID?
     private var cachedPreviewPaper: (key: String, paper: Paper)?
 
-    init(finder: PaperFinder, history: HistoryModel? = nil, glossary: GlossaryModel? = nil) {
+    init(finder: PaperFinder, history: HistoryModel? = nil, glossary: GlossaryModel? = nil, outside: Outside = Outside()) {
         self.finder = finder
         self.history = history
         self.glossary = glossary
+        self.outside = outside
     }
 
     var isWorking: Bool { if case .working = phase { return true }; return false }
@@ -58,7 +60,7 @@ final class PlotModel: ObservableObject {
     }
 
     func makePinnedCopy() -> PlotModel {
-        let copy = PlotModel(finder: finder, history: history, glossary: glossary)
+        let copy = PlotModel(finder: finder, history: history, glossary: glossary, outside: outside)
         copy.phase = phase
         copy.thumbnail = thumbnail
         copy.report = report
@@ -91,7 +93,8 @@ final class PlotModel: ObservableObject {
         redraw()
     }
 
-    func plot(_ rect: CGRect) {
+    /// Sends to `provider`, which the user agreed to before the selection was made.
+    func plot(_ rect: CGRect, with provider: ModelProvider) {
         activeHistoryID = nil
         selection = nil
         sourceKey = nil
@@ -99,16 +102,19 @@ final class PlotModel: ObservableObject {
         run { model in
             let window = WindowInfo.under(rect)
             model.window = window
-            async let found = model.finder.paper(in: window)
-            let shots = try await Capture.images(of: rect, window: window)
+            async let found = model.outside.paper(model.finder, window)
+            let shots = try await model.outside.images(rect, window)
+            // A plot that was replaced by another meanwhile sends nothing and leaves what the new one shows alone.
+            try Task.checkCancellation()
             model.thumbnail = shots.selection
             model.phase = .working("Reading the paper…")
             let paper = await found
+            try Task.checkCancellation()
             model.sourceKey = paper.sourceKey
             let selection = Selection(image: shots.selection, window: shots.window, paper: paper.paper,
                                       paperNote: paper.note, contextStatus: paper.status)
             model.selection = selection
-            let report = try await model.ask(selection)
+            let report = try await model.ask(selection, provider)
             try Task.checkCancellation()
             model.report = report
             model.originalPlan = report.plan
@@ -118,11 +124,11 @@ final class PlotModel: ObservableObject {
     }
 
     /// Plots a formula image or LaTeX/text currently on the clipboard, still attempting silent paper lookup on the frontmost window.
-    func plotClipboard() {
-        let pasteboard = NSPasteboard.general
+    func plotClipboard(with provider: ModelProvider, from pasteboard: NSPasteboard = .general) {
         let clipImage = NSImage(pasteboard: pasteboard)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
         let clipText = pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard clipImage != nil || (clipText?.isEmpty == false) else {
+            task?.cancel()
             activeHistoryID = nil
             selection = nil
             thumbnail = nil
@@ -140,7 +146,8 @@ final class PlotModel: ObservableObject {
         run { model in
             let frontWindow = WindowInfo.all.first { $0.pid != getpid() }
             model.window = frontWindow
-            let found = await model.finder.paper(in: frontWindow)
+            let found = await model.outside.paper(model.finder, frontWindow)
+            try Task.checkCancellation()
             model.sourceKey = found.sourceKey
             let status: ContextStatus = found.paper != nil
                 ? found.status
@@ -152,7 +159,7 @@ final class PlotModel: ObservableObject {
                 sel = Selection(clipboardText: clipText ?? "", paper: found.paper, paperNote: found.paper != nil ? found.note : nil, contextStatus: status)
             }
             model.selection = sel
-            let report = try await model.ask(sel)
+            let report = try await model.ask(sel, provider)
             try Task.checkCancellation()
             model.report = report
             model.originalPlan = report.plan
@@ -163,9 +170,9 @@ final class PlotModel: ObservableObject {
 
     /// Asks the model anew about the same selection.
     func again() {
-        guard let selection, SendingNotice.accepted() else { return }
+        guard let selection, let provider = outside.agreed() else { return }
         run { model in
-            let report = try await model.ask(selection)
+            let report = try await model.ask(selection, provider)
             try Task.checkCancellation()
             model.report = report
             model.originalPlan = report.plan
@@ -197,13 +204,13 @@ final class PlotModel: ObservableObject {
     /// Updates the current plot with a natural-language or LaTeX instruction.
     func refine(_ instruction: String) {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let current = report, SendingNotice.accepted() else { return }
+        guard !trimmed.isEmpty, let current = report, let provider = outside.agreed() else { return }
         task?.cancel()
         redrawProblem = ""
-        phase = .working("Updating with \(ModelProvider.current.plotLabel)…")
+        phase = .working("Updating with \(provider.plotLabel)…")
         task = Task {
             do {
-                let fresh = try await Engine(provider: .current, effort: ModelProvider.current.plotEffort, glossary: glossary?.store).refine(current, instruction: trimmed, selection: selection) { stage in
+                let fresh = try await outside.engine(provider, provider.plotEffort, glossary?.store).refine(current, instruction: trimmed, selection: selection) { stage in
                     Task { @MainActor in if self.isWorking { self.phase = .working(stage.title) } }
                 }
                 try Task.checkCancellation()
@@ -229,13 +236,14 @@ final class PlotModel: ObservableObject {
             redrawProblem = "That file could not be opened as a PDF."
             return
         }
+        guard let provider = outside.agreed() else { return }
         var updatedSelection = currentSelection
         updatedSelection.paper = paper
         updatedSelection.paperNote = nil
         updatedSelection.contextStatus = .attachedPDF
         let attached = updatedSelection
         let (finder, key) = (finder, sourceKey)
-        readAgain("Reading the attached PDF…") {
+        readAgain("Reading the attached PDF…", with: provider) {
             await finder.attach(paper, for: key, fileURL: url)
             return attached
         }
@@ -243,11 +251,11 @@ final class PlotModel: ObservableObject {
 
     /// Forgets the attached PDF, reads the window again and runs the plot on what it shows.
     func detachPDF() {
-        guard let currentSelection = selection, let key = sourceKey else { return }
-        let (finder, window) = (finder, window)
-        readAgain("Reading the paper…") {
+        guard let currentSelection = selection, let key = sourceKey, let provider = outside.agreed() else { return }
+        let (finder, window, outside) = (finder, window, outside)
+        readAgain("Reading the paper…", with: provider) {
             await finder.detach(key)
-            var found = await finder.paper(in: window)
+            var found = await outside.paper(finder, window)
             // The window may show something else by now.
             if found.sourceKey != key {
                 found = .init(status: .selectionOnly(reason: "The window now shows something else, so only the selection was read."), sourceKey: key)
@@ -258,7 +266,7 @@ final class PlotModel: ObservableObject {
         }
     }
 
-    private func readAgain(_ stage: String, _ reread: @escaping @Sendable () async -> Selection) {
+    private func readAgain(_ stage: String, with provider: ModelProvider, _ reread: @escaping @Sendable () async -> Selection) {
         task?.cancel()
         redrawProblem = ""
         phase = .working(stage)
@@ -267,7 +275,7 @@ final class PlotModel: ObservableObject {
                 let updatedSelection = await reread()
                 try Task.checkCancellation()
                 selection = updatedSelection
-                let fresh = try await ask(updatedSelection)
+                let fresh = try await ask(updatedSelection, provider)
                 try Task.checkCancellation()
                 report = fresh
                 originalPlan = fresh.plan
@@ -334,8 +342,8 @@ final class PlotModel: ObservableObject {
         glossary?.record(items: report.plan.context, for: key, paperTitle: title)
     }
 
-    private func ask(_ selection: Selection) async throws -> PlotReport {
-        try await Engine(provider: .current, effort: ModelProvider.current.plotEffort, glossary: glossary?.store).plot(selection) { stage in
+    private func ask(_ selection: Selection, _ provider: ModelProvider) async throws -> PlotReport {
+        try await outside.engine(provider, provider.plotEffort, glossary?.store).plot(selection) { stage in
             Task { @MainActor in if self.isWorking { self.phase = .working(stage.title) } }
         }
     }
@@ -346,6 +354,7 @@ final class PlotModel: ObservableObject {
         phase = .working("Capturing…")
         task = Task {
             do {
+                try Task.checkCancellation()
                 try await work(self)
                 if !Task.isCancelled { phase = .done }
             } catch { if !Task.isCancelled { phase = .failed(error.localizedDescription) } }
