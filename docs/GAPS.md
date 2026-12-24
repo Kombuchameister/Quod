@@ -15,7 +15,7 @@ What is missing or weak in Quod, and what has to be done about it before each st
 | Area | Public repository | Next | Later |
 |---|---|---|---|
 | Setup | | | |
-| Checking | | C3, C4 | C5, C6, C7 |
+| Checking | | | |
 | Reading | | P1, P2, P3, P4, P5 | |
 | Distribution | D1 | D6 | |
 | App | | A4 | A5 |
@@ -52,6 +52,7 @@ Recorded answers for 21 equations from papers, checked again without a model. A 
 - [x] **C5. Wolfram left 10 of 48 true steps open.** Five of them now pass: a moment of Haar-random unitaries, worked out exactly for a few sizes, and four steps on matrix series. Two more are Conditional. Still open are an exponential of a differential operator, and two conditional probabilities that can not pass as they are printed, since the conditioning is not written.
 - [x] **C6. False steps were often left open.** Wolfram now calls 37 of 47 wrong, and SymPy 23. Part of this is a new rule: a step whose sides differ by one constant factor is wrong, even with unnamed functions in it. Most of the 47 were made false by a constant factor, so errors of other kinds are caught less often than this figure says.
 - [x] **C7. Some checks were slow.** The slowest recorded equation takes 20 s on Wolfram (40 s before) and 14 s on SymPy (61 s before).
+- [x] **C8. A false step could pass by luck, and a true one could be called wrong.** Random numbers rarely met some signs and never a condition such as `c == 3`, and a false inequality about vectors could hold in the few examples tried. These cases are now looked for. A step such as `Sqrt[c^2] = c` in front of a matrix was called wrong when nothing was said about `c`, and is now Conditional. Fixed on both engines, and tested in true and false versions.
 
 ## Reading the page
 
@@ -75,8 +76,8 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
   *Done when:* the repository is public, a clone without an account builds, and private vulnerability reporting is switched on in its settings, since `SECURITY.md` relies on it.
 - [x] **D3. The app's identifier was a placeholder.** It is now `io.github.kombuchameister.quod`.
 - [x] **D4. It was not said that Quod is for Apple silicon.** The README now says so, and that Intel Macs are not tested.
-- [ ] **D6. Tests run only by hand.** `.github/workflows/tests.yml` now runs them on every push, with SymPy on Python 3.9 and 3.13. A rehearsal on this Mac, without Wolfram and on Python 3.9, passed: 208 tests passed, and the 119 that need Wolfram were skipped. The one that needs a keychain was run separately.
-  *Done when:* it has passed on GitHub. That waits for D1, since test minutes on Macs count tenfold while the repository is private.
+- [ ] **D6. The tests have not yet run on GitHub.** `.github/workflows/tests.yml` starts them on every push, with SymPy on Python 3.9 and 3.13. The first two tries on 2026-12-25 got no Mac from GitHub, which had too few. A rehearsal on this Mac, without Wolfram and on Python 3.9, passes.
+  *Done when:* they have passed on GitHub.
 - [x] **D7. There was no way to learn of a new version.** The README now says how to update and how to follow releases on GitHub.
 - [x] **D8. The engines' sandbox uses `sandbox-exec`,** which Apple has marked as deprecated. There is now a [tested plan](ARCHITECTURE.md#if-macos-drops-sandbox-exec) for replacing it. If the tool is missing, Quod says so and runs nothing.
 - [x] **D9. Every commit shows the author's email address.** Decided: it stays, and the history is not rewritten.

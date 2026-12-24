@@ -191,6 +191,7 @@ struct WelcomeView: View {
                 ForEach(ModelProvider.allCases) { Text($0.title).tag($0) }
             }
             .fixedSize()
+            .accessibilityLabel("Read with")
             if model.provider.needsKey {
                 HStack {
                     SecureField("API key", text: $key, prompt: Text("Paste your API key")).labelsHidden().textFieldStyle(.roundedBorder).onSubmit(save)

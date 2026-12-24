@@ -105,13 +105,13 @@ By default, Quod uses Wolfram when installed and falls back to SymPy otherwise. 
 
 | | Wolfram | SymPy |
 |---|---|---|
-| Correct steps that passed (of 48) | 34 | 32 |
-| Correct steps left Conditional or Could Not Check | 14 | 16 |
+| Correct steps that passed (of 48) | 39 | 33 |
+| Correct steps left Conditional or Could Not Check | 9 | 15 |
 | Correct steps called wrong | 0 | 0 |
-| Deliberately false steps called wrong (of 47) | 26 | 21 |
+| Deliberately false steps called wrong (of 47) | 37 | 23 |
 | Deliberately false steps that passed (of 47) | 0 | 0 |
 
-This compares the engines only. Both were improved with the help of these same equations, so expect lower figures on other papers, above all with SymPy. The table does not measure how often the AI reads a page correctly. All 21 readings were made by `gpt-6.1-terra` through Codex. Claude and Gemini have not been measured.
+This compares the engines only. Both were improved with the help of these same equations, so expect lower figures on other papers, above all with SymPy. Most of the false steps are off by a constant factor, which is easier to catch than other errors. The table does not measure how often the AI reads a page correctly. All 21 readings were made by `gpt-6.1-terra` through Codex. Claude and Gemini have not been measured.
 
 **Wolfram** (recommended) is commercial. Quod uses an existing Mathematica or Wolfram Engine installation on your Mac under your own license. The free Wolfram Engine is limited to development and personal non-commercial use; review [Wolfram's terms](https://www.wolfram.com/legal/terms/wolfram-engine.html) before using it for research or commercial work.
 

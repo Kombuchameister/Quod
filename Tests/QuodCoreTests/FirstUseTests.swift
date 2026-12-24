@@ -169,16 +169,18 @@ final class FirstUseTests: XCTestCase {
     func testEveryControlOfTheGuideHasAName() throws {
         for step in WelcomeModel.Step.allCases {
             let model = WelcomeModel()
-            (model.screen, model.accessibility) = (step.rawValue > 1, step.rawValue > 1)
-            let (window, found) = show(WelcomeView(model: model), height: 560)
+            let (window, _) = show(WelcomeView(model: model), height: 560)
             defer { window.close() }
+            // Set after the guide has looked at this Mac, so that each step is seen whatever is installed here.
+            (model.screen, model.accessibility) = (step.rawValue > 1, step.rawValue > 1)
+            (model.modelProblem, model.engine, model.isSampleDone) = (step.rawValue > 2 ? "" : "Codex is not signed in. Run codex login in Terminal, then try again.", step.rawValue > 3 ? .sympy : nil, false)
+            model.isLookingForEngine = false
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            XCTAssertEqual(model.current, step)
+            let found = elements(under: try XCTUnwrap(window.contentView))
             XCTAssertGreaterThan(found.count, 8)
-            expectNames(found, "Guide")
+            expectNames(found, "Guide, step \(step.rawValue)")
             if let folder = ProcessInfo.processInfo.environment["QUOD_SNAPSHOTS"], let view = window.contentView {
-                (model.screen, model.accessibility) = (step.rawValue > 1, step.rawValue > 1)
-                (model.modelProblem, model.engine, model.isSampleDone) = (step.rawValue > 2 ? "" : "Codex is not signed in. Run codex login in Terminal, then try again.", step.rawValue > 3 ? .sympy : nil, false)
-                model.isLookingForEngine = false
-                RunLoop.main.run(until: Date().addingTimeInterval(0.2))
                 let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
                 view.cacheDisplay(in: view.bounds, to: image)
                 try image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(folder)/guide-\(step.rawValue).png"))
