@@ -4,11 +4,12 @@ from __future__ import annotations
 import cmath
 import itertools
 import math
+import operator
 import random
 import re
 import signal
 import time
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import mpmath
 import sympy as sp
@@ -910,8 +911,16 @@ def _and_parts(node: Any) -> List[Any]:
     return [node]
 
 
+def _ast_walk(node: Any) -> Iterable[Any]:
+    yield node
+    for part in wl._parts_of(node):
+        yield from _ast_walk(part)
+
+
 def _plain_tex(node: Any) -> str:
     """An assumption SymPy has no form for, as text."""
+    if isinstance(node, wl.Call) and any(isinstance(n, wl.Lst) for n in _ast_walk(node)):
+        return rf"\text{{{wl._wl_text(node)}}}"
     if isinstance(node, wl.Call) and node.head == wl.Sym("Distributed") and len(node.args) == 2:
         return rf"{_plain_tex(node.args[0])} \sim {_plain_tex(node.args[1])}"
     if isinstance(node, wl.Call):
@@ -2924,6 +2933,9 @@ def _eval_pred(pred: Any, point: Dict[sp.Symbol, Any]) -> Optional[bool]:
         if any(v is True for v in vals):
             return True
         return False if all(v is False for v in vals) else None
+    if isinstance(pred, sp.Implies):
+        when = _eval_pred(pred.args[0], point)
+        return True if when is False else _eval_pred(pred.args[1], point) if when else None
     if isinstance(pred, sp.Not):
         v = _eval_pred(pred.args[0], point)
         return None if v is None else (not v)
@@ -4132,7 +4144,7 @@ class _Rules:
 
     def plain(self, e: Any) -> Any:
         """Derivatives of unnamed functions become functions of their own."""
-        if not isinstance(e, sp.Basic) or isinstance(e, sp.MatrixBase) or _atoms_of(e, sp.Limit, sp.Piecewise, sp.DiracDelta, sp.Heaviside, sp.Order):
+        if not isinstance(e, sp.Basic) or isinstance(e, sp.MatrixBase) or _atoms_of(e, sp.Limit, sp.DiracDelta, sp.Heaviside, sp.Order):
             raise _NoRule
         if not e.args:
             return e
@@ -4259,6 +4271,8 @@ class _Rules:
             for v, lo, hi in e.limits:
                 body = self.one(type(e), body, v, sp.expand(self.form(lo)), sp.expand(self.form(hi)))
             return body
+        if isinstance(e, sp.Piecewise):
+            raise _NoRule  # It can only be written out.
         args = [self.form(a) for a in e.args]
         if isinstance(e, sp.log):
             return self.log_of(args[0])
@@ -4589,8 +4603,8 @@ class _Rules:
                 may_differ = False
             else:
                 may_differ = True
-            # Two negative terms can hide a sign, so signs are drawn several times.
-            for size in [s for s in sizes for _ in range(6 if signed else 1)]:
+            # Two negative terms can hide a sign, so signs are drawn several times. So are the numbers where the context leaves few sizes.
+            for size in [s for s in sizes for _ in range(6 if signed else -(-8 // len(sizes)))]:
                 for _ in range(20):
                     env = dict(zip(whole, map(sp.Integer, size)))
                     sign = (lambda: self.rng.choice((1, -1))) if signed else (lambda: 1)
@@ -4641,6 +4655,10 @@ class _Rules:
                 each = [run(k - 1, {**env, v: sp.Integer(i)}) for i in range(int(lo), int(hi) + 1)]
                 return sp.Add(*each) if isinstance(e, sp.Sum) else sp.Mul(*each)
             return run(len(e.limits) - 1, env)
+        if isinstance(e, sp.Implies):
+            # Where it does not apply, what it says needs no value.
+            when = self.value(e.args[0], env, terms, sign)
+            return sp.true if when is sp.false else sp.Implies(when, self.value(e.args[1], env, terms, sign))
         if isinstance(e, sp.core.function.AppliedUndef) and e.func.__name__ == "Element":
             x, kind = self.value(e.args[0], env, terms, sign), str(e.args[1])
             sorts = {"Reals": x.is_real, "Integers": x.is_integer, "Rationals": x.is_rational, "Complexes": x.is_complex, "PositiveReals": x.is_positive,
@@ -4667,6 +4685,424 @@ def _by_rules(left: Any, right: Any, facts: Sequence[Any], rng: random.Random) -
         rules = _Rules(left, right, facts, rng)
         return {"proved": True} if rules.proved() else rules.written()
     except (_NoRule, _Backwards):
+        return None
+
+
+class _NoSize(Exception):
+    """The step can't be worked out for small sizes."""
+
+
+class _Small:
+    """A step with sums, products, tables or matrices up to a size that is only a letter, worked out for a few small sizes with random
+    numbers and matrices for the rest, as `quodSmall` in check.wl. It works on the code itself, with the definitions put in. A test counts
+    only where everything that is said is seen to hold."""
+
+    LISTS = {"Sum", "Product", "Table"}
+    PLAIN: Dict[str, Any] = {
+        "Abs": abs, "Exp": cmath.exp, "Sin": cmath.sin, "Cos": cmath.cos, "Tan": cmath.tan, "Sinh": cmath.sinh, "Cosh": cmath.cosh, "Tanh": cmath.tanh,
+        "Conjugate": lambda x: x.conjugate(), "Re": lambda x: complex(x).real, "Im": lambda x: complex(x).imag, "Sqrt": cmath.sqrt,
+    }
+
+    def __init__(self, sides: Sequence[Any], facts: Sequence[Any], running: Set[str], rng: random.Random, seconds: float):
+        self.rng, self.running, self.until = rng, running, time.monotonic() + seconds
+        self.sides = list(sides)
+        self.facts = [q for f in facts for p in _and_parts(f) for q in self.each(p)]
+        self.positive_only: List[Any] = []
+        self.swap()
+        whole = wl.Lst(tuple(self.sides))
+        self.bound = self.counters(whole)
+        self.matrices: Dict[str, Tuple[Any, Any, bool]] = {}
+        for f in self.facts:
+            if self.is_head(f, {"Element"}) and self.is_head(f.args[1], {"Matrices"}) and isinstance(f.args[1].args[0], wl.Lst) and len(f.args[1].args[0].items) == 2:
+                over = f.args[0].args if self.is_head(f.args[0], {"Alternatives"}) else (f.args[0],)
+                for m in over:
+                    if isinstance(m, wl.Sym) and wl._ast_contains_sym(whole, m.name):
+                        self.matrices[m.name] = (*f.args[1].args[0].items, len(f.args[1].args) > 1 and f.args[1].args[1] == wl.Sym("Reals"))
+            elif any(self.is_head(n, {"Vectors"}) for n in _ast_walk(f)):
+                raise _NoSize
+        ends = [x for n in _ast_walk(whole) if self.is_head(n, self.LISTS) for a in n.args[1:] if isinstance(a, wl.Lst) for x in (a.items[1:] or a.items)]
+        ends += [n.args[-1] for n in _ast_walk(whole) if self.is_head(n, {"MatrixPower", "IdentityMatrix"})]
+        ends += [x for rows, cols, _ in self.matrices.values() for x in (rows, cols)]
+        limits = set().union(set(), *(_names_of(x) for x in ends)) - self.bound
+        if not limits:
+            raise _NoSize
+        counted = {n for f in self.facts if self.is_head(f, {"Element"}) and f.args[1] in (wl.Sym("Integers"), wl.Sym("PositiveIntegers"), wl.Sym("NonNegativeIntegers")) for n in _names_of(f.args[0])}
+        self.heads = {self.head_of(n) for part in (whole, wl.Lst(tuple(self.positive_only))) for n in _ast_walk(part)} - {None}
+        letters = (_names_of(whole) | _names_of(wl.Lst(tuple(self.positive_only)))) - self.bound - self.heads
+        # Wolfram's own functions and numbers, such as EvenQ or EulerGamma, begin like this. They are no unknowns.
+        if any(re.match(r"(?!WL_)[A-Z][A-Za-z]|[DNO]$", n) for n in self.heads | letters | self.bound):
+            raise _NoSize
+        # A letter that a counter is compared with is a place among its values.
+        places = {x for n in _ast_walk(whole) if self.is_head(n, {"KroneckerDelta", "DiscreteDelta", "Equal", "Unequal"}) and _names_of(n) & self.bound for x in _names_of(n)}
+        self.sizes = sorted(limits | (letters & (counted | places)))
+        if len(self.sizes) > 4 or set(self.sizes) & (set(self.matrices) | self.heads):
+            raise _NoSize
+        self.scalars = sorted(letters - set(self.sizes) - set(self.matrices))
+        on_sizes = [f for f in self.facts if _names_of(f) and _names_of(f) <= set(self.sizes)]
+
+        def fits(values: Sequence[int]) -> bool:
+            self.start(dict(zip(self.sizes, values)), "positive")
+            return all(self.value(f, {}) is True for f in on_sizes)
+
+        self.stated: Dict[str, Optional[str]] = {}
+
+        # For each size its first values, each with the others as small as they may be.
+        allowed = sorted((t for t in itertools.product(range(1, 5), repeat=len(self.sizes)) if fits(t)), key=sum)
+        first = [next((t for t in allowed if t[i] == k), None) for k in range(1, 5 if len(self.sizes) == 1 else 4) for i in range(len(self.sizes))]
+        self.tuples = list(dict.fromkeys(t for t in first if t))
+        for i, name in enumerate(self.sizes):
+            top = max((t[i] for t in self.tuples), default=0)
+            if name in limits and top < 3 and any(fits(t[:i] + (k,) + t[i:]) for k in range(top + 1, 13) for t in itertools.product(range(1, 5), repeat=len(self.sizes) - 1)):
+                raise _NoSize
+        about = self.heads | set(self.scalars) | set(self.matrices)
+        self.facts = [f for f in self.facts if f not in on_sizes and not (self.is_head(f, {"Element"}) and self.is_head(f.args[1], {"Matrices"}))
+                      and (_names_of(f) & about or _names_of(f) & set(self.sizes) and not any(self.head_of(n) for n in _ast_walk(f)))]
+        self.stated = {}
+        for x in self.heads | set(self.scalars):
+            kinds = {n.args[1].name for f in self.facts for n in _ast_walk(f) if self.is_head(n, {"Element"}) and isinstance(n.args[1], wl.Sym) and x in _names_of(n.args[0])}
+            if kinds & {"Integers", "PositiveIntegers", "NonNegativeIntegers"}:
+                self.stated[x] = "integer"
+                continue
+            order = [f.args if f.head.name.startswith("Greater") else f.args[::-1] for f in self.facts if self.is_head(f, {"Less", "LessEqual", "Greater", "GreaterEqual"})]
+            at = [(parts, next((i for i, p in enumerate(parts) if p == wl.Sym(x) or self.head_of(p) == x), None)) for parts in order]
+            if any(i is not None and any(isinstance(p, wl.Num) and not p.raw.startswith("-") for p in parts[i + 1:]) for parts, i in at):
+                self.stated[x] = "positive"
+            else:
+                self.stated[x] = "complex" if "Complexes" in kinds else "real" if "Reals" in kinds or any(i is not None for _, i in at) else "positive" if kinds else None
+        self.open = [x for x, kind in self.stated.items() if kind is None]
+
+    @staticmethod
+    def is_head(node: Any, names: Set[str]) -> bool:
+        return isinstance(node, wl.Call) and isinstance(node.head, wl.Sym) and node.head.name in names
+
+    def each(self, fact: Any) -> List[Any]:
+        if self.is_head(fact, {"Element"}) and (isinstance(fact.args[0], wl.Lst) or self.is_head(fact.args[0], {"Alternatives"})):
+            return [wl.Call(fact.head, (x, *fact.args[1:])) for x in (fact.args[0].items if isinstance(fact.args[0], wl.Lst) else fact.args[0].args)]
+        return [fact]
+
+    def counters(self, whole: Any) -> Set[str]:
+        return {a.items[0].name for n in _ast_walk(whole) if self.is_head(n, self.LISTS) for a in n.args[1:]
+                if isinstance(a, wl.Lst) and len(a.items) > 1 and isinstance(a.items[0], wl.Sym)}
+
+    def head_of(self, node: Any) -> Optional[str]:
+        """The name of a term or function that is known only by name."""
+        if not isinstance(node, wl.Call) or not isinstance(node.head, wl.Sym):
+            return None
+        if node.head.name == "Subscript" and isinstance(node.args[0], wl.Sym) and node.args[0].name in self.running:
+            return node.args[0].name
+        return node.head.name if _names_of(node.head) else None
+
+    def swap(self) -> None:
+        """A relation that is given for a whole expression in the step, as |psi|^2 == ..., is put in for it. One for x[i] with a counter i
+        is said of every i."""
+        whole = wl.Lst(tuple(self.sides))
+        for f in list(self.facts):
+            if not (self.is_head(f, {"Equal"}) and len(f.args) == 2 and isinstance(f.args[0], wl.Call)):
+                continue
+            a, b = f.args
+            if not _names_of(a) or _names_of(a) & self.counters(whole) or wl._ast_contains_node(b, a) or not wl._ast_contains_node(whole, a):
+                continue
+            squared = self.is_head(a, {"Abs"}) or self.is_head(a, {"Power"}) and self.is_head(a.args[0], {"Abs"}) and a.args[1] == wl.Num("2")
+            of = (a if a.head == wl.Sym("Abs") else a.args[0]).args[0] if squared else a
+            if not (self.head_of(of) or isinstance(of, wl.Sym)):
+                raise _NoSize
+            if squared:
+                self.positive_only.append(b)  # Values for it have to exist.
+
+            def put(n: Any) -> Any:
+                if n == a:
+                    return b
+                if isinstance(n, wl.Call):
+                    return wl.Call(put(n.head), tuple(put(x) for x in n.args))
+                return wl.Lst(tuple(put(x) for x in n.items)) if isinstance(n, wl.Lst) else n
+
+            self.sides = [put(e) for e in self.sides]
+            whole = wl.Lst(tuple(self.sides))
+            self.facts.remove(f)
+            # It is free to take them only where nothing else in the step speaks of the same function or number.
+            if (self.head_of(of) or of.name) in _names_of(whole):
+                raise _NoSize
+
+    # Values
+
+    def number(self, kind: str) -> Any:
+        if kind == "integer":
+            return self.rng.randint(1, 6)
+        size = self.rng.randint(1, 400) / 100
+        if kind == "positive":
+            return size
+        size *= self.rng.choice((1, -1))
+        return size if kind == "real" else complex(size, self.rng.randint(1, 400) / 100 * self.rng.choice((1, -1)))
+
+    def kind_of(self, name: str) -> str:
+        if self.stated.get(name) == "integer":
+            return "integer"
+        if self.round == "positive":
+            return "positive"
+        return self.stated.get(name) or ("positive" if self.round == "stated" else self.round)
+
+    def start(self, size: Dict[str, int], kind: str) -> None:
+        self.round, self.terms = kind, {}
+        self.env: Dict[str, Any] = dict(size)
+        self.largest = 0.0
+
+    def draw(self) -> None:
+        self.env.update({x: self.number(self.kind_of(x)) for x in self.scalars})
+        for m, (rows, cols, real) in self.matrices.items():
+            shape = self.value(rows, {}), self.value(cols, {})
+            if not all(isinstance(k, int) and 0 < k <= 16 for k in shape):
+                raise _NoSize
+            kind = "positive" if self.round == "positive" else "real" if real else "complex"
+            self.env[m] = np.array([[self.number(kind) for _ in range(shape[1])] for _ in range(shape[0])])
+
+    def runs(self, ranges: Sequence[Any], env: Dict[str, Any]) -> Iterable[Dict[str, Any]]:
+        if not ranges:
+            yield env
+            return
+        first = ranges[0]
+        if not isinstance(first, wl.Lst) or not 1 <= len(first.items) <= 3:
+            raise _NoSize
+        name = first.items[0].name if len(first.items) > 1 and isinstance(first.items[0], wl.Sym) else None
+        if len(first.items) > 1 and name is None:
+            raise _NoSize
+        ends = [self.value(x, env) for x in (first.items[1:] if name else first.items)]
+        lo, hi = (1, ends[0]) if len(ends) == 1 else ends
+        if not isinstance(lo, int) or not isinstance(hi, int) or hi - lo > 300:
+            raise _NoSize
+        for k in range(lo, hi + 1):
+            yield from self.runs(ranges[1:], {**env, name: k} if name else env)
+
+    def table(self, body: Any, ranges: Sequence[Any], env: Dict[str, Any]) -> List[Any]:
+        if not ranges:
+            return self.value(body, env)
+        return [self.table(body, ranges[1:], e) for e in self.runs(ranges[:1], env)]
+
+    def value(self, node: Any, env: Dict[str, Any]) -> Any:
+        if time.monotonic() > self.until:
+            raise _NoSize
+        if isinstance(node, wl.Num):
+            return int(node.raw) if node.raw.lstrip("-").isdigit() else float(node.raw.replace("*^", "e"))
+        if isinstance(node, wl.Lst):
+            return [self.value(x, env) for x in node.items]
+        if isinstance(node, wl.Sym):
+            known = {"Pi": math.pi, "E": math.e, "I": 1j, "True": True, "False": False}
+            if node.name in env:
+                return env[node.name]
+            if node.name in self.env:
+                return self.env[node.name]
+            if node.name in known:
+                return known[node.name]
+            raise _NoSize
+        if not isinstance(node, wl.Call) or not isinstance(node.head, wl.Sym):
+            raise _NoSize
+        h, args, name = node.head.name, node.args, self.head_of(node)
+        if name is not None:
+            key = (name, *(self.value(a, env) for a in (args[1:] if h == "Subscript" else args)))
+            if any(not isinstance(a, (int, float, complex)) for a in key[1:]):
+                raise _NoSize
+            if key not in self.terms:
+                self.terms[key] = self.number(self.kind_of(name))
+            return self.terms[key]
+        if h in ("Sum", "Product"):
+            total: Any = 0 if h == "Sum" else 1
+            for e in self.runs(args[1:], env):
+                each = self.value(args[0], e)
+                self.added(each)
+                total = total + each if h == "Sum" else total * each
+            return total
+        if h == "Table":
+            return self.table(args[0], args[1:], env)
+        if h == "If" and len(args) == 3:
+            return self.value(args[1 if self.value(args[0], env) is True else 2], env)
+        if h == "Piecewise" and args and isinstance(args[0], wl.Lst):
+            for pair in args[0].items:
+                if self.value(pair.items[1], env) is True:
+                    return self.value(pair.items[0], env)
+            return self.value(args[1], env) if len(args) > 1 else 0
+        if h == "Implies":
+            return not self.value(args[0], env) or self.value(args[1], env)
+        if h == "Element":
+            return self.belongs(self.value(args[0], env), args[1])
+        if h == "Apply" and len(args) == 2 and isinstance(args[0], wl.Sym):
+            return self.work(args[0].name, self.value(args[1], env))
+        return self.work(h, [self.value(a, env) for a in args])
+
+    def belongs(self, x: Any, kind: Any) -> bool:
+        if not isinstance(kind, wl.Sym) or not isinstance(x, (int, float, complex)):
+            raise _NoSize
+        real = not isinstance(x, complex) or x.imag == 0
+        size = complex(x).real
+        whole = real and size == int(size)
+        table = {"Complexes": True, "Reals": real, "Integers": whole, "PositiveReals": real and size > 0, "NonNegativeReals": real and size >= 0, "NegativeReals": real and size < 0,
+                 "NonPositiveReals": real and size <= 0, "PositiveIntegers": whole and size > 0, "NonNegativeIntegers": whole and size >= 0}
+        if kind.name not in table:
+            raise _NoSize
+        return table[kind.name]
+
+    def added(self, *terms: Any) -> None:
+        """The largest number that went into a sum, against which its rounding is judged."""
+        self.largest = max([self.largest, *(float(np.max(np.abs(np.array(t, dtype=complex)))) for t in terms if np.size(t))])
+
+    def work(self, h: str, x: List[Any]) -> Any:
+        def is_matrix(v: Any) -> bool:
+            return isinstance(v, (list, np.ndarray))
+
+        lists = any(map(is_matrix, x))
+        if h in ("Plus", "Times"):
+            if lists:
+                x = [np.array(v) if is_matrix(v) else v for v in x]
+                shapes = {v.shape for v in x if isinstance(v, np.ndarray)}
+                if len(shapes) != 1 or h == "Times" and sum(isinstance(v, np.ndarray) for v in x) > 1 or h == "Plus" and not all(isinstance(v, np.ndarray) for v in x):
+                    raise _NoSize  # Wolfram adds and multiplies these entry by entry, which is hardly meant.
+            if h == "Plus":
+                self.added(*x)
+            total = x[0]
+            for v in x[1:]:
+                total = total + v if h == "Plus" else total * v
+            return total
+        if h in ("Dot", "Tr", "Det", "Total", "MatrixPower", "Inverse"):
+            self.added(x[0])
+        if h == "Dot":
+            total = np.array(x[0])
+            for v in x[1:]:
+                total = total @ np.array(v)
+            return total if getattr(total, "ndim", 0) else complex(total)
+        if h == "KroneckerProduct":
+            total = np.array(x[0])
+            for v in x[1:]:
+                total = np.kron(total, np.array(v))
+                if total.size > 70000:
+                    raise _NoSize
+            return total
+        if h in ("Tr", "Det", "Transpose", "ConjugateTranspose", "Inverse") and len(x) == 1 and is_matrix(x[0]):
+            m = np.array(x[0])
+            if m.ndim != 2:
+                raise _NoSize
+            return {"Tr": lambda: complex(np.trace(m)), "Det": lambda: complex(np.linalg.det(m)), "Transpose": lambda: m.T, "ConjugateTranspose": lambda: m.conj().T,
+                    "Inverse": lambda: np.linalg.inv(m)}[h]()
+        if h == "MatrixPower" and len(x) == 2 and isinstance(x[1], int):
+            return np.linalg.matrix_power(np.array(x[0], dtype=complex), x[1])
+        if h == "IdentityMatrix" and len(x) == 1 and isinstance(x[0], int) and x[0] <= 256:
+            return np.eye(x[0], dtype=int)
+        if h == "IntegerDigits" and all(isinstance(v, int) for v in x) and len(x) in (2, 3) and x[1] > 1 and x[0] >= 0:
+            digits, left = [], x[0]
+            while left or not digits:
+                digits.insert(0, left % x[1])
+                left //= x[1]
+            return digits if len(x) == 2 else ([0] * x[2] + digits)[-x[2]:]
+        if h == "Part" and isinstance(x[0], (list, np.ndarray)):
+            out = x[0]
+            for k in x[1:]:
+                if not isinstance(k, int) or not 1 <= k <= len(out):
+                    raise _NoSize
+                out = out[k - 1]
+            return out
+        if h == "Flatten" and len(x) == 1 and isinstance(x[0], list):
+            flat = lambda v: [z for y in v for z in flat(y)] if isinstance(v, list) else [v]
+            return flat(x[0])
+        if h == "Total" and len(x) == 1 and is_matrix(x[0]):
+            return sum(x[0][1:], x[0][0])
+        if lists:
+            raise _NoSize
+        if h == "Power":
+            if x[0] == 0 and not (complex(x[1]).real > 0):
+                raise _NoSize
+            return x[0] ** x[1] if isinstance(x[0], int) and isinstance(x[1], int) and x[1] >= 0 else (complex(x[0]) ** x[1] if x[0] != 0 else 0)
+        if h == "Divide":
+            return x[0] // x[1] if isinstance(x[0], int) and isinstance(x[1], int) and x[1] and x[0] % x[1] == 0 else x[0] / x[1]
+        if h == "Log" and len(x) in (1, 2):
+            return cmath.log(x[0]) if len(x) == 1 else cmath.log(x[1]) / cmath.log(x[0])
+        if h in self.PLAIN and len(x) == 1:
+            return self.PLAIN[h](x[0])
+        if h == "Mod" and len(x) == 2 and all(isinstance(v, int) for v in x) and x[1]:
+            return x[0] % x[1]
+        if h == "Factorial" and isinstance(x[0], int) and 0 <= x[0] < 100:
+            return math.factorial(x[0])
+        if h == "Binomial" and all(isinstance(v, int) and v >= 0 for v in x):
+            return math.comb(*x)
+        if h == "KroneckerDelta" and x:
+            return int(all(v == x[0] for v in x)) if len(x) > 1 else int(x[0] == 0)
+        if h in ("And", "Or"):
+            return all(x) if h == "And" else any(x)
+        if h == "Not":
+            return not x[0]
+        if h == "Equal":
+            return all(abs(v - x[0]) <= 1e-9 * (1 + abs(v)) for v in x)
+        if h == "Unequal":
+            return all(a != b for a, b in itertools.combinations(x, 2))
+        if h in ("Less", "LessEqual", "Greater", "GreaterEqual") and not any(isinstance(v, complex) and v.imag != 0 for v in x):
+            real = [complex(v).real for v in x]
+            test = {"Less": operator.lt, "LessEqual": operator.le, "Greater": operator.gt, "GreaterEqual": operator.ge}[h]
+            return all(test(a, b) for a, b in zip(real, real[1:]))
+        raise _NoSize
+
+    def holds(self, fact: Any) -> bool:
+        """Said of p[i] with an i that stands for no value in the step, it is said of every i."""
+        inner = {a.items[0].name for n in _ast_walk(fact) if self.is_head(n, self.LISTS) for a in n.args[1:] if isinstance(a, wl.Lst) and isinstance(a.items[0], wl.Sym)}
+        free = _names_of(fact) - inner - self.heads - set(self.env)
+        if not free:
+            return self.value(fact, {}) is True
+        calls = {n for n in _ast_walk(fact) if self.head_of(n) in self.heads and _names_of(n) & free}
+        if len(calls) != 1:
+            raise _NoSize
+        call = next(iter(calls))
+        places = call.args[1:] if call.head == wl.Sym("Subscript") else call.args
+        if not all(isinstance(p, wl.Sym) and p.name in free for p in places) or len({p.name for p in places}) != len(places) or len(places) != len(free):
+            raise _NoSize
+        return all(self.value(fact, dict(zip((p.name for p in places), key[1:]))) is True for key in list(self.terms)
+                   if key[0] == self.head_of(call) and len(key) == len(places) + 1)
+
+    def run(self) -> Optional[Dict[str, Any]]:
+        agree, used, only, unsure = 0, set(), "", False
+        # Where the context does not say what a quantity is, the step has to hold for real numbers of either sign, or it stays open.
+        for kind in ("positive", "stated") + (("complex", "real") if self.open else ()):
+            if kind == "real" and not only:
+                break
+            for size in self.tuples:
+                for _ in range(2):
+                    for _ in range(40):
+                        self.start(dict(zip(self.sizes, size)), kind)
+                        self.draw()
+                        try:
+                            left, right = (self.value(e, {}) for e in self.sides)
+                            there = [complex(self.value(e, {})) for e in self.positive_only]
+                            if not all(self.holds(f) for f in self.facts):
+                                continue
+                            left, right = np.array(left, dtype=complex), np.array(right, dtype=complex)
+                        except (ZeroDivisionError, OverflowError, ValueError, TypeError, np.linalg.LinAlgError):
+                            continue  # As where two terms that have to differ were drawn alike.
+                        if left.shape != right.shape:
+                            raise _NoSize
+                        if not (np.isfinite(left).all() and np.isfinite(right).all()):
+                            continue
+                        scale, gap = max(abs(left).max(), abs(right).max()), abs(left - right).max()
+                        if gap == 0 or gap <= 1e-9 * scale:
+                            agree += 1
+                            used.add(size)
+                        elif gap <= 1e-11 * self.largest:
+                            unsure = True  # Large terms that cancel leave their rounding.
+                        elif kind == "complex":
+                            only = "real"
+                        elif kind == "real":
+                            return None
+                        elif not all(abs(v.imag) <= 1e-12 * abs(v) and v.real >= 0 for v in there):
+                            raise _NoSize
+                        else:
+                            return {"differs": (left, right)}
+                        break
+        if unsure or agree < 4 or used != set(self.tuples):
+            return None
+        return {"agrees": agree, "only": only}
+
+
+def _small_sizes(sides: Sequence[Any], facts: Sequence[Any], running: Set[str], rng: random.Random, seconds: float) -> Optional[Tuple[_Small, Dict[str, Any]]]:
+    if np is None or seconds <= 0:
+        return None
+    try:
+        test = _Small(sides, facts, running, rng, seconds)
+        found = test.run()
+        return (test, found) if found else None
+    except (_NoSize, ArithmeticError, ValueError, TypeError, IndexError, AttributeError):
         return None
 
 
@@ -4733,6 +5169,11 @@ def _run_single_pass(
         except wl.WLParseError as exc:
             step_asts.append({"tolerance": None, "error": str(exc)})
 
+    # A definition of an indexed quantity holds for every index, and is written out for those that are used.
+    shown_defs = len(def_asts)
+    def_asts = wl.expand_indexed(def_asts, assum_asts, [a for st in step_asts for k in ("left", "right", "claim") if k in st for a in [st[k]]]
+                                 + [e for st in step_asts for e in st.get("equations", [])])
+    all_raw_asts.extend([r.lhs for r in def_asts[shown_defs:]] + [r.rhs for r in def_asts[shown_defs:]])
     ctx.register_running_subscripts(all_raw_asts)
 
     # Normalize atomic Subscript nodes across all rules, assumptions, and step ASTs
@@ -4806,7 +5247,7 @@ def _run_single_pass(
 
     # Build defsTeX & assumTeX using raw (unsubstituted) ASTs
     defs_tex: List[str] = []
-    for r in rules:
+    for r in rules[:shown_defs]:
         try:
             lhs_e = ctx.to_sympy(r.lhs, evaluate=False)
             rhs_e = ctx.to_sympy(r.rhs, evaluate=False)
@@ -5709,7 +6150,8 @@ def _run_single_pass(
                     "namesTeX": [ctx.format_latex(ctx.get_symbol(re.sub(r"^__rsub_(.*)__$", r"\1", h.__name__))) for h in heads],
                     "withTeX": [],
                 })
-            if "agrees" in ruled and unfinished and _parts_of(assum_parts, _free_vars([lhs_eval, rhs_eval]), [], assump_map, rng, deadline, few=True,
+            # What is said of a sum was judged with the sums written out, as an Implies about one.
+            if "agrees" in ruled and unfinished and _parts_of([p for p in assum_parts if not _atoms_of(p, sp.Sum, sp.Product)], _free_vars([lhs_eval, rhs_eval]), [], assump_map, rng, deadline, few=True,
                                                               sides=[lhs_eval, rhs_eval]) is None:
                 eval_out = f"True (written out {ruled['agrees']} times)"
                 return make_answer("NUMERIC_OK", {
@@ -6092,6 +6534,40 @@ def _run_single_pass(
         said = {"error": message[:300]} if message else {}
         return {"tag": tag, "asWritten": False, "givenTeX": [], "seconds": 0, **said, **blank}
 
+    def by_size(st: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """A step that stays open, tried at a few small sizes."""
+        if "left" not in st or "right" not in st or st.get("equations") or st.get("tolerance") is not None or circular:
+            return None
+        seen = _small_sizes([wl.substitute_ast(st[k], all_rules) for k in ("left", "right")], [wl.substitute_ast(a, all_rules) for a in norm_assums],
+                            ctx.running_sub_bases, rng, min(10.0, deadline - time.monotonic()))
+        if seen is None:
+            return None
+        test, found = seen
+        out = left_open("", "NUMERIC_OK")
+        for side, key in (("left", "readLeft"), ("right", "readRight")):
+            try:
+                out[key] = ctx.format_latex(ctx.to_sympy(st[side], evaluate=False))
+            except Exception:
+                pass
+        if "agrees" in found:
+            named = [", ".join(f"{ctx.latex_names.get(n) or _ident_latex_name(n)}={v}" for n, v in zip(test.sizes, size)) for size in test.tuples]
+            return {**out, "points": found["agrees"], "only": found["only"], "domainKind": "sizes", "sizesTeX": named}
+
+        def shown(v: Any) -> str:
+            return _format_mp(_mp_eval(sp.sympify(complex(v)))) if v.ndim == 0 else "a " + "×".join(map(str, v.shape)) + " matrix"
+
+        def plain(name: str) -> str:
+            return ctx.format_display(sp.Symbol(name))
+
+        values = [(plain(n), v) for n, v in test.env.items() if not isinstance(v, np.ndarray)]
+        values += [(f"{plain(k[0])}_{','.join(map(str, k[1:]))}" if k[0] in ctx.running_sub_bases else f"{plain(k[0])}({', '.join(map(str, k[1:]))})", v) for k, v in test.terms.items()]
+        names = sorted(test.heads) + sorted(test.matrices)
+        out.update({"tag": "NOT_FOR_ALL" if names else "COUNTEREXAMPLE", "at": ", ".join(f"{n} = {v}" for n, v in values), "leftValue": shown(found["differs"][0]),
+                    "rightValue": shown(found["differs"][1])})
+        if names:
+            out.update({"withTeX": [], "namesTeX": [ctx.latex_names.get(n) or _ident_latex_name(n) for n in names]})
+        return out
+
     def checked(st: Dict[str, Any], still_to_come: int = 0) -> Dict[str, Any]:
         """One step. Whatever goes wrong in it leaves only that step open."""
         if "error" in st:
@@ -6105,15 +6581,20 @@ def _run_single_pass(
             left = deadline - time.monotonic()
             out = _with_timeout(max(0.5, left - still_to_come * min(5.0, left / (2 * len(step_asts)))), lambda: check_one(st))
             if out is None:
-                return left_open("", "TIMEOUT")
+                out = left_open("", "TIMEOUT")
         except wl.WLBlockedError:
             raise
         except RecursionError:
-            return left_open("The expression is nested too deeply.")
+            out = left_open("The expression is nested too deeply.")
+        except wl.WLIgnoredCondition as exc:
+            return {**left_open(exc.args[0]), "ignoredTeX": ctx.format_latex(ctx.to_sympy(ctx.normalize_subscript_key(exc.args[1]), evaluate=False))}
         except Exception as exc:
-            return left_open(str(exc) if isinstance(exc, wl.WLParseError) else f"{type(exc).__name__}: {exc}")
-        # An assumption that can't be used may be broken by the very values at which the step fails.
-        missed = [u for u in unread if u[0] is None or u[0] & names]
+            out = left_open(str(exc) if isinstance(exc, wl.WLParseError) else f"{type(exc).__name__}: {exc}")
+        sized = by_size(st) if out.get("tag") in ("INCONCLUSIVE", "TIMEOUT", "ERROR") else None
+        out = sized or out
+        # An assumption that can't be used may be broken by the very values at which the step fails. At small sizes every one that could
+        # be read was judged.
+        missed = [u for u in unread if (u[0] is None or u[0] & names) and (not sized or u[2])]
         if out.get("tag") in failing and missed:
             out = {k: v for k, v in out.items() if k not in ("at", "leftValue", "rightValue", "relation", "factor", "factorTeX")}
             out.update({"tag": "UNREAD_ASSUMPTIONS", "decided": "", "unreadTeX": [u[1] for u in missed if u[1]][:2]})
@@ -6153,6 +6634,7 @@ def _stands_apart(definitions: Sequence[str], facts: Sequence[str], claim: str, 
     rules = [r for r in (wl.parse_rule_ast(c) for c in definitions) if r is not None]
     fact_asts = [wl.parse_wl(c) for c in facts]
     claim_ast, premise_ast = wl.parse_wl(claim), wl.parse_wl(premise)
+    rules = wl.expand_indexed(rules, fact_asts, [claim_ast, premise_ast])
     ctx.register_running_subscripts([r.lhs for r in rules] + [r.rhs for r in rules] + fact_asts + [claim_ast, premise_ast])
     rules = [wl.Rule(lhs=ctx.normalize_subscript_key(r.lhs), params=r.params, rhs=ctx.normalize_subscript_key(r.rhs)) for r in rules]
     fact_asts = [ctx.normalize_subscript_key(a) for a in fact_asts]

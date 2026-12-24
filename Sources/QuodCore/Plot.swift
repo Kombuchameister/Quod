@@ -271,7 +271,7 @@ public enum Plotter {
         func flag(_ value: Bool) -> String { value ? "True" : "False" }
         return """
         quodPlot[
-          \(held(used.filter { $0.kind == .definition }.map(\.code))),
+          \(held(used.filter { $0.kind == .definition }.map(\.plotted))),
           \(held(plan.parameters.map { "\($0.name) :> (\($0.value))" })),
           \(held(used.filter { $0.kind == .domain }.map(\.code))),
           "\(plan.kind.rawValue)",
@@ -435,7 +435,7 @@ public enum Plotter {
 
     static func sympyRequest(_ plan: PlotPlan, mode: String) -> JSONValue {
         let used = plan.context.filter(\.isEnabled)
-        let definitions = used.filter { $0.kind == .definition }.map { JSONValue.string($0.code) }
+        let definitions = used.filter { $0.kind == .definition }.map { JSONValue.string($0.plotted) }
         let parameters = plan.parameters.map { JSONValue.string("\($0.name) :> (\($0.value))") }
         let domains = used.filter { $0.kind == .domain }.map { JSONValue.string($0.code) }
         let variables = plan.variables.map {

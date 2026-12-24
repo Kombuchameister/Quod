@@ -42,24 +42,52 @@ public struct ContextItem: Sendable, Hashable, Identifiable, Codable {
         kind == .definition ? Self.definition(of: symbol, parameters: parameters, as: wolfram) : wolfram
     }
 
-    static func definition(of symbol: String, parameters: [String], as wolfram: String) -> String {
-        let (parameters, body, function) = parts(of: symbol, parameters: parameters, as: wolfram)
-        if let function { return "\(symbol) :> \(function)" }
-        return parameters.isEmpty ? "\(symbol) :> (\(body))" : "\(symbol) :> Function[{\(parameters.joined(separator: ", "))}, \(body)]"
+    /// Whether this defines an indexed quantity for every index, and `name` is that quantity at one of them: E_0 where E_n is defined.
+    /// A letter that stands nowhere in `code` but in subscripts is a label, as F in E_F, and so is a text.
+    func gives(_ name: String, in code: String) -> Bool {
+        guard kind == .definition, let own = Routine.inside("Subscript[", symbol), let other = Routine.inside("Subscript[", name) else { return false }
+        func places(_ text: String) -> [String] { Routine.split(text, at: ",").map { $0.split(separator: " ").joined() } }
+        let (mine, its) = (places(own), places(other))
+        guard mine.count == its.count, mine.dropFirst().contains(where: parameters.contains) else { return false }
+        let loose = Set(Routine.names(in: code).filter { !$0.hasPrefix("Subscript[") })
+        return zip(mine, its).enumerated().allSatisfy { at, pair in
+            guard at > 0, parameters.contains(pair.0) else { return pair.0 == pair.1 }
+            return !pair.1.contains("\"") && Set(Routine.names(in: pair.1)).subtracting([pair.0]).isSubset(of: loose)
+        }
+    }
+
+    /// The code for a plot, which draws the quantity at the index it is written with.
+    var plotted: String {
+        kind == .definition ? Self.definition(of: symbol, parameters: parameters, as: wolfram, everyIndex: false) : wolfram
+    }
+
+    static func definition(of symbol: String, parameters: [String], as wolfram: String, everyIndex: Bool = true) -> String {
+        let (marked, rest) = counted(symbol, parameters)
+        let indexed = everyIndex ? marked : symbol
+        let (names, body, function) = parts(parameters: rest, as: wolfram)
+        if let function { return "\(indexed) :> \(function)" }
+        return names.isEmpty ? "\(indexed) :> (\(body))" : "\(indexed) :> Function[{\(names.joined(separator: ", "))}, \(body)]"
     }
 
     /// The same as an equation, as in f[x] == (x^2).
     static func equation(of symbol: String, parameters: [String], as wolfram: String) -> String {
-        let (parameters, body, _) = parts(of: symbol, parameters: parameters, as: wolfram)
-        return "\(symbol)\(parameters.isEmpty ? "" : "[\(parameters.joined(separator: ", "))]") == (\(body))"
+        let (names, body, _) = parts(parameters: counted(symbol, parameters).rest, as: wolfram)
+        return "\(symbol)\(names.isEmpty ? "" : "[\(names.joined(separator: ", "))]") == (\(body))"
+    }
+
+    /// E_n written as a function of n: the index already stands in the name. It is marked there, as in Subscript[E, n_], since the
+    /// definition holds for every index and not for n alone. The parameters that are no index are left over.
+    private static func counted(_ symbol: String, _ parameters: [String]) -> (symbol: String, rest: [String]) {
+        guard let inside = Routine.inside("Subscript[", symbol) else { return (symbol, parameters) }
+        var places = Routine.split(inside, at: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        let indices = parameters.filter { places.dropFirst().contains($0) && Checker.isName($0) && !$0.hasPrefix("Subscript[") }
+        if indices.isEmpty { return (symbol, parameters) }
+        for at in places.indices.dropFirst() where indices.contains(places[at]) { places[at] += "_" }
+        return ("Subscript[\(places.joined(separator: ", "))]", parameters.filter { !indices.contains($0) })
     }
 
     /// The arguments that a definition is written with, its value for them, and that value as the Function it was given as, if it was.
-    private static func parts(of symbol: String, parameters: [String], as wolfram: String) -> (parameters: [String], body: String, function: String?) {
-        // E_n written as a function of n: its index already stands in the name.
-        if parameters.count == 1, symbol.hasPrefix("Subscript["), symbol.dropLast().split(separator: ",").last?.trimmingCharacters(in: .whitespaces) == parameters[0] {
-            return ([], wolfram, nil)
-        }
+    private static func parts(parameters: [String], as wolfram: String) -> (parameters: [String], body: String, function: String?) {
         // The value given as Function[{a, b}, ...] already names the arguments. In a second Function they would be asked for twice.
         if !parameters.isEmpty, let whole = Routine.inside("Function[", wolfram),
            let start = wolfram.range(of: #"^\s*Function\[\s*\{[^{}\[\]]*\}\s*,"#, options: .regularExpression),
@@ -487,6 +515,9 @@ public enum Checker {
                     let sizes = (answer["sizesTeX"]?.arrayValue ?? []).compactMap(\.text).map(tidy).filter { !$0.isEmpty }.map { "$\($0)$" }
                     let tried = sizes.isEmpty ? "" : " for " + sizes.joined(separator: sizes.contains { $0.contains(",") } ? "; " : ", ")
                     (result.verdict, result.finding) = (.numeric, "The sums were written out\(tried), with random numbers for the terms, and the two sides agreed in all \(points) tests. This was not proved.\(only)")
+                case "sizes":
+                    let sizes = (answer["sizesTeX"]?.arrayValue ?? []).compactMap(\.text).map(tidy).filter { !$0.isEmpty }.map { "$\($0)$" }
+                    (result.verdict, result.finding) = (.numeric, "Both sides were worked out for \(sizes.joined(separator: "; ")), with random values for the rest, and agreed in all \(points) tests. This was not proved for other sizes.\(only)")
                 case "operators":
                     (result.verdict, result.finding) = (.numeric, "Agrees across \(points) truncated operator test\(points == 1 ? "" : "s"), but wasn't proved.\(only)")
                 default:
@@ -566,7 +597,8 @@ public enum Checker {
         case "UNSOLVED":
             result.finding = "\(backendName) couldn't solve the equations for the quantity, so nothing was tested."
         case "ERROR":
-            result.finding = "\(backendName) could not work with this step, so nothing was tested."
+            result.finding = text("ignoredTeX").isEmpty ? "\(backendName) could not work with this step, so nothing was tested."
+                : "The condition $\(tidy(text("ignoredTeX")))$ is written where \(backendName) does not use it, so the step would be tested without it. Nothing was tested."
         case "ONE_OF_SEVERAL":
             result.finding = "The equations allow more than one value for $\(result.readLeft)$, and this is only one of them. The context does not state which one is meant."
         default:
@@ -634,7 +666,8 @@ let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(
             return result
         }
         // A name on the left that means nothing elsewhere is given its meaning here, as in "Z = ...".
-        if result.verdict == .wrong, isName(step.left), !mentions(step.left, in: step.right), !context.contains(where: { mentions(step.left, in: $0.code) }) {
+        if result.verdict == .wrong, isName(step.left), !mentions(step.left, in: step.right), !context.contains(where: { mentions(step.left, in: $0.code) }),
+           !context.contains(where: { $0.gives(step.left, in: ([step.right] + context.map(\.wolfram)).joined(separator: " ; ")) }) {
             result.verdict = .byDefinition
             result.evidence = nil
             result.finding = "Quod found nothing else that says what \(result.readLeft.isEmpty ? step.left : "$\(result.readLeft)$") is, so it took this as the definition. Nothing was tested."
@@ -676,7 +709,7 @@ let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(
 
     /// Wolfram's TeX with its odd way of writing numbers such as 6.6*^-34 put right.
     static func tidy(_ tex: String) -> String {
-        tex.replacingOccurrences(of: #"\\text\{([\d.]+)\$\\grave\{ \}\$\*\$\{\}\^\{\\wedge\}\$(-?\d+)\}"#, with: #"$1 \\times 10^{$2}"#, options: .regularExpression)
+        untangled(tex.replacingOccurrences(of: #"\\text\{([\d.]+)\$\\grave\{ \}\$\*\$\{\}\^\{\\wedge\}\$(-?\d+)\}"#, with: #"$1 \\times 10^{$2}"#, options: .regularExpression)
             .replacingOccurrences(of: #"(\d)\.(?=\s|\\|$)"#, with: "$1", options: .regularExpression)
             // Wolfram takes E and I for its own constants, even where they carry a subscript and are a paper's names.
             .replacingOccurrences(of: #"(?<![A-Za-z\\])e(?=\s*_)"#, with: "E", options: .regularExpression)
@@ -691,7 +724,26 @@ let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(
             .replacingOccurrences(of: #"\\text\{RandomQuantity\}"#, with: #"\\text{Random}"#, options: .regularExpression)
             // Clean up Wolfram's TeXForm for non-commuting products and matrix exponentials.
             .replacingOccurrences(of: #"\\text\{\*\*\}"#, with: #" \\cdot "#, options: .regularExpression)
-            .replacingOccurrences(of: #"\\text\{MatrixExp\}"#, with: #"\\exp"#, options: .regularExpression)
+            .replacingOccurrences(of: #"\\text\{MatrixExp\}"#, with: #"\\exp"#, options: .regularExpression))
+    }
+
+    /// A name such as "Y|X" comes out of TeXForm as \text{Y$|$X}, with maths inside the text. The maths is taken out of the text, as in
+    /// {\text{Y}|\text{X}}, so that no dollar signs are shown.
+    private static func untangled(_ tex: String) -> String {
+        guard tex.contains("$") else { return tex }
+        let expression = try! NSRegularExpression(pattern: #"\\text\{((?:[^{}$]|\{\})*\$(?:[^{}]|\{[^{}]*\})*)\}"#)
+        var result = tex
+        for match in expression.matches(in: tex, range: NSRange(tex.startIndex..., in: tex)).reversed() {
+            guard let whole = Range(match.range, in: result), let inner = Range(match.range(at: 1), in: result) else { continue }
+            let parts = result[inner].split(separator: "$", omittingEmptySubsequences: false)
+            guard parts.count % 2 == 1 else { continue }
+            let written = parts.enumerated().map { at, part in
+                at % 2 == 1 ? part.trimmingCharacters(in: .whitespaces) + (part.contains("\\") && at + 1 < parts.count && parts[at + 1].first?.isLetter == true ? " " : "")
+                    : part.isEmpty ? "" : part.allSatisfy(\.isNumber) ? String(part) : "\\text{\(part)}"
+            }
+            result.replaceSubrange(whole, with: "{" + written.joined() + "}")
+        }
+        return result
     }
 }
 

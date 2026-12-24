@@ -4,7 +4,7 @@ No eval() or exec() is ever used.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import keyword
 import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
@@ -142,7 +142,7 @@ BUILTIN_FUNCS: Set[str] = {
     "AntihermitianMatrixQ", "AntisymmetricMatrixQ", "DiagonalMatrixQ",
     "NormalMatrixQ", "InvertibleMatrixQ",
     "TensorReduce", "TensorExpand",
-    "Total", "Table", "List", "Part", "Function", "Subscript", "Hold",
+    "Total", "Table", "List", "Part", "Apply", "Flatten", "IntegerDigits", "If", "Superscript", "Function", "Subscript", "Hold",
     "HoldForm", "Evaluate", "Element",
     "And", "Or", "Not", "Implies", "Equal", "Unequal",
     "Less", "LessEqual", "Greater", "GreaterEqual", "Inequality",
@@ -162,6 +162,10 @@ BUILTIN_FUNCS: Set[str] = {
 
 class WLParseError(ValueError):
     """Raised when Wolfram Language code cannot be parsed or translated."""
+
+
+class WLIgnoredCondition(WLParseError):
+    """Raised for a condition that stands where a sum, product or integral would not use it: the message, and the condition as an AST."""
 
 
 class WLBlockedError(ValueError):
@@ -242,7 +246,7 @@ def tokenize(source: str) -> List[Token]:
     tokens: List[Token] = []
     i = 0
     n = len(source)
-    multi_ops = ["===", "=!=", "//.", "->", ":>", "/.", "==", "!=", "<=", ">=", "&&", "||", ";;", "**"]
+    multi_ops = ["===", "=!=", "//.", "->", ":>", "/.", "==", "!=", "<=", ">=", "&&", "||", ";;", "**", "@@"]
 
     while i < n:
         ch = source[i]
@@ -694,6 +698,9 @@ class _Parser:
                     self.eat("PRIME")
                     order += 1
                 node = Call(Call(Sym("Derivative"), (Num(str(order)),)), (node,))
+            elif tok.kind == "OP" and tok.value == "@@":
+                self.eat()
+                return Call(Sym("Apply"), (node, self.parse_postfix()))
             elif tok.kind == "OP" and tok.value == "!":
                 # Distinguish postfix factorial from binary != (already tokenized as OP !=)
                 # Only treat as factorial if next token isn't an expression starter in prefix position
@@ -757,7 +764,23 @@ def _spread_elements(node: Any) -> Any:
     if node.head == Sym("Element") and len(args) == 2 and isinstance(args[1], Sym) \
             and isinstance(args[0], Call) and args[0].head == Sym("Alternatives"):
         return Call(Sym("And"), tuple(Call(Sym("Element"), (a, args[1])) for a in args[0].args))
+    if node.head == Sym("Element") and len(args) == 2 and isinstance(args[1], Sym) and args[1].name in DOMAIN_NAMES \
+            and isinstance(args[0], Lst) and args[0].items and not any(isinstance(a, Lst) for a in args[0].items):
+        each = tuple(Call(Sym("Element"), (a, args[1])) for a in args[0].items)  # Element[{a, b}, Reals]
+        return each[0] if len(each) == 1 else Call(Sym("And"), each)
+    # If[j != k, f[j], 1] is a function with two cases.
+    if node.head == Sym("If") and len(args) == 3 and _is_relation(args[0]):
+        return Call(Sym("Piecewise"), (Lst((Lst((args[1], args[0])),)), args[2]))
     return Call(_spread_elements(node.head), args)
+
+
+_RELATIONS = {"Equal", "Unequal", "Less", "LessEqual", "Greater", "GreaterEqual"}
+
+
+def _is_relation(node: Any) -> bool:
+    if not (isinstance(node, Call) and isinstance(node.head, Sym)):
+        return False
+    return node.head.name in _RELATIONS or node.head.name in ("And", "Or", "Not") and all(_is_relation(a) for a in node.args)
 
 
 # --- AST inspection & substitution ---
@@ -802,8 +825,24 @@ def _extract_subscript_key(node: Call) -> Tuple[str, ...]:
         elif isinstance(a, Str):
             parts.append(a.value)
         else:
-            parts.append(str(a))
+            parts.append(str(_tidy_index(a)))  # t + 1 and 1 + t are one index.
     return tuple(parts)
+
+
+def _index_text(node: Call, write: Any) -> Optional[str]:
+    """An index such as t + 1 or 2 n - 1, or None for one of another form."""
+    if not isinstance(node.head, Sym):
+        return None
+    if node.head.name == "Plus":
+        out = ""
+        for a in node.args:
+            text = write(a)
+            out += text if not out or text.startswith("-") else "+" + text
+        return out
+    if node.head.name == "Times" and len(node.args) == 2 and not any(isinstance(a, Call) and a.head == Sym("Plus") for a in node.args):
+        first, second = write(node.args[0]), write(node.args[1])
+        return "-" + second if first == "-1" else f"{first} {second}"
+    return None
 
 
 def _subscript_latex(node: Call) -> str:
@@ -841,7 +880,27 @@ def _ast_to_simple_latex(node: Any) -> str:
         return rf"\text{{{node.value}}}"
     if isinstance(node, Call) and isinstance(node.head, Sym) and node.head.name == "Subscript":
         return _subscript_latex(node)
+    if isinstance(node, Call) and (text := _index_text(node, _ast_to_simple_latex)) is not None:
+        return text
     return str(node)
+
+
+def _wl_text(node: Any) -> str:
+    """An AST as code again, for a message."""
+    signs = {"Unequal": "!=", "Equal": "==", "Less": "<", "LessEqual": "<=", "Greater": ">", "GreaterEqual": ">=", "And": "&&", "Or": "||", "Rule": "->", "Plus": "+", "Times": "*",
+             "Power": "^", "Divide": "/"}
+    if isinstance(node, Sym):
+        return re.sub(r"^WL_(\w)(\w*)$", lambda m: rf"\[{m.group(1).upper()}{m.group(2)}]", node.name)
+    if isinstance(node, Num):
+        return node.raw
+    if isinstance(node, Str):
+        return f'"{node.value}"'
+    if isinstance(node, Lst):
+        return "{" + ", ".join(map(_wl_text, node.items)) + "}"
+    if isinstance(node.head, Sym) and node.head.name in signs and len(node.args) > 1:
+        inner = [f"({_wl_text(a)})" if isinstance(a, Call) and isinstance(a.head, Sym) and a.head.name in signs else _wl_text(a) for a in node.args]
+        return f" {signs[node.head.name]} ".join(inner)
+    return f"{_wl_text(node.head)}[{', '.join(map(_wl_text, node.args))}]"
 
 
 def _ast_to_simple_display(node: Any) -> str:
@@ -853,6 +912,8 @@ def _ast_to_simple_display(node: Any) -> str:
         return node.value
     if isinstance(node, Call) and isinstance(node.head, Sym) and node.head.name == "Subscript":
         return _subscript_display(node)
+    if isinstance(node, Call) and (text := _index_text(node, _ast_to_simple_display)) is not None:
+        return text
     return str(node)
 
 
@@ -861,9 +922,18 @@ class Rule:
     lhs: Any  # Sym or Subscript Call
     params: Tuple[str, ...]  # empty for non-function rules
     rhs: Any
+    index: Tuple[str, ...] = ()  # The indices that a definition of an indexed quantity holds for all of: t for Subscript[G, t_].
+
+
+_MARKED_INDEX = re.compile(r"((?:\\\[\w+\]|[A-Za-z0-9$])+)_(?=\s*[,\]])")
 
 
 def parse_rule_ast(code: str) -> Optional[Rule]:
+    lhs_code, arrow, rhs_code = code.partition(":>")
+    if arrow and lhs_code.lstrip().startswith("Subscript[") and _MARKED_INDEX.search(lhs_code):
+        marked = tuple(dict.fromkeys(parse_wl(m).name for m in _MARKED_INDEX.findall(lhs_code)))
+        rule = parse_rule_ast(_MARKED_INDEX.sub(r"\1", lhs_code) + arrow + rhs_code)
+        return replace(rule, index=marked) if rule is not None else None
     ast = parse_wl(code)
     if isinstance(ast, Call) and isinstance(ast.head, Sym) and ast.head.name in ("RuleDelayed", "Rule") and len(ast.args) == 2:
         lhs, rhs = ast.args
@@ -882,8 +952,13 @@ def _apply_rules_once(node: Any, rules: Sequence[Rule]) -> Any:
                 if r.params and isinstance(r.lhs, Sym) and r.lhs.name == node.head.name and len(r.params) == len(node.args):
                     new_args = tuple(_apply_rules_once(a, rules) for a in node.args)
                     return _replace_ast(r.rhs, dict(zip(r.params, new_args)))
-        # Check if node is a fixed Subscript matching a non-param rule
-        if isinstance(node.head, Sym) and node.head.name == "Subscript":
+        elif isinstance(node.head, Call):
+            for r in rules:
+                if r.params and r.lhs == node.head and len(r.params) == len(node.args):
+                    new_args = tuple(_apply_rules_once(a, rules) for a in node.args)
+                    return _replace_ast(r.rhs, dict(zip(r.params, new_args)))
+        # A name written with more than a letter, as Subscript[k, 0] or Superscript[A, i]
+        if isinstance(node.head, Sym) and node.head.name in ("Subscript", "Superscript", "OverBar", "OverHat", "OverTilde"):
             for r in rules:
                 if not r.params and isinstance(r.lhs, Call) and r.lhs == node:
                     return r.rhs
@@ -928,6 +1003,200 @@ def rules_are_circular(rules: Sequence[Rule]) -> bool:
             if _ast_contains_node(cur, r.lhs):
                 return True
     return False
+
+
+# --- Definitions of indexed quantities ---
+
+_BINDERS = {"Sum", "Product", "Integrate", "NSum", "NProduct", "NIntegrate", "Table", "Function", "ForAll", "Exists", "Limit"}
+_COUNTERS = ("j", "i", "k", "l", "m", "n", "s", "u", "v", "w")
+
+
+def _is_subscript(node: Any) -> bool:
+    return isinstance(node, Call) and isinstance(node.head, Sym) and node.head.name == "Subscript" and len(node.args) >= 2
+
+
+def _parts_of(node: Any) -> Tuple[Any, ...]:
+    return (node.head, *node.args) if isinstance(node, Call) else node.items if isinstance(node, Lst) else ()
+
+
+def _letters(node: Any, inside: bool = True) -> Set[str]:
+    """The paper's names in an AST. Without inside, those that stand in a Subscript only are left out."""
+    if isinstance(node, Sym):
+        return set() if node.name in BUILTIN_FUNCS or node.name in DOMAIN_NAMES else {node.name}
+    if not inside and _is_subscript(node):
+        return set()
+    return set().union(*(_letters(p, inside) for p in _parts_of(node)))
+
+
+def _subscripts(node: Any) -> List[Call]:
+    """The indexed names in an AST, outer ones first, each once."""
+    out: Dict[Call, None] = {}
+
+    def walk(n: Any) -> None:
+        if _is_subscript(n):
+            out[n] = None
+        for p in _parts_of(n):
+            walk(p)
+
+    walk(node)
+    return list(out)
+
+
+def _bound_here(node: Any) -> Set[str]:
+    """The names that a sum, an integral or a function runs over, itself and not in its parts."""
+    if not (isinstance(node, Call) and isinstance(node.head, Sym) and node.head.name in _BINDERS and len(node.args) >= 2):
+        return set()
+    h = node.head.name
+    if h in ("Function", "ForAll", "Exists"):
+        return _letters(node.args[0])
+    if h == "Limit":
+        return _letters(node.args[1].args[0]) if isinstance(node.args[1], Call) and node.args[1].args else set()
+    return {a.items[0].name for a in node.args[1:] if isinstance(a, Lst) and a.items and isinstance(a.items[0], Sym)}
+
+
+def _bound_in(node: Any) -> Set[str]:
+    return _bound_here(node).union(*(_bound_in(p) for p in _parts_of(node)))
+
+
+def _tidy_index(node: Any) -> Any:
+    """A whole-number combination in one form, so that t + 1 + 1 is the index t + 2. Anything else is left as it is."""
+    def read(n: Any) -> Optional[Dict[Any, int]]:
+        if isinstance(n, Num) and n.raw.lstrip("-").isdigit():
+            return {None: int(n.raw)}
+        if isinstance(n, Call) and isinstance(n.head, Sym):
+            parts = [read(a) for a in n.args]
+            if any(p is None for p in parts):
+                return None
+            signs = {"Plus": [1] * len(parts), "Subtract": [1, -1], "Minus": [-1]}.get(n.head.name)
+            if signs is not None and len(signs) == len(parts):
+                total: Dict[Any, int] = {}
+                for sign, part in zip(signs, parts):
+                    for key, c in part.items():
+                        total[key] = total.get(key, 0) + sign * c
+                return total
+            if n.head.name == "Times":
+                total = {None: 1}
+                for part in parts:
+                    a, b = (total, part) if set(part) <= {None} else (part, total)
+                    if not set(b) <= {None}:
+                        return None
+                    total = {key: c * b.get(None, 0) for key, c in a.items()}
+                return total
+            return None
+        return {n: 1} if isinstance(n, Sym) else None
+
+    got = read(node)
+    if got is None:
+        return node
+
+    names = sorted((k for k, c in got.items() if k is not None and c), key=lambda k: k.name)
+    terms = [k if got[k] == 1 else Call(Sym("Times"), (Num(str(got[k])), k)) for k in names]
+    if got.get(None, 0) or not terms:
+        terms.append(Num(str(got.get(None, 0))))
+    return terms[0] if len(terms) == 1 else Call(Sym("Plus"), tuple(terms))
+
+
+def _tidy_indices(node: Any) -> Any:
+    if isinstance(node, Call):
+        if _is_subscript(node):
+            return Call(node.head, (_tidy_indices(node.args[0]), *(_tidy_index(_tidy_indices(a)) for a in node.args[1:])))
+        return Call(_tidy_indices(node.head), tuple(_tidy_indices(a) for a in node.args))
+    return Lst(tuple(_tidy_indices(i) for i in node.items)) if isinstance(node, Lst) else node
+
+
+def expand_indexed(rules: Sequence[Rule], given: Sequence[Any], others: Sequence[Any]) -> List[Rule]:
+    """The definitions with each one of an indexed quantity, which holds for every index, written out for each index that the
+    definitions, the context and the steps name. As quodIndexed in check.wl, which says what counts as an index."""
+    general = [r for r in rules if r.index]
+    if not general:
+        return list(rules)
+    fixed = [replace(r, index=()) for r in rules]
+    asts = [r.lhs for r in rules] + [r.rhs for r in rules] + list(given) + list(others)
+    loose = set().union(*(_letters(a, inside=False) for a in asts), *(r.index for r in general))
+    counted = set().union(*(_bound_in(a) for a in asts))
+    taken_names = set().union(*(_letters(a) for a in asts))
+    unused = [c for c in _COUNTERS if c not in taken_names] + [f"{c}{k}" for k in range(1, 6) for c in _COUNTERS]
+
+    def find(name: Call) -> Optional[Tuple[Rule, Dict[str, Any]]]:
+        for r in general:
+            if len(r.lhs.args) == len(name.args):
+                binds: Dict[str, Any] = {}
+                for form, arg in zip(r.lhs.args, name.args):
+                    if form is not r.lhs.args[0] and isinstance(form, Sym) and form.name in r.index:
+                        if binds.setdefault(form.name, arg) != arg:
+                            break
+                    elif form != arg:
+                        break
+                else:
+                    return r, binds
+        return None
+
+    def counts_as(arg: Any) -> bool:
+        def plain(n: Any) -> bool:
+            return not isinstance(n, (Str, Lst)) and all(plain(p) for p in _parts_of(n))
+        return plain(arg) and _letters(arg, inside=False) <= loose
+
+    def renamed(node: Any, taken: Set[str]) -> Any:
+        clash = sorted(_bound_here(node) & taken)
+        if clash:
+            node = _replace_ast(node, {c: Sym(unused.pop(0)) for c in clash})
+        if isinstance(node, Call):
+            return Call(renamed(node.head, taken), tuple(renamed(a, taken) for a in node.args))
+        return Lst(tuple(renamed(i, taken) for i in node.items)) if isinstance(node, Lst) else node
+
+    leads = {id(r): {id(f[0]) for f in map(find, _subscripts(r.rhs)) if f} for r in general}
+
+    def returns(r: Rule) -> bool:
+        seen, new = set(), set(leads[id(r)])
+        while new:
+            seen |= new
+            new = set().union(*(leads[i] for i in new)) - seen
+        return id(r) in seen
+
+    recursive = {id(r) for r in general if returns(r)}
+    done = {r.lhs for r in fixed if _is_subscript(r.lhs)}
+    for g in given:
+        for part in (g.args if isinstance(g, Call) and g.head == Sym("And") else (g,)):
+            if isinstance(part, Call) and part.head == Sym("Equal"):
+                done |= {a for a in part.args if _is_subscript(a)}
+    queue = [(n, 0) for a in list(given) + list(others) for n in _subscripts(a)] + [(n, 1) for r in rules for n in _subscripts(r.rhs)]
+    extra: List[Rule] = []
+    while queue and len(extra) < 200 and unused:
+        name, level = queue.pop(0)
+        if name in done:
+            continue
+        done.add(name)
+        found = find(name)
+        if found is None or not all(counts_as(a) for a in found[1].values()):
+            continue
+        rule, binds = found
+        used = set().union(*(_letters(a) for a in binds.values()))
+        if id(rule) in recursive and (used & counted or level > (3 if used else 12)):
+            continue
+        # A parameter of the definition is bound by it as the names of a Function are.
+        body = rule.rhs
+        params = rule.params
+        clash = [p for p in params if p in used | set(rule.index)]
+        if clash:
+            new = {p: unused.pop(0) for p in clash}
+            body, params = _replace_ast(body, {p: Sym(q) for p, q in new.items()}), tuple(new.get(p, p) for p in params)
+        body = _tidy_indices(_replace_ast(renamed(body, used | set(rule.index)), binds))
+        if id(rule) in recursive and not used and _breaks(body):
+            continue
+        extra.append(Rule(lhs=name, params=params, rhs=body))
+        queue += [(n, level + 1) for n in _subscripts(body)]
+    if rules_are_circular(fixed + extra) and not rules_are_circular(fixed):
+        return fixed
+    return fixed + extra
+
+
+def _breaks(node: Any) -> bool:
+    """Whether a value divides by zero, as a[0] = a[-1]/0 does."""
+    if isinstance(node, Call) and isinstance(node.head, Sym) and node.head.name in ("Divide", "Power") and len(node.args) == 2:
+        under = _tidy_index(node.args[1] if node.head.name == "Divide" else node.args[0])
+        if under == Num("0") and (node.head.name == "Divide" or not isinstance(node.args[1], Num) or node.args[1].raw.startswith("-")):
+            return True
+    return any(_breaks(p) for p in _parts_of(node))
 
 
 # --- Context for building SymPy expressions ---
@@ -1034,7 +1303,7 @@ class WLContext:
         for sub in all_subs:
             if len(sub.args) >= 2 and isinstance(sub.args[0], Sym):
                 for idx in sub.args[1:]:
-                    if isinstance(idx, Sym) and idx.name in loose_syms:
+                    if _letters(idx) & loose_syms:
                         self.running_sub_bases.add(sub.args[0].name)
 
     def get_symbol(self, name: str, latex: Optional[str] = None, display: Optional[str] = None, extra_assump: Optional[Dict[str, Any]] = None) -> sp.Symbol:
@@ -1182,6 +1451,56 @@ class WLContext:
             if not (isinstance(r, sp.Symbol) or isinstance(r, tuple) and isinstance(r[0], sp.Symbol)):
                 raise WLParseError("Invalid range specification.")
         return ranges[::-1]
+
+    def _refuse_left_out(self, args: Sequence[Any], whole: bool) -> None:
+        """Stops at a condition on what a sum, product or integral runs over that would not be used, as in
+        Product[f[j], {j, 0, n}, Assumptions -> j != k]: the option is not part of the range. One that the range implies does no harm."""
+        ranges = {a.items[0].name: a.items[1:] for a in args[1:] if isinstance(a, Lst) and a.items and isinstance(a.items[0], Sym)}
+        asked = [a.args[1] for a in args[1:] if isinstance(a, Call) and a.head in (Sym("Rule"), Sym("RuleDelayed")) and len(a.args) == 2 and a.args[0] == Sym("Assumptions")]
+        asked += [a for a in args[1:] if _is_relation(a)]
+
+        def parts(node: Any) -> List[Any]:
+            inside = node.items if isinstance(node, Lst) else node.args if isinstance(node, Call) and node.head == Sym("And") else None
+            return [node] if inside is None else [p for a in inside for p in parts(a)]
+
+        def implied(node: Any) -> bool:
+            if not (isinstance(node, Call) and isinstance(node.head, Sym) and len(node.args) == 2):
+                return False
+            h = node.head.name
+            if h == "Element" and isinstance(node.args[0], Sym) and isinstance(node.args[1], Sym):
+                kind = node.args[1].name
+                if kind in ("Reals", "Complexes") or whole and kind in ("Integers", "Rationals"):
+                    return True
+                sign = {"Positive": "Greater", "NonNegative": "GreaterEqual", "Negative": "Less", "NonPositive": "LessEqual"}
+                for start, relation in sign.items():
+                    if kind == start + "Reals" or whole and kind == start + "Integers":
+                        return implied(Call(Sym(relation), (node.args[0], Num("0"))))
+                return False
+            if h not in ("Less", "LessEqual", "Greater", "GreaterEqual"):
+                return False
+            names = [v for v in ranges if _ast_contains_sym(node, v)]
+            if len(names) != 1 or len(ranges[names[0]]) not in (1, 2):
+                return False
+            ends = ranges[names[0]] if len(ranges[names[0]]) == 2 else (Num("1"), ranges[names[0]][0])
+            low, high = (self.to_sympy(a) for a in node.args)
+            gap = high - low if h.startswith("Less") else low - high
+            v = self.to_sympy(Sym(names[0]))
+            slope = sp.diff(gap, v)
+            if slope.has(v):
+                return False
+            # A range does not run backwards, so a gap that grows along it is smallest where it starts.
+            for end in ends[:1] if slope.is_positive else ends[1:] if slope.is_negative else ends:
+                at = sp.limit(gap, v, self.to_sympy(end))
+                if not (at.is_positive or at is sp.oo or at.is_nonnegative and (h.endswith("Equal") or not whole)):
+                    return False
+            return True
+
+        for one in (p for a in asked for p in parts(a)):
+            if any(_ast_contains_sym(one, v) for v in ranges) and not implied(one):
+                said = _wl_text(one)
+                raise WLIgnoredCondition(
+                    f"The condition {said} is no part of a range, so it would be ignored and every term taken. Write it inside instead, as "
+                    f"If[{said}, term, 0] in a sum or an integral and If[{said}, term, 1] in a product.", one)
 
     def _extract_option(self, args: Sequence[Any], name: str) -> Tuple[List[Any], Optional[Any]]:
         pos_args: List[Any] = []
@@ -1505,6 +1824,8 @@ class WLContext:
             return sp.DiracDelta(*[self.to_sympy(a, evaluate=evaluate) for a in args])
         if h == "KroneckerDelta":
             return sp.KroneckerDelta(*[self.to_sympy(a, evaluate=evaluate) for a in args])
+        if h == "Apply":
+            raise WLParseError("SymPy cannot read a function that is applied to a list of terms, as in Apply[Plus, terms]. Write it as a Sum or a Product where it is one.")
         if h == "Piecewise" and args and isinstance(args[0], Lst):
             pairs = []
             for pair in args[0].items:
@@ -1548,6 +1869,9 @@ class WLContext:
                 else:
                     diff_specs.append(self.to_sympy(spec, evaluate=evaluate))
             return sp.diff(expr, *diff_specs) if evaluate else sp.Derivative(expr, *diff_specs)
+
+        if h in ("Integrate", "NIntegrate", "Sum", "NSum", "Product", "NProduct") and len(args) >= 3:
+            self._refuse_left_out(args, whole=h not in ("Integrate", "NIntegrate"))
 
         if h in ("Integrate", "NIntegrate") and len(args) >= 2:
             pos, _ = self._extract_option(args, "Assumptions")
