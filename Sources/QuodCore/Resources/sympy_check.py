@@ -644,7 +644,9 @@ def _check_noncommutative_step(
                     "leftValue": str(np.round(sub_l[:2, :2], 5).tolist()),
                     "rightValue": str(np.round(sub_r[:2, :2], 5).tolist()),
                 })
-        return make_answer("NUMERIC_OK", {"points": ok, "domainKind": "operators", "only": ""}) if ok > 0 else make_answer("INCONCLUSIVE")
+        # The numbers are drawn whatever the conditions say of them, so they don't cover conditions with several cases.
+        covered = _parts_of(scalar_assum_parts, s_vars, [], assump_map, rng, deadline, few=True) is None
+        return make_answer("NUMERIC_OK", {"points": ok, "domainKind": "operators", "only": ""}) if ok > 0 and covered else make_answer("INCONCLUSIVE")
 
     # Extract adjoint rules
     for a in assums_cc:
@@ -1711,7 +1713,8 @@ def _check_matrix_step(
         except Exception:
             return ""
 
-    def run_trials(field_override: Optional[str] = None, extra_prop: Optional[str] = None, force_commute: bool = False, max_trials: int = 7, int_mode: bool = False) -> Tuple[int, Optional[Tuple[Any, Any, Any]], List[Dict[Any, int]]]:
+    def run_trials(field_override: Optional[str] = None, extra_prop: Optional[str] = None, force_commute: bool = False, max_trials: int = 7, int_mode: bool = False,
+                   placed: Optional[Dict[str, Any]] = None) -> Tuple[int, Optional[Tuple[Any, Any, Any]], List[Dict[Any, int]]]:
         sizes_list = choose_sizes()
         ok = 0
         used: List[Dict[Any, int]] = []
@@ -1720,7 +1723,7 @@ def _check_matrix_step(
         unread: List[Any] = []
         for i in range(max_trials):
             dmap = sizes_list[i % len(sizes_list)]
-            vals = draw_values(dmap, i, field_override, extra_prop, force_commute, int_mode)
+            vals = {**draw_values(dmap, i, field_override, extra_prop, force_commute, int_mode), **(placed or {})}
             try:
                 if is_equation and lhs_ast is not None and rhs_ast is not None:
                     lv = squeeze1(eval_mat(lhs_ast, vals))
@@ -1755,7 +1758,37 @@ def _check_matrix_step(
                 continue
         return ok, ("unread", unread, None) if unread else None, used
 
-    ok, bad, used_sizes = run_trials(None, None, bool(comm_pairs), 7, False)
+    def scalar_parts() -> Optional[_Parts]:
+        said = list(scalar_assum_parts)
+        for e in scalar_equations:
+            try:
+                said.append(ctx.to_sympy(e, evaluate=True))
+            except Exception:
+                pass
+        numbers = {v.name for v in scalar_vars}
+        said = [p for p in said if isinstance(p, sp.Basic) and all(v.name in numbers for v in p.free_symbols)]
+        return _parts_of(said, [v for v in scalar_vars if v.name in bearing], [], assump_map, rng, deadline)
+
+    pieces = scalar_parts()
+
+    def run_all(field_override: Optional[str], extra_prop: Optional[str], force_commute: bool, max_trials: int, int_mode: bool) -> Tuple[int, Any, List[Dict[Any, int]]]:
+        """The same, and then with numbers from each part of what the conditions allow them."""
+        ok, bad, used = run_trials(field_override, extra_prop, force_commute, max_trials, int_mode)
+        if pieces is None or bad is not None:
+            return ok, bad, used
+        if not pieces.all:
+            return 0, None, used
+        for point in pieces.points:
+            placed = {v.name: (lambda z: z.real if z.imag == 0 else z)(complex(x.evalf(17))) for v, x in point.items()}
+            more, bad, _ = run_trials(field_override, extra_prop, force_commute, 1, int_mode, placed)
+            if bad is not None:
+                return ok, bad, used
+            if more == 0:
+                return 0, None, used
+            ok += more
+        return ok, None, used
+
+    ok, bad, used_sizes = run_all(None, None, bool(comm_pairs), 7, False)
     if bad is not None and isinstance(bad[0], str) and bad[0] == "shapes":
         return make_answer("SHAPES")
     if bad is not None and isinstance(bad[0], str):
@@ -1829,7 +1862,7 @@ def _check_matrix_step(
     untyped = [s for s in sorted(mat_syms | vec_syms) if mat_field.get(s, "untyped") == "untyped"]
     sq_mats = [s for s in sorted(mat_syms) if find_r(mat_dims[s][0]) == find_r(mat_dims[s][1])]
     if untyped:
-        ok_r, bad_r, _ = run_trials("real", None, bool(comm_pairs), 4, False)
+        ok_r, bad_r, _ = run_all("real", None, bool(comm_pairs), 4, False)
         if ok_r >= 3 and bad_r is None:
             is_cond = True
             s0 = untyped[0]
@@ -1839,21 +1872,21 @@ def _check_matrix_step(
             extra["conditionTeX"] = rf"{_ident_latex_name(s0)} \in \mathbb{{R}}^{{{_ident_display_name(str(d0[0]))}\times {_ident_display_name(str(d0[1]))}}}"
             extra["conditionProved"] = False
     if not is_cond and len(sq_mats) >= 2 and not comm_pairs:
-        ok_c, bad_c, _ = run_trials(None, None, True, 4, False)
+        ok_c, bad_c, _ = run_all(None, None, True, 4, False)
         if ok_c >= 3 and bad_c is None:
             p1, p2 = sq_mats[0], sq_mats[1]
             extra["condition"] = f"{_ident_display_name(p1)} . {_ident_display_name(p2)} == {_ident_display_name(p2)} . {_ident_display_name(p1)}"
             extra["conditionTeX"] = rf"{_ident_latex_name(p1)} \cdot {_ident_latex_name(p2)} = {_ident_latex_name(p2)} \cdot {_ident_latex_name(p1)}"
             extra["conditionProved"] = False
     if not is_cond and "condition" not in extra and sq_mats and not any(mat_props.get(s, set()) & {"hermitian", "symmetric"} for s in sq_mats):
-        ok_h, bad_h, _ = run_trials(None, "hermitian", False, 4, False)
+        ok_h, bad_h, _ = run_all(None, "hermitian", False, 4, False)
         if ok_h >= 3 and bad_h is None:
             p1 = sq_mats[0]
             extra["condition"] = f"ConjugateTranspose[{_ident_display_name(p1)}] == {_ident_display_name(p1)}"
             extra["conditionTeX"] = rf"{_ident_latex_name(p1)}^{{\dagger}} = {_ident_latex_name(p1)}"
             extra["conditionProved"] = False
     if not is_cond and "condition" not in extra and sq_mats and not any(mat_props.get(s, set()) & {"unitary", "orthogonal"} for s in sq_mats):
-        ok_u, bad_u, _ = run_trials(None, "unitary", False, 4, False)
+        ok_u, bad_u, _ = run_all(None, "unitary", False, 4, False)
         if ok_u >= 3 and bad_u is None:
             p1 = sq_mats[0]
             d1 = _ident_display_name(str(find_r(mat_dims[p1][0])))
@@ -2081,7 +2114,12 @@ def _under_equations(
     proofs = [[s for s in found if not any(_declared_excludes(k, v, assump_map) for k, v in s.items())] for found in proofs]
     if start is None and tol is None and (zero(l - r) or any(found and all(zero((l - r).xreplace(s)) for s in found) for found in proofs)):
         return "VERIFIED", {}
-    if not solutions:
+    # Values from every part of what the equations and assumptions allow, where they have cases.
+    open_to_any = [v for v in atoms if v not in counted and not any(assump_map.get(v.name, {}).get(k) for k in
+                                                                    ("positive", "negative", "nonnegative", "nonpositive", "real", "integer"))]
+    pieces = _parts_of(conditions + [sp.Ge(c, 1) for c in counted], [v for v in atoms if v in l.free_symbols | r.free_symbols],
+                       open_to_any, assump_map, rng, deadline)
+    if not solutions and (pieces is None or not pieces.points):
         return "UNSOLVED", {}
 
     any_complex = any(x.has(sp.I) for x in conditions + [l, r])
@@ -2153,13 +2191,19 @@ def _under_equations(
             if not any_complex and not turned and abs(number.as_real_imag()[1]) > sp.Float("1e-20") or not fits(symbol, number):
                 return None
             point[symbol] = value
+        return compared(point, held) or None
+
+    def compared(point: Dict[Any, Any], held: Sequence[Any]) -> Any:
+        """Whether the sides agree at a point, None where it isn't one to compare them at, or False where they have no number there."""
         if not all(not_negative(point[v]) for v in held):
             return None
         if not meets_all(point):
             return None
         lv, rv = _eval_numeric(l, point), _eval_numeric(r, point)
         ok = _compare_numeric(lv, rv, tolerance=tol)
-        return None if ok is None else (ok, point, lv, rv)
+        if ok is None:
+            return None if _has_no_value([l, r], point) else False
+        return ok, point, lv, rv
 
     # The quantities that may have either sign, and among them those whose sign or range nothing states.
     signable = [v for v in atoms if v not in counted and not any(assump_map.get(v.name, {}).get(k)
@@ -2168,11 +2212,18 @@ def _under_equations(
                             if isinstance(c, sp.core.relational.Relational) and not isinstance(c, sp.Unequality)])
     unstated = [v for v in signable if v not in bounded]
     negatives = False
+    drawn_ones, missed = 0, pieces is not None and not pieces.all
+    # How many of the points that agreed in the last test have all the held quantities above zero.
+    inner = 0
+
+    def inside(point: Dict[Any, Any], held: Sequence[Any]) -> bool:
+        return all(point[v].evalf(20).as_real_imag()[0] > 0 for v in held)
 
     def test(held: Sequence[Any], turned: Sequence[Any]) -> Tuple[int, Optional[Tuple[Dict[Any, Any], Any, Any]]]:
         """How many points agreed, and the first that didn't or None. The held quantities are kept from being negative, the turned
         ones take complex values, and the rest take either sign where they may have it."""
-        nonlocal negatives
+        nonlocal negatives, drawn_ones, missed, inner
+        inner = 0
         flips = [v for v in signable if v not in held and v not in turned]
         agreed = 0
         several: List[Tuple[Dict[Any, Any], Any, Any]] = []
@@ -2192,11 +2243,32 @@ def _under_equations(
                     continue
                 if got[0]:
                     agreed += 1
+                    inner += inside(got[1], held)
                     negatives = negatives or any(got[1][v].evalf(20).as_real_imag()[0] < 0 for v in signable)
                 elif also_fits(got[1]):
                     several.append((got[1], got[2], got[3]))
                 else:
                     return agreed, (got[1], got[2], got[3])
+        drawn_ones += agreed
+        if pieces is not None:
+            until = min(deadline, time.monotonic() + 6.0)
+            for point in pieces.turned if turned else pieces.points + pieces.far:
+                got = False
+                if time.monotonic() < until:
+                    try:
+                        got = _with_timeout(2.0, lambda: compared(point, held), default=False)
+                    except Exception:
+                        got = False
+                if got is False:
+                    missed = True
+                elif got is not None and got[0]:
+                    agreed += 1
+                    inner += inside(point, held)
+                    negatives = negatives or any(point[v].evalf(20).as_real_imag()[0] < 0 for v in signable if v in point)
+                elif got is not None and also_fits(point):
+                    several.append((point, got[2], got[3]))
+                elif got is not None:
+                    return agreed, (point, got[2], got[3])
         return agreed, several[0] if several else None
 
     def shown(failure: Tuple[Dict[Any, Any], Any, Any]) -> Dict[str, Any]:
@@ -2254,8 +2326,9 @@ def _under_equations(
             if found is None:
                 break
             last = found
-        # Where no values at all have those signs, the step doesn't hold with them. Too few to tell by leaves it open.
-        if agreed == 0:
+        # Where no values at all have those signs, or only some with zeros among them, the step doesn't hold with them. Too few to tell
+        # by leaves it open.
+        if inner == 0:
             return wrong_at(failure)
         if agreed < 4:
             return "INCONCLUSIVE", {}
@@ -2263,7 +2336,7 @@ def _under_equations(
             if len(held) > 1 and not holding:
                 fewer = [v for v in held if v != q]
                 agreed, found = test(fewer, [])
-                if found is None and agreed >= 4:
+                if found is None and agreed >= 4 and inner:
                     held = fewer
         held.sort(key=lambda v: (v not in r.free_symbols, str(back.get(v, v))))
         # Zero is allowed only where the step is seen to hold at it.
@@ -2285,7 +2358,7 @@ def _under_equations(
     if failed is not None:
         return signs(failed)
     # Complex values for what has no domain stated: a mismatch there means that it is taken to be real.
-    open_to_any = [v for v in unstated if not any(assump_map.get(v.name, {}).get(k) for k in ("real", "integer"))]
+    open_to_any = [v for v in unstated if v in open_to_any]
     if open_to_any:
         turned, failed = test([], open_to_any)
         if failed is not None:
@@ -2295,8 +2368,10 @@ def _under_equations(
             return conditional(failed, ", ".join(f"Element[{ctx.format_display(v)}, Reals]" for v in named),
                                ", ".join(rf"{ctx.format_latex(v)} \in \mathbb{{R}}" for v in named), False)
         count += turned
-    # Where solving may have left solutions out, agreement shows nothing.
-    if complete and count:
+        if not drawn_ones and not turned:
+            count = 0
+    # Where solving may have left solutions out, or a part was not reached, agreement shows nothing.
+    if (complete if pieces is None else pieces.all) and not missed and count:
         # What the equations keep from being negative was not left out.
         either = [v for v in signable if not any(v in choice and all(b[v].is_nonnegative for b in branches) for choice, branches in solutions)]
         return "NUMERIC_OK", {"points": count, "only": "positive" if either and not negatives else ""}
@@ -3260,6 +3335,565 @@ def _search_for_failure(claim: Any, starts: Sequence[Dict[sp.Symbol, Any]], vars
                 if max(steps) < 1e-7:
                     break
     return None
+
+
+_CASE_HEADS = (sp.Abs, sp.sign, sp.Max, sp.Min)
+_TAME_HEADS = _CASE_HEADS + (sp.exp, sp.log, sp.sin, sp.cos, sp.tan, sp.sinh, sp.cosh, sp.tanh, sp.asin, sp.acos, sp.atan)
+
+
+def _has_cases(c: Any) -> bool:
+    """Whether a condition may hold in several separate parts, as |x| == |y|, x^2 == 4 or p || q. A linear one leaves one piece, and so
+    does one that only leaves something out."""
+    if isinstance(c, sp.And):
+        return any(_has_cases(a) for a in c.args)
+    if not isinstance(c, sp.core.relational.Relational):
+        return isinstance(c, sp.logic.boolalg.BooleanFunction)
+    if isinstance(c, sp.Unequality):
+        return False
+    gap = c.lhs - c.rhs
+    if gap.atoms(*_CASE_HEADS):
+        return True
+    if any(not isinstance(f, _TAME_HEADS) for f in gap.atoms(sp.Function)):
+        return False
+    try:
+        return sp.Poly(gap, *sorted(gap.free_symbols, key=str)).total_degree() > 1
+    except Exception:
+        return True
+
+
+class _TooMany(Exception):
+    """Conditions with too many cases to go through."""
+
+
+class _Parts:
+    """Values from every part of what the conditions allow. A condition with several cases holds in parts that random values with their
+    signs turned may never reach, and agreement in one part says nothing of the others. The conditions are taken apart at "or", at
+    absolute values, at factors and at roots, and values are drawn in each part, with either sign of the quantities in "own" wherever
+    the part has it. As quodParts in check.wl.
+
+    points: real values. far: large ones. turned: complex values, for quantities in "loose". all: whether each part was reached or
+    shown to be empty."""
+
+    def __init__(self, conditions: Sequence[Any], own: Sequence[Any], loose: Sequence[Any], assump_map: Dict[str, Dict[str, Any]],
+                 rng: random.Random, until: float, few: bool = False) -> None:
+        self.rng, self.until, self.few, self.assump_map = rng, until, few, assump_map
+        self.points: List[Dict[Any, Any]] = []
+        self.far: List[Dict[Any, Any]] = []
+        self.turned: List[Dict[Any, Any]] = []
+        self.all = True
+        self.big = False
+        numbers = {abs(r) for c in conditions for r in c.atoms(sp.Rational) if r != 0 and abs(r) < 10**6}
+        self.written = sorted(float(r) for r in numbers)[:8]
+        self.conditions = list(conditions)
+        whole = _free_vars(list(conditions) + list(own))
+        self.own, self.loose = [v for v in whole if v in set(own)], set(loose)
+        groups: List[Tuple[List[Any], List[Any]]] = []
+        left = list(whole)
+        while left:
+            known = {left[0]}
+            while True:
+                grown = known.union(*[c.free_symbols & set(whole) for c in conditions if c.free_symbols & known])
+                if grown == known:
+                    break
+                known = grown
+            groups.append(([v for v in whole if v in known], [c for c in conditions if c.free_symbols & known]))
+            left = [v for v in left if v not in known]
+        drawn: List[Tuple[List[Any], List[Any], List[Any]]] = []
+        for names, given in groups:
+            if not given:
+                drawn.append(([_draw_point(names, assump_map, rng, flipped=frozenset(v for v in names if self.either(v) and rng.random() < 0.5))
+                               for _ in range(8)], [], []))
+                continue
+            cased = any(_has_cases(c) for c in given)
+            got = self.reach(names, given, [v for v in names if v in self.own] if cased else [])
+            if got is None or not got[0]:
+                self.all = False
+                return
+            drawn.append(got)
+        most = max(len(g[0]) for g in drawn)
+        # Each point of each group at least once, and with others of the other groups.
+        count = max(most, min(40, most * (2 if sum(len(g[0]) > 1 for g in drawn) > 1 else 1)))
+        columns = []
+        for points, _, _ in drawn:
+            points = rng.sample(points, len(points))
+            columns.append([points[k % len(points)] for k in range(count)])
+        self.points = [{k: v for part in row for k, v in part.items()} for row in zip(*columns)]
+        for place, (_, far, _) in enumerate(drawn):
+            for point in far[:24]:
+                self.far.append({k: v for i, g in enumerate(drawn) for k, v in (point if i == place else rng.choice(g[0])).items()})
+        if any(g[2] for g in drawn):
+            self.turned = [{k: v for g in drawn for k, v in rng.choice(g[2] or g[0]).items()} for _ in range(min(12, 2 * max(len(g[2]) for g in drawn)))]
+
+    def props(self, v: Any) -> Dict[str, Any]:
+        return self.assump_map.get(v.name, {})
+
+    def either(self, v: Any) -> bool:
+        return not any(self.props(v).get(k) for k in ("positive", "negative", "nonnegative", "nonpositive"))
+
+    def met(self, c: Any, point: Dict[Any, Any]) -> bool:
+        if isinstance(c, sp.Equality):
+            a, b = _eval_numeric(c.lhs, point, dps=50), _eval_numeric(c.rhs, point, dps=50)
+            if a is not None and b is not None and not isinstance(a, list) and not isinstance(b, list):
+                return bool(abs(a - b) <= mpmath.mpf("1e-20") * (1 + max(abs(a), abs(b))))
+        return _claim_truth(c, point) is True or _eval_pred(c, point) is True if not isinstance(c, (sp.Equality, *_INEQUALITIES)) \
+            else _claim_truth(c, point) is True or _claim_truth(c, point, True) is True
+
+    # Taking the conditions apart. A case is a list of (expression, sort): the expression is zero, "=", or positive, ">", or not negative, ">=".
+
+    def cases(self, c: Any) -> List[List[Tuple[Any, str]]]:
+        if c is sp.true:
+            return [[]]
+        if c is sp.false:
+            return []
+        if isinstance(c, sp.And):
+            return self.both([self.cases(a) for a in c.args])
+        if isinstance(c, sp.Or):
+            return [case for a in c.args for case in self.cases(a)]
+        if isinstance(c, sp.Not) and isinstance(c.args[0], sp.core.relational.Relational):
+            return self.cases(c.args[0].negated)
+        if isinstance(c, sp.logic.boolalg.BooleanFunction):
+            plain = sp.to_nnf(c, simplify=False)
+            if isinstance(plain, (sp.And, sp.Or)):
+                return self.cases(plain)
+            raise _TooMany
+        if isinstance(c, sp.Equality):
+            return self.smooth(c.lhs - c.rhs, "=")
+        if isinstance(c, _INEQUALITIES):
+            return self.smooth(c.gts - c.lts, ">" if isinstance(c, (sp.StrictGreaterThan, sp.StrictLessThan)) else ">=")
+        # What else is said, as Element[x, Integers] or x != 0, is only looked at in the values.
+        return [[]]
+
+    def both(self, lists: Sequence[List[List[Tuple[Any, str]]]]) -> List[List[Tuple[Any, str]]]:
+        out: List[List[Tuple[Any, str]]] = [[]]
+        for one in lists:
+            out = [a + b for a in out for b in one if not self.clash(a + b)]
+            if len(out) > 300 or time.monotonic() > self.until:
+                raise _TooMany
+        return out
+
+    @staticmethod
+    def clash(case: Sequence[Tuple[Any, str]]) -> bool:
+        return any(e.is_number and not (e == 0 if s == "=" else e > 0 if s == ">" else e >= 0) for e, s in case if e.is_number and e.is_real)
+
+    def smooth(self, gap: Any, sort: str) -> List[List[Tuple[Any, str]]]:
+        """The cases of an expression with absolute values, signs and the like."""
+        nodes = [n for n in gap.atoms(*_CASE_HEADS) if not any(a.atoms(*_CASE_HEADS) for a in n.args)]
+        if not nodes:
+            return self.factors(gap, sort)
+        node = min(nodes, key=str)
+        if isinstance(node, (sp.Abs, sp.sign)):
+            of = node.args[0]
+            if of.is_real is not True and any(s.is_real is not True for s in of.free_symbols):
+                raise _TooMany
+            picks = [([(of, ">")], of if isinstance(node, sp.Abs) else sp.Integer(1)), ([(-of, ">")], -of if isinstance(node, sp.Abs) else sp.Integer(-1)),
+                     ([(of, "=")], sp.Integer(0))]
+        else:
+            way = 1 if isinstance(node, sp.Max) else -1
+            picks = [([(way * (a - b), ">=") for b in node.args if b != a], a) for a in node.args]
+        out = []
+        for extra, value in picks:
+            for more in self.smooth(gap.xreplace({node: value}), sort):
+                if not self.clash(extra + more):
+                    out.append(extra + more)
+        if len(out) > 300:
+            raise _TooMany
+        return out
+
+    def factors(self, gap: Any, sort: str) -> List[List[Tuple[Any, str]]]:
+        gap = sp.nsimplify(gap, rational=True) if gap.atoms(sp.Float) else gap
+        if gap.is_number:
+            return [] if self.clash([(gap, sort)]) else [[]]
+        over, under = sp.fraction(sp.factor(sp.together(gap)))
+        if sort == "=":
+            bases = [f.base if isinstance(f, sp.Pow) and f.exp.is_positive else f for f in sp.Mul.make_args(over)]
+            for k, b in enumerate(bases):
+                if isinstance(b, sp.Add) and len(b.args) == 2:
+                    # e^x == e^y holds only where x == y.
+                    ratio = sp.powsimp(-b.args[0] / b.args[1])
+                    bases[k] = ratio.exp if isinstance(ratio, sp.exp) and ratio.exp.is_real else b
+            return [[(b, "=")] for b in dict.fromkeys(bases) if not b.is_number and b.is_zero is not False and not self.rootless(b)]
+        # Each way for the factors to have the sign that is asked for together.
+        sign, odd, even = 1, [], []
+        for f in sp.Mul.make_args(over) + sp.Mul.make_args(under):
+            if f.is_positive or f.is_negative:
+                sign *= 1 if f.is_positive else -1
+            elif isinstance(f, sp.Pow) and f.exp.is_Integer:
+                (even if f.exp % 2 == 0 else odd).append(f.base)
+            elif f.is_nonnegative or f.is_nonpositive:
+                sign *= 1 if f.is_nonnegative else -1
+                even.append(f)
+            else:
+                odd.append(f)
+        nought = [[(b, "=")] for b in dict.fromkeys(even)] if sort == ">=" else []
+        if not odd:
+            return [[]] if sign > 0 else nought
+        if len(odd) > 4:
+            return [[(gap, sort)]] + nought
+        out = []
+        for signs in itertools.product((1, -1), repeat=len(odd)):
+            if math.prod(signs) == sign:
+                out.append([(f if s > 0 else -f, sort) for f, s in zip(odd, signs)])
+        return out + nought
+
+    @staticmethod
+    def rootless(e: Any) -> bool:
+        """Whether a polynomial of one quantity has no real root."""
+        try:
+            return len(e.free_symbols) == 1 and e.is_polynomial() and sp.Poly(e).count_roots() == 0
+        except Exception:
+            return False
+
+    # Values in a part.
+
+    def solved(self, zeros: Sequence[Any], order: Sequence[Any]) -> List[Dict[Any, Any]]:
+        """What the equations of a case give for some quantities in terms of the others, for each root."""
+        zeros = [z for z in zeros if z != 0]
+        if not zeros:
+            return [{}]
+        if any(z.is_number for z in zeros):
+            return []
+        gap = min(zeros, key=lambda z: len(z.free_symbols))
+        best = None
+        for v in reversed([v for v in order if v in gap.free_symbols]):
+            try:
+                poly = sp.Poly(gap, v)
+                rank = (poly.degree(), not poly.LC().is_number)
+                if poly.degree() > 2 and gap.free_symbols != {v}:
+                    rank = (9, True)
+            except Exception:
+                rank = (9, True)
+            if best is None or rank < best[0]:
+                best = (rank, v)
+        rank, v = best
+        if rank[0] == 9 and not self.once(gap, v):
+            # Solving such an equation may leave some of its solutions out.
+            self.all = False
+        others = [w for w in order if w != v]
+        if rank[0] == 2:
+            poly = sp.Poly(gap, v)
+            under = sp.factor(poly.discriminant())
+            if under.is_nonpositive and not under.is_negative:
+                # As x^2 + y^2 == 0: only where the root is a double one.
+                double = -poly.coeff_monomial(v) / (2 * poly.LC())
+                out = []
+                for rest in self.solved([sp.numer(sp.together(z.xreplace({v: double}))).expand() for z in zeros if z is not gap] + [-under], others):
+                    out.append({**rest, v: sp.simplify(double.xreplace(rest))})
+                return out
+        try:
+            roots = _with_timeout(max(0.1, min(2.0, self.until - time.monotonic())), lambda: sp.real_roots(sp.Poly(gap, v), multiple=False) if 2 < rank[0] < 9 else sp.solve(gap, v))
+            roots = [root.evalf(45) if root.atoms(sp.CRootOf) else root for root in (r[0] if isinstance(r, tuple) else r for r in roots)]
+        except Exception:
+            roots = None
+        if roots is None:
+            self.all = False
+            return []
+        out = []
+        for root in roots:
+            if root.has(sp.I) or v in root.free_symbols or root.is_real is False:
+                continue
+            for rest in self.solved([sp.together(z.xreplace({v: root})).as_numer_denom()[0].expand() for z in zeros if z is not gap], others):
+                out.append({**rest, v: root.xreplace(rest)})
+        return out
+
+    @staticmethod
+    def once(gap: Any, v: Any) -> bool:
+        """Whether an equation has one real solution at most, as e^(2 x) == a or x^(1/2) == a."""
+        nodes = [n for n in gap.atoms(sp.exp, sp.log, sp.sinh, sp.tanh, sp.atan, sp.Pow) if v in n.free_symbols]
+        outer = [n for n in nodes if not any(n in o.atoms(type(n)) for o in nodes if o != n)]
+        if len(outer) != 1:
+            return False
+        node, mark = outer[0], sp.Dummy("mark")
+        inner, rest = node.args[0], gap.xreplace({node: mark})
+        if isinstance(node, sp.Pow) and not (node.exp.is_Rational and (node.exp.q > 1 or node.exp.p % 2)):
+            return False
+        return v not in rest.free_symbols and rest.is_polynomial(mark) and sp.degree(rest, mark) == 1 and inner.is_polynomial(v) and sp.degree(inner, v) == 1
+
+    def size(self) -> float:
+        if self.big:
+            return self.rng.choice([37.0, 413.0] + [1.5 * w + 0.1 for w in self.written if 4 < w < 1e5])
+        low, high = self.rng.choices([(0.35, 4.65), (0.02, 0.98), (4.0, 20.0)], weights=[2, 1, 1])[0]
+        return self.rng.uniform(low, high)
+
+    def pick(self, free: Sequence[Any], bounds: Sequence[Tuple[Any, Any, List[Any], bool]]) -> Optional[Dict[Any, Any]]:
+        """Values for the free quantities one after the other, each within what the bounds leave it."""
+        at: Dict[Any, Any] = {}
+        order = self.rng.sample(list(free), len(free))
+        waiting = list(bounds)
+        for n, v in enumerate(order):
+            ranges = [(-math.inf, math.inf)]
+            known = set(order[:n + 1])
+            for bound in [b for b in waiting if v in b[0].free_symbols and b[0].free_symbols <= known]:
+                waiting.remove(bound)
+                f, call, names, _ = bound
+                def value(x: Any) -> Any:
+                    y = call(*[x if s == v else float(at[s]) for s in names])
+                    return y if isinstance(y, (int, float)) and math.isfinite(y) else None
+                degree = sp.degree(f, v) if f.is_polynomial(v) else 9
+                if degree > 2:
+                    continue
+                c, p, m = value(0.0), value(1.0), value(-1.0)
+                if None in (c, p, m):
+                    return None
+                a, b = ((p + m) / 2 - c if degree == 2 else 0.0), (p - m) / 2
+                if abs(a) < 1e-12:
+                    allowed = [(-c / b, math.inf)] if b > 1e-12 else [(-math.inf, -c / b)] if b < -1e-12 else [(-math.inf, math.inf)] if c >= -1e-12 else []
+                else:
+                    under = b * b - 4 * a * c
+                    if under <= 0:
+                        allowed = [(-math.inf, math.inf)] if a > 0 else []
+                    else:
+                        one, two = sorted(((-b - math.sqrt(under)) / (2 * a), (-b + math.sqrt(under)) / (2 * a)))
+                        allowed = [(-math.inf, one), (two, math.inf)] if a > 0 else [(one, two)]
+                ranges = [(max(p1, q1), min(p2, q2)) for p1, p2 in ranges for q1, q2 in allowed if max(p1, q1) <= min(p2, q2)]
+            if not ranges:
+                return None
+            low, high = self.rng.choice(ranges)
+            if self.props(v).get("integer"):
+                least = math.ceil(low - 1e-9) if low > -math.inf else (math.floor(high) - 6 if high < math.inf else -7)
+                most = math.floor(high + 1e-9) if high < math.inf else least + (6 if low > -math.inf else 14)
+                if least > most:
+                    return None
+                at[v] = sp.Integer(self.rng.randint(least, most))
+                continue
+            if low == -math.inf and high == math.inf:
+                x, room = self.size() * self.rng.choice((1, -1)), 1.0
+            elif high == math.inf:
+                room = self.size()
+                x = low + room
+            elif low == -math.inf:
+                room = self.size()
+                x = high - room
+            else:
+                room = high - low
+                x = low + room * self.rng.uniform(0.04, 0.96)
+            at[v] = sp.Rational(x).limit_denominator(max(20, min(10**9, int(20 / max(room, 1e-8)))))
+        return at
+
+    def empty(self, case: Sequence[Tuple[Any, str]]) -> bool:
+        """Whether a case is shown to hold nowhere: not even with each product and each function in it taken for a quantity of its own."""
+        rows: List[Tuple[Dict[Any, Any], Any, str]] = []
+        seen: Set[Any] = set()
+
+        def linear(e: Any) -> Tuple[Dict[Any, Any], Any]:
+            row: Dict[Any, Any] = {}
+            alone = sp.Integer(0)
+            for term, factor in sp.expand(e).as_coefficients_dict().items():
+                if term.is_number:
+                    alone += factor * term
+                    continue
+                row[term] = row.get(term, 0) + factor
+                if term not in seen:
+                    seen.add(term)
+                    for sort, way, said in ((">", 1, term.is_positive), (">", -1, term.is_negative), (">=", 1, term.is_nonnegative), (">=", -1, term.is_nonpositive)):
+                        if said:
+                            rows.append(({term: sp.Integer(way)}, sp.Integer(0), sort))
+                            break
+            return row, alone
+
+        for e, sort in case:
+            row, alone = linear(e)
+            rows.append((row, alone, sort))
+            if sort == "=":
+                rows.append(({t: -f for t, f in row.items()}, -alone, ">="))
+        if any(not f.is_rational for row, alone, _ in rows for f in [alone, *row.values()]):
+            return False
+        # Fourier and Motzkin: one quantity after the other is taken out, until only numbers are left.
+        while True:
+            if any(not row and not (alone > 0 if sort == ">" else alone >= 0) for row, alone, sort in rows):
+                return True
+            rows = [r for r in rows if r[0]]
+            if not rows or len(rows) > 400 or time.monotonic() > self.until:
+                return False
+            term = min({t for row, _, _ in rows for t in row},
+                       key=lambda t: (sum(bool(r[0].get(t, 0) > 0) for r in rows) * sum(bool(r[0].get(t, 0) < 0) for r in rows), str(t)))
+            above, below = [r for r in rows if r[0].get(term, 0) > 0], [r for r in rows if r[0].get(term, 0) < 0]
+            rows = [r for r in rows if term not in r[0]]
+            for one, first, sort1 in above:
+                for two, second, sort2 in below:
+                    f, g = -two[term], one[term]
+                    row = {t: f * one.get(t, 0) + g * two.get(t, 0) for t in {**one, **two} if t != term}
+                    rows.append(({t: x for t, x in row.items() if x != 0}, f * first + g * second, ">" if ">" in (sort1, sort2) else ">="))
+
+    def reach(self, names: Sequence[Any], given: Sequence[Any], mine: Sequence[Any]) -> Optional[Tuple[List[Any], List[Any], List[Any]]]:
+        """Points in every part of one group of conditions, with either sign of the quantities in "mine"."""
+        def real(v: Any) -> Any:
+            props = {k: True for k in ("positive", "negative", "nonnegative", "nonpositive", "integer", "nonzero") if self.props(v).get(k)}
+            return sp.Dummy(v.name, **(props or {}), **({} if props.get("integer") or any(k in props for k in ("positive", "negative", "nonnegative", "nonpositive")) else {"real": True}))
+        stand = {v: real(v) for v in names}
+        back = {d: v for v, d in stand.items()}
+        order = [stand[v] for v in mine] + [stand[v] for v in names if v not in mine]
+        try:
+            cases = self.both([self.cases(c.xreplace(stand) if hasattr(c, "xreplace") else c) for c in given])
+        except _TooMany:
+            return None
+        points: List[Any] = []
+        far: List[Any] = []
+        turned: List[Any] = []
+        declared = [(d, ">") if d.is_positive else (-d, ">") if d.is_negative else (d, ">=") if d.is_nonnegative else (-d, ">=") if d.is_nonpositive else None for d in order]
+        for case in cases:
+            case = [(e, s) for e, s in dict.fromkeys(case) if not e.is_number] + [d for d in declared if d is not None]
+            if time.monotonic() > self.until:
+                return None
+            found_any = False
+            roots = self.solved([e for e, s in case if s == "="], order)
+            for root in roots:
+                free = [d for d in order if d not in root]
+                rest = [(sp.together(e.xreplace(root)), s) for e, s in case if s != "="]
+                # A root is real where what stands under it isn't negative.
+                rest += [(p.base, ">=") for x in root.values() for p in x.atoms(sp.Pow) if p.exp.is_Rational and p.exp.q % 2 == 0 and not p.base.is_nonnegative]
+                if self.clash(rest):
+                    continue
+                turnable = [d for d in order if d in {stand[v] for v in mine} and not d.is_nonnegative and not d.is_nonpositive
+                            and not (d in root and root[d].is_number)]
+                if len(turnable) <= 4:
+                    wants = [dict(zip(turnable, s)) for s in itertools.product((1, -1), repeat=len(turnable))]
+                else:
+                    wants = [dict.fromkeys(turnable, 1), dict.fromkeys(turnable, -1)] + [{**dict.fromkeys(turnable, 1), d: -1} for d in turnable] + [
+                        {d: self.rng.choice((1, -1)) for d in turnable} for _ in range(8)]
+                for want in wants:
+                    got, large = self.draw(root, free, rest + [(sp.together(root.get(d, d)) * s, ">") for d, s in want.items()], given, back, order)
+                    if got:
+                        found_any = True
+                        points += got
+                        far += large
+                    elif not free and not root:
+                        continue
+                if turned is not None and any(back[d] in self.loose for d in order):
+                    turned += self.turn(root, free, given, back, order, points[-2:] if found_any else [])
+            # A part of which nothing was found is empty only where that is shown.
+            if not found_any and not self.empty(case):
+                got = []
+                for root in roots:
+                    free = [d for d in order if d not in root]
+                    got += self.draw(root, free, [(sp.together(e.xreplace(root)), s) for e, s in case if s != "="], given, back, order)[0]
+                if got:
+                    points += got
+                else:
+                    self.all = False
+        unique = list({tuple(sorted(((k.name, v) for k, v in p.items()), key=lambda x: x[0])): p for p in points}.values())
+        return unique, far, turned
+
+    def draw(self, root: Dict[Any, Any], free: Sequence[Any], case: Sequence[Tuple[Any, str]], given: Sequence[Any], back: Dict[Any, Any],
+             order: Sequence[Any]) -> Tuple[List[Any], List[Any]]:
+        if self.clash(case):
+            return [], []
+        case = [(e, s) for e, s in case if not e.is_number]
+        # Over a denominator the sign is that of the product.
+        bounds = []
+        for e, sort in case:
+            over, under = sp.fraction(e)
+            e = over if under.is_positive else -over if under.is_negative else sp.expand(over * under)
+            names = sorted(e.free_symbols, key=lambda s: s.name)
+            if not set(names) <= set(free):
+                return [], []
+            bounds.append((e, sp.lambdify(names, e, modules="math"), names, sort == ">"))
+        got: List[Any] = []
+        large: List[Any] = []
+
+        def one() -> Optional[Dict[Any, Any]]:
+            try:
+                at = self.pick(free, bounds)
+                if at is None or any(value < -1e-12 or strict and value <= 0 for value, strict in ((call(*[float(at[s]) for s in names]), strict) for _, call, names, strict in bounds)):
+                    return None
+            except (ValueError, OverflowError, ZeroDivisionError, TypeError):
+                return None
+            point = {back[d]: at[d] if d in at else root[d].xreplace(at) for d in order}
+            if any(x.has(sp.zoo, sp.nan, sp.oo) for x in point.values()):
+                return None
+            for v, x in point.items():
+                props = self.props(v)
+                if props.get("integer") and x.is_integer is not True or any(props.get(k) for k in ("nonzero", "positive", "negative")) and x.is_zero is not False:
+                    return None
+            return point if all(self.met(c, point) for c in given) else None
+
+        # Where a condition was not used to draw by, as a remainder, more tries are needed.
+        odd = any(not isinstance(c, (sp.Equality, sp.Unequality, sp.And, sp.Or, *_INEQUALITIES)) or
+                  any(not isinstance(f, _TAME_HEADS) for f in c.atoms(sp.Function)) for c in given)
+        for tries in range(1 if not free else 80 if odd else 40):
+            if len(got) >= (1 if self.few else 2) or time.monotonic() > self.until:
+                break
+            point = one()
+            if point is not None and point not in got:
+                got.append(point)
+        if got and free and not self.few:
+            self.big = True
+            point = one()
+            self.big = False
+            if point is not None:
+                large.append(point)
+        return got, large
+
+    def turn(self, root: Dict[Any, Any], free: Sequence[Any], given: Sequence[Any], back: Dict[Any, Any], order: Sequence[Any], found: Sequence[Any]) -> List[Any]:
+        """Complex values: a real point turned by phases, or the equations of a part at complex values of the rest."""
+        def phase() -> Any:
+            angle = self.rng.uniform(-3, 3)
+            return sp.Rational(round(math.cos(angle) * 100), 100) + sp.I * sp.Rational(round(math.sin(angle) * 100), 100)
+
+        def unit() -> Any:
+            m, n = self.rng.randint(1, 9), self.rng.randint(1, 9)
+            return (sp.Integer(m * m - n * n) + 2 * m * n * sp.I * self.rng.choice((1, -1))) / (m * m + n * n)
+
+        got = []
+        for point in found:
+            same = unit()
+            got.append({v: sp.expand(x * same) if v in self.loose else x for v, x in point.items()})
+            got.append({v: sp.expand(x * unit()) if v in self.loose else x for v, x in point.items()})
+        if found:
+            for _ in range(2):
+                at = {d: sp.expand(sp.Rational(round(self.size() * 100), 100) * phase()) if back[d] in self.loose else self.rng.choice(found)[back[d]] for d in free}
+                got.append({back[d]: at[d] if d in at else sp.expand(root[d].xreplace(at)) for d in order})
+        return [p for p in got if any(x.has(sp.I) for x in p.values()) and not any(x.has(sp.zoo, sp.nan) for x in p.values()) and all(self.met(c, p) for c in given)]
+
+
+def _parts_of(conditions: Sequence[Any], own: Sequence[Any], loose: Sequence[Any], assump_map: Dict[str, Dict[str, Any]], rng: random.Random,
+              deadline: float, few: bool = False, sides: Sequence[Any] = ()) -> Optional[_Parts]:
+    """The parts of what the conditions allow the quantities in "own", or None where no condition on them has cases, so that random
+    values will do. A sum, an integral or a function's value counts as one more quantity, that of the step where "sides" name it."""
+    beside = _atoms_of(list(sides), sp.core.function.AppliedUndef, sp.Derivative, sp.Integral, sp.Sum, sp.Product, sp.Limit)
+    flat = [p for c in conditions for p in _flatten_and(c) if isinstance(p, sp.Basic)]
+    calls = sorted({n for c in flat for n in c.atoms(sp.core.function.AppliedUndef, sp.Derivative, sp.Integral, sp.Sum, sp.Product, sp.Limit)
+                    if not (isinstance(n, sp.core.function.AppliedUndef) and n.func.__name__ == "Element")}, key=lambda n: -sp.count_ops(n))
+    stands = {n: sp.Dummy(f"value {k}", **_stated_of(n, flat)) for k, n in enumerate(calls)}
+    known = {**assump_map, **{d.name: _stated_of(n, flat) for n, d in stands.items()}}
+    flat = [c for c in (c.xreplace(stands) for c in flat) if c is not sp.true]
+    linked = set(own) | {d for n, d in stands.items() if n in beside}
+    while True:
+        grown = linked.union(*[c.free_symbols for c in flat if c.free_symbols & linked])
+        if grown == linked:
+            break
+        linked = grown
+    if not any(_has_cases(c) and c.free_symbols & linked for c in flat):
+        return None
+    limit = min(6.0, max(0.5, deadline - time.monotonic()))
+    parts: List[_Parts] = []
+
+    def work() -> bool:
+        parts.append(_Parts(flat, own, loose, known, rng, time.monotonic() + 0.8 * limit, few))
+        return True
+
+    try:
+        done = _with_timeout(limit, work, default=False)
+    except Exception:
+        done = False
+    if not done or not parts:
+        blank = object.__new__(_Parts)
+        blank.points, blank.far, blank.turned, blank.all = [], [], [], False
+        return blank
+    made = set(stands.values())
+    for kind in (parts[0].points, parts[0].far, parts[0].turned):
+        for k, point in enumerate(kind):
+            kind[k] = {v: x for v, x in point.items() if v not in made}
+    return parts[0]
+
+
+def _has_no_value(expr: Any, point: Dict[Any, Any]) -> bool:
+    """Whether an expression is undefined at a point, as 1/x at 0."""
+    if isinstance(expr, (list, tuple)):
+        return any(_has_no_value(e, point) for e in expr)
+    try:
+        return bool(expr.subs(point).has(sp.nan, sp.zoo, sp.oo, -sp.oo))
+    except Exception:
+        return False
 
 
 def _symbol_assumptions_clash(assump_map: Dict[str, Dict[str, Any]]) -> bool:
@@ -4694,6 +5328,21 @@ def _run_single_pass(
                                     "leftValue": _format_mp(vals[0]),
                                     "rightValue": "0",
                                 })
+                pieces = _parts_of(assum_parts, vars_list, [], assump_map, rng, deadline)
+                if pieces is not None:
+                    ok = ok if pieces.all else 0
+                    for pt in pieces.points:
+                        vals = [_eval_numeric(d, pt) for d in diffs]
+                        if any(v is None or isinstance(v, list) for v in vals):
+                            ok = ok if _has_no_value(diffs, pt) else 0
+                        elif all(abs(v) <= mpmath.mpf("1e-9") for v in vals):
+                            ok += 1 if ok else 0
+                        else:
+                            wrong = next(k for k, v in enumerate(vals) if abs(v) > mpmath.mpf("1e-9"))
+                            used_left, used_right, eval_out = ctx.format_display(diffs[wrong]), "0", "False"
+                            return make_answer("COUNTEREXAMPLE", {
+                                "at": ", ".join(f"{ctx.format_display(k)} = {_format_mp(_mp_eval(v))}" for k, v in pt.items() if k in vars_list),
+                                "leftValue": _format_mp(vals[wrong]), "rightValue": "0"})
                 if ok > 0:
                     eval_out = f"True (sampled at {ok} point{'s' if ok != 1 else ''})"
                     return make_answer("NUMERIC_OK", {"points": ok, "only": ""})
@@ -4953,10 +5602,33 @@ def _run_single_pass(
                     info.update({"condition": ctx.format_display(cond), "conditionTeX": ctx.format_latex(cond), "conditionProved": False})
                     return make_answer("CONDITIONAL", info)
                 return make_answer("COUNTEREXAMPLE" if assum_state == "fine" else "INCONCLUSIVE", info)
+            pieces = _parts_of(assum_parts, own, [], assump_map, rng, deadline, sides=[claim_expr])
+            below = False
+            if pieces is not None:
+                told = []
+                for pt in pieces.points + pieces.far:
+                    truth = _with_timeout(1.0, lambda: _claim_truth(claim_expr, pt, True)) if time.monotonic() < deadline else None
+                    told.append((_claim_truth(claim_expr, pt) if truth is None else truth, pt))
+                wrong = [pt for truth, pt in told if truth is False]
+                if wrong:
+                    eval_out = "False"
+                    lacking = [[v for v in undeclared if _mp_eval(pt[v]) < 0] for pt in wrong]
+                    # Only at negative values of what nothing states a sign of: it holds where they are positive.
+                    if all(lacking) and any(counts):
+                        blamed = [v for v in undeclared if any(v in one for one in lacking)]
+                        kept = [truth for truth, pt in told if all(_mp_eval(pt[v]) > 0 for v in blamed)]
+                        if kept and all(kept) and pieces.all:
+                            cond = sp.And(*[sp.Gt(v, 0, evaluate=False) for v in blamed], evaluate=False)
+                            return make_answer("CONDITIONAL", {**failing(wrong[0]), "condition": ctx.format_display(cond),
+                                                               "conditionTeX": ctx.format_latex(cond), "conditionProved": False})
+                    # A point that meets every assumption also shows that they do not contradict each other.
+                    return make_answer("COUNTEREXAMPLE", failing(wrong[0]))
+                counts = counts + [len(told)] if any(counts) and pieces.all and all(truth for truth, _ in told) else [0]
+                below = any(_mp_eval(pt[v]) < 0 for _, pt in told for v in signed + undeclared)
             if sum(counts) > 0:
                 total = sum(counts)
                 eval_out = f"True (sampled at {total} point{'s' if total != 1 else ''})"
-                return make_answer("NUMERIC_OK", {"points": total, "only": "positive" if len(counts) > 1 and not any(counts[1:]) else ""})
+                return make_answer("NUMERIC_OK", {"points": total, "only": "positive" if not below and len(stages) > 1 and not any(counts[1:]) else ""})
             eval_out = "Undecided"
             return make_answer("INCONCLUSIVE")
 
@@ -5037,7 +5709,8 @@ def _run_single_pass(
                     "namesTeX": [ctx.format_latex(ctx.get_symbol(re.sub(r"^__rsub_(.*)__$", r"\1", h.__name__))) for h in heads],
                     "withTeX": [],
                 })
-            if "agrees" in ruled and unfinished:
+            if "agrees" in ruled and unfinished and _parts_of(assum_parts, _free_vars([lhs_eval, rhs_eval]), [], assump_map, rng, deadline, few=True,
+                                                              sides=[lhs_eval, rhs_eval]) is None:
                 eval_out = f"True (written out {ruled['agrees']} times)"
                 return make_answer("NUMERIC_OK", {
                     "points": ruled["agrees"], "only": ruled["only"], "domainKind": "terms",
@@ -5270,7 +5943,54 @@ def _run_single_pass(
             extra.update(point_info(bad))
             return extra
 
+        parted: Dict[str, Any] = {}
+
+        def in_parts(turned: bool) -> Tuple[int, Optional[Tuple[Dict[sp.Symbol, Any], List[sp.Symbol], Any, Any]]]:
+            """How many points from the parts of what the conditions allow agree, and the first that doesn't."""
+            if "of" not in parted:
+                parted["of"] = _parts_of(list(assum_parts) + [sp.Ge(c, 1) for c in counted], own, open_vars, assump_map, rng, deadline,
+                                         few=rough, sides=[lhs_eval, rhs_eval])
+                parted["missed"] = parted["of"] is not None and not parted["of"].all
+                parted["below"] = False
+            pieces = parted["of"]
+            if pieces is None:
+                return 0, None
+            count = 0
+            until = min(deadline, time.monotonic() + (12.0 if rough else 5.0))
+            plain = pieces.turned if turned else pieces.points
+            for k, pt in enumerate(plain + ([] if turned or rough else pieces.far)):
+                if time.monotonic() > until:
+                    parted["missed"] = True
+                    break
+                value = _eval_numeric if k < len(plain) else _exact_value
+                lv, rv = value(lhs_eval, pt), value(rhs_eval, pt)
+                ok = _compare_numeric(lv, rv, tolerance=tol)
+                if ok is False and rough and tol is None and isinstance(diff, sp.Expr):
+                    ok = bool(abs(lv - rv) <= mpmath.mpf("1e-9") * (_term_size(lhs_eval, pt) + _term_size(rhs_eval, pt)))
+                if ok:
+                    count += 1
+                    parted["below"] = parted["below"] or not turned and any(_mp_eval(pt[v]) < 0 for v in own if v in pt)
+                elif ok is False:
+                    return count, (pt, [v for v in own if not turned and _mp_eval(pt[v]) < 0], lv, rv)
+                elif not _has_no_value([lhs_eval, rhs_eval], pt):
+                    parted["missed"] = True
+            return count, None
+
+        def fails_in_a_part(bad: Any) -> Dict[str, Any]:
+            """The answer for a real point of some part at which the sides differ."""
+            nonlocal eval_out
+            found = by_sign(bad) if ok_pos + ok_parts > 0 else None
+            if found is not None:
+                eval_out = f"False (holds for {found['condition']})"
+                return make_answer("CONDITIONAL", found)
+            eval_out = "False"
+            info = point_info(bad)
+            if not rough:
+                info.update(_diagnose_counterexample(lhs_eval, rhs_eval, bad[2], bad[3], own, vars_list, assump_map, assum_parts, rng, ctx))
+            return make_answer("COUNTEREXAMPLE", info)
+
         # Stage 1: Positive values
+        ok_parts = 0
         ok_pos, bad = sample([], [])
         if bad is not None:
             eval_out = "False"
@@ -5306,19 +6026,32 @@ def _run_single_pass(
                     eval_out = "False"
                     return make_answer("COUNTEREXAMPLE", info)
                 found = by_sign(bad) if ok_pos > 0 else None
+                if found is None:
+                    # A condition that is not looked for in every part must not be given.
+                    ok_parts, elsewhere = in_parts(False)
+                    if elsewhere is not None:
+                        return fails_in_a_part(elsewhere)
                 blamed = [s for s in bad[1] if s in open_vars] or bad[1]
                 c_info = found or cond_info(blamed, "nonneg")
                 eval_out = f"False (holds for {c_info['condition']})"
                 info.update(c_info)
                 return make_answer("CONDITIONAL", info)
 
+        # Real values from every part of what the conditions allow.
+        ok_parts, bad = in_parts(False)
+        if bad is not None:
+            return fails_in_a_part(bad)
+
         # Stage 4: Complex values for open symbols
         ok_complex = 0
         if open_vars:
             ok_complex, bad = sample(signed_vars, open_vars)
+            if bad is None:
+                more, bad = in_parts(True)
+                ok_complex += more
             if bad is not None:
                 info = point_info(bad)
-                if ok_pos + ok_signed + ok_real == 0:
+                if ok_pos + ok_signed + ok_real + ok_parts == 0:
                     eval_out = "False"
                     return make_answer("COUNTEREXAMPLE", info)
                 c_info = cond_info(open_vars, "real")
@@ -5327,9 +6060,14 @@ def _run_single_pass(
                 return make_answer("CONDITIONAL", info)
 
         total_ok = ok_pos + ok_signed + ok_real + ok_complex
+        # Agreement shows nothing where a part was not reached, nor real values alone where nothing says that they are real.
+        if parted["missed"] or total_ok == 0 and open_vars:
+            total_ok = 0
+        else:
+            total_ok += ok_parts
         if total_ok > 0:
             only = ""
-            if (signed_vars and ok_signed == 0) or (open_vars and ok_real == 0):
+            if not parted["below"] and ((signed_vars and ok_signed == 0) or (open_vars and ok_real == 0)):
                 only = "positive"
             elif open_vars and ok_complex == 0:
                 only = "real"
