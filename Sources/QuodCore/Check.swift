@@ -37,6 +37,22 @@ public struct ContextItem: Sendable, Hashable, Identifiable, Codable {
         (self.wolfram, self.quote, self.grounding, self.isEnabled) = (wolfram, quote, grounding, isEnabled)
     }
 
+    /// The items with no id used twice, since what is known of one would be taken for the other. The first keeps its id. For each id as
+    /// it was, those it stands for now.
+    static func distinct(_ items: [ContextItem]) -> (items: [ContextItem], ids: [String: [String]]) {
+        var taken = Set(items.map(\.id)), ids: [String: [String]] = [:], items = items
+        for at in items.indices {
+            let old = items[at].id
+            if ids[old] != nil {
+                var number = 2
+                while !taken.insert("\(old)-\(number)").inserted { number += 1 }
+                items[at].id = "\(old)-\(number)"
+            }
+            ids[old, default: []].append(items[at].id)
+        }
+        return (items, ids)
+    }
+
     /// As it goes into the script.
     public var code: String {
         kind == .definition ? Self.definition(of: symbol, parameters: parameters, as: wolfram) : wolfram
@@ -125,6 +141,19 @@ public struct PlannedStep: Sendable, Hashable, Identifiable, Codable {
                 uses: [String] = [], isApproximation: Bool = false, tolerance: Double? = nil, note: String = "") {
         (self.id, self.operation, self.left, self.right) = (id, operation, left, right)
         (self.claim, self.uses, self.isApproximation, self.tolerance, self.note) = (claim, uses, isApproximation, tolerance, note)
+    }
+
+    /// The step with each id that several items shared standing for all of them, or among its equations for those that are equations.
+    func pointing(to ids: [String: [String]], in context: [ContextItem]) -> PlannedStep {
+        guard ids.values.contains(where: { $0.count > 1 }) else { return self }
+        var step = self
+        step.uses = uses.flatMap { ids[$0] ?? [$0] }
+        step.equations = equations.flatMap { id -> [String] in
+            guard let all = ids[id], all.count > 1 else { return [id] }
+            let relations = all.filter { one in context.contains { $0.id == one && $0.kind == .relation } }
+            return relations.isEmpty ? all : relations
+        }
+        return step
     }
 
     /// As it goes into the script. The equation comes from the context, so what runs is what is listed there.
@@ -273,6 +302,8 @@ public enum Checker {
 
     public static func run(steps: [PlannedStep], context: [ContextItem], missing: [MissingContext],
                            with runner: WolframRunner) async throws -> (results: [StepResult], answer: WolframRunner.Answer?, shown: [String: String], script: String) {
+        let (context, ids) = ContextItem.distinct(context)
+        let steps = steps.map { $0.pointing(to: ids, in: context) }
         let checkable = steps.filter { $0.claim != nil || (!$0.left.isEmpty && !$0.right.isEmpty) || !$0.equations.isEmpty }
         guard !checkable.isEmpty else { return (steps.map { StepResult(step: $0, verdict: .unchecked, finding: $0.note) }, nil, [:], "") }
         let enabled = context.filter(\.isEnabled)
@@ -320,7 +351,10 @@ public enum Checker {
         // Each definition and assumption as Wolfram read it, found again by the code that was sent.
         var shown: [String: String] = [:]
         for (items, key) in [(enabled.filter { $0.kind == .definition }, "defsTeX"), (assumed(checkable, enabled), "assumTeX")] {
-            for (item, tex) in zip(items, all[0][key]?.arrayValue ?? []) { shown[item.code] = tex.text.map(tidy) }
+            for (item, tex) in zip(items, all[0][key]?.arrayValue ?? []) {
+                // An assumption that the others already settle comes back as True, which does not say what it is.
+                shown[item.code] = tex.text.map(tidy).flatMap { $0 == "\\text{True}" ? nil : $0 }
+            }
         }
         var results: [Int: StepResult] = [:]
         for (index, step) in checkable.enumerated() {
@@ -337,6 +371,8 @@ public enum Checker {
         func unchecked(_ step: PlannedStep) -> StepResult {
             StepResult(step: step, verdict: .unchecked, finding: step.note.isEmpty ? "There is nothing here SymPy can check." : step.note)
         }
+        let (context, ids) = ContextItem.distinct(context)
+        let steps = steps.map { $0.pointing(to: ids, in: context) }
         let checkable = steps.filter { $0.claim != nil || (!$0.left.isEmpty && !$0.right.isEmpty) || !$0.equations.isEmpty }
         guard !checkable.isEmpty else { return (steps.map(unchecked), nil, [:], "") }
         let enabled = context.filter(\.isEnabled)
@@ -418,7 +454,10 @@ public enum Checker {
 
         var shown: [String: String] = [:]
         for (items, key) in [(enabled.filter { $0.kind == .definition }, "defsTeX"), (assumed(checkable, enabled), "assumTeX")] {
-            for (item, tex) in zip(items, all[0][key]?.arrayValue ?? []) { shown[item.code] = tex.text.map(tidy) }
+            for (item, tex) in zip(items, all[0][key]?.arrayValue ?? []) {
+                // An assumption that the others already settle comes back as True, which does not say what it is.
+                shown[item.code] = tex.text.map(tidy).flatMap { $0 == "\\text{True}" ? nil : $0 }
+            }
         }
         var results: [Int: StepResult] = [:]
         for (index, step) in checkable.enumerated() {
@@ -687,7 +726,7 @@ let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(
                 + [read[0].isEmpty ? "" : "\(read[0]) was read as a matrix", read[1].isEmpty ? "" : "\(read[1]) was read as a vector"].filter { !$0.isEmpty }.joined(separator: " and ") + "."
         }
         // A name on the left that means nothing elsewhere is given its meaning here, as in "Z = ...".
-        if result.verdict == .wrong, isName(step.left), !mentions(step.left, in: step.right), !context.contains(where: { mentions(step.left, in: $0.code) }),
+        if result.verdict == .wrong, isName(step.left), !isConstant(step.left), !mentions(step.left, in: step.right), !context.contains(where: { mentions(step.left, in: $0.code) }),
            !context.contains(where: { $0.gives(step.left, in: ([step.right] + context.map(\.wolfram)).joined(separator: " ; ")) }) {
             result.verdict = .byDefinition
             result.evidence = nil
@@ -707,6 +746,13 @@ let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(
             }
         }
         return result
+    }
+
+    /// Whether this is one of Wolfram's own constants, which no paper gives a new meaning in the code: its own E is written capE.
+    static func isConstant(_ code: String) -> Bool {
+        ["Pi", "E", "I", "Infinity", "ComplexInfinity", "Indeterminate", "Undefined", "Degree", "GoldenRatio", "GoldenAngle", "EulerGamma", "Catalan",
+         "Khinchin", "Glaisher", "MachinePrecision", "True", "False", "None", "Null", #"\[Pi]"#, #"\[ExponentialE]"#, #"\[ImaginaryI]"#,
+         #"\[ImaginaryJ]"#, #"\[Infinity]"#, #"\[Degree]"#].contains(code.trimmingCharacters(in: .whitespaces))
     }
 
     static func isName(_ code: String) -> Bool {

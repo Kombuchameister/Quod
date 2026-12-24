@@ -158,8 +158,9 @@ enum Planner {
     }
 
     /// The context in a model's answer, the ids of what it took from the selection itself, and what it gave only in words.
-    static func context(from answer: JSONValue, paper: Paper?, page: Int?, screen: String) -> (items: [ContextItem], selected: Set<String>, worded: [MissingContext]) {
-        var selected = Set<String>()
+    static func context(from answer: JSONValue, paper: Paper?, page: Int?, screen: String)
+        -> (items: [ContextItem], selected: Set<String>, worded: [MissingContext], ids: [String: [String]]) {
+        var chosen: [Bool] = []
         var worded: [MissingContext] = []
         let items = (answer["context"]?.arrayValue ?? []).enumerated().compactMap { offset, item -> ContextItem? in
             guard let wolfram = item["wolfram"]?.text, let kind = item["kind"]?.stringValue.flatMap(ContextItem.Kind.init) else { return nil }
@@ -174,16 +175,17 @@ enum Planner {
             // What the selection says is read from the same picture as the steps, so it needs no quote to be found there.
             let found = source == "inferred" ? .notFound : source == "selection" && quote.isEmpty ? .screen
                 : grounding(of: quote, hint: item["page"]?.intValue ?? page, paper: paper, screen: screen)
-            if source == "selection" { selected.insert(item["id"]?.text ?? "c\(offset + 1)") }
+            chosen.append(source == "selection")
             return ContextItem(id: item["id"]?.text ?? "c\(offset + 1)", kind: kind, latex: bare(item["latex"]?.text ?? wolfram), symbol: symbol,
                                parameters: item["parameters"]?.arrayValue?.compactMap(\.text) ?? [], wolfram: wolfram, quote: quote, grounding: found)
         }
-        return (items, selected, worded)
+        let (distinct, ids) = ContextItem.distinct(items)
+        return (distinct, Set(zip(distinct, chosen).filter(\.1).map(\.0.id)), worded, ids)
     }
 
     /// The plan in a model's answer, with each piece of context looked up in the paper.
     static func plan(from answer: JSONValue, model: String, paper: Paper?, page: Int?, screen: String) -> Plan {
-        var (context, selected, worded) = context(from: answer, paper: paper, page: page, screen: screen)
+        var (context, selected, worded, ids) = context(from: answer, paper: paper, page: page, screen: screen)
         // Numbered here, by position, so that no two steps can share a number.
         var steps = (answer["steps"]?.arrayValue ?? []).enumerated().map { offset, item in
             var step = PlannedStep(id: offset + 1, operation: item["operation"]?.text ?? "",
@@ -200,6 +202,7 @@ enum Planner {
         let missing = worded + (answer["missing"]?.arrayValue ?? []).compactMap { item in
             item["latex"]?.text.map { MissingContext(latex: bare($0), wolfram: item["wolfram"]?.text ?? "", why: item["why"]?.text ?? "") }
         }
+        steps = steps.map { $0.pointing(to: ids, in: context) }
         setClaimsApart(&steps, &context, selected: selected)
         return Plan(latex: (answer["latex"]?.arrayValue ?? []).compactMap(\.text).map(bare), context: context, steps: steps, missing: missing, model: model,
                     defines: answer["defines"]?.text ?? "")
