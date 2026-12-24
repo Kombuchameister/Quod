@@ -102,6 +102,70 @@ final class EquationStepTests: XCTestCase {
     func testEquationsThatAreTheStepAreNotTakenAsGiven() async throws { try await checkEquationsAlone(sympy: false) }
     func testSymPyDoesNotTakeAsGivenTheEquationsThatAreTheStep() async throws { try await checkEquationsAlone(sympy: true) }
 
+    /// The equations, the sides of a step that holds only for some signs, a false right side, and the quantities the condition names.
+    private let signed: [([String], String, String, String, [String])] = [
+        (["E1 == m^2 c^2"], "Sqrt[E1]", "m c", "2 m c", ["c", "m"]),
+        (["a^2 + b^2 == r^2"], "Sqrt[a^2 + b^2]", "r", "2 r", ["r"]),
+        // The logarithm of a product holds where either factor is positive.
+        (["p == a b"], "Log[p]", "Log[a] + Log[b]", "Log[a] + 2 Log[b]", ["b"]),
+        (["y == 2 x"], "Abs[y]", "2 x", "3 x", ["x"]),
+        (["w == k^2"], "1/Sqrt[w]", "1/k", "1/(2 k)", ["k"]),
+        (["y == Sqrt[x^2]"], "y", "x", "2 x", ["x"]),
+    ]
+
+    /// Conditional, naming exactly these quantities as not negative.
+    private func expect(_ result: StepResult, needs names: [String], _ label: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(result.verdict, .conditional, "\(label): \(result.finding)", file: file, line: line)
+        XCTAssertTrue(result.finding.contains("which the context does not state."), "\(label): \(result.finding)", file: file, line: line)
+        let condition = result.finding.components(separatedBy: ", which the context").first!
+            .replacingOccurrences(of: "\\land", with: ",").replacingOccurrences(of: "\\wedge", with: ",").replacingOccurrences(of: " ", with: "")
+        for name in ["E1", "a", "b", "c", "k", "m", "p", "r", "w", "x", "y"] {
+            let named = condition.range(of: "(?<![A-Za-z\\\\])\(name)(\\\\geq|>)0", options: .regularExpression) != nil
+            XCTAssertEqual(named, names.contains(name), "\(label), \(name): \(result.finding)", file: file, line: line)
+        }
+    }
+
+    private func checkSigns(sympy: Bool) async throws {
+        for (equations, left, right, wrong, names) in signed {
+            expect(try await run((left, right), equations, sympy: sympy), needs: names, "\(left) == \(right)")
+            let false_ = try await run((left, wrong), equations, sympy: sympy)
+            XCTAssertEqual(false_.verdict, .wrong, "\(left) == \(wrong): \(false_.finding)")
+        }
+        let root = ("Sqrt[E1]", "m c"), equation = ["E1 == m^2 c^2"]
+        let positive = try await run(root, equation, others: ["m > 0", "c > 0"], sympy: sympy)
+        XCTAssertEqual(positive.verdict, .verified, positive.finding)
+        // A sign that is stated is not asked for again, and one that lets the step fail leaves it wrong.
+        expect(try await run(root, equation, others: ["m > 0"], sympy: sympy), needs: ["c"], "m > 0")
+        expect(try await run(root, equation, others: ["Element[c, Reals]", "c != 0"], sympy: sympy), needs: ["c", "m"], "c real")
+        expect(try await run(root, equation, others: ["Element[c, Reals]", "c != 0", "m > 0"], sympy: sympy), needs: ["c"], "c real, m > 0")
+        for others in [["c < 0"], ["c < 0", "m > 0"], ["-1 < c < 1", "m > 0"]] {
+            let result = try await run(root, equation, others: others, sympy: sympy)
+            XCTAssertEqual(result.verdict, .wrong, "\(others): \(result.finding)")
+        }
+        for (equations, left, right, others) in [(["a^2 + b^2 == r^2"], "Sqrt[a^2 + b^2]", "r", "r < 0"), (["y == 2 x"], "Abs[y]", "2 x", "x < 0"),
+                                                 (["w == k^2"], "1/Sqrt[w]", "1/k", "k < 0"), (["y == Sqrt[x^2]"], "y", "x", "x < 0")] {
+            let result = try await run((left, right), equations, others: [others], sympy: sympy)
+            XCTAssertEqual(result.verdict, .wrong, "\(left) == \(right), \(others): \(result.finding)")
+        }
+        // Both factors of the product can't be asked to have the sign stated for one, so a pass is what may not happen.
+        let product = try await run(("Log[p]", "Log[a] + Log[b]"), ["p == a b"], others: ["a < 0"], sympy: sympy)
+        XCTAssertFalse(passes.contains(product.verdict), product.finding)
+    }
+
+    func testAStepThatHoldsForSomeSignsIsConditional() async throws { try await checkSigns(sympy: false) }
+    func testSymPyMakesAStepThatHoldsForSomeSignsConditional() async throws { try await checkSigns(sympy: true) }
+
+    /// A selection equation that restates a claim true only for some signs proves no more than Conditional.
+    private func checkOwnSignedClaim(sympy: Bool) async throws {
+        for stated in ["Sqrt[E1] == m c", "E1 == (m c)^2", "Sqrt[E1]/(m c) == 1", "Sqrt[E1] - m c == 0"] {
+            let result = try await run(("Sqrt[E1]", "m c"), [stated], grounding: .screen, sympy: sympy)
+            XCTAssertFalse(passes.contains(result.verdict), "\(stated): \(result.verdict) \(result.finding)")
+        }
+    }
+
+    func testARestatedSignedClaimIsNoBetterThanConditional() async throws { try await checkOwnSignedClaim(sympy: false) }
+    func testSymPyKeepsARestatedSignedClaimFromPassing() async throws { try await checkOwnSignedClaim(sympy: true) }
+
     /// Solving for an expression is no new way for a selection equation to prove the step that it restates.
     private func checkOwnClaim(sympy: Bool) async throws {
         for stated in ["a^2 == 4 b^2", "4 b^2 == a^2", "a^2 - 4 b^2 == 0", "a^2/4 == b^2", "a^2/b^2 == 4",

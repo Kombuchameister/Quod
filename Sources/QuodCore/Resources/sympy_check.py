@@ -1853,7 +1853,9 @@ def _under_equations(
 
     # A function's value or a derivative is one more quantity.
     def calls_in(exprs: Sequence[Any]) -> Set[Any]:
-        return {n for x in exprs for n in x.atoms(sp.core.function.AppliedUndef, sp.Derivative)}
+        # Element[x, Reals] says where a value lies, though SymPy reads it as a function.
+        return {n for x in exprs for n in x.atoms(sp.core.function.AppliedUndef, sp.Derivative)
+                if not (isinstance(n, sp.core.function.AppliedUndef) and n.func.__name__ == "Element")}
 
     def function_of(node: Any) -> Any:
         return (node.expr if isinstance(node, sp.Derivative) else node).func
@@ -1916,7 +1918,7 @@ def _under_equations(
     if not solutions:
         return "UNSOLVED", {}
 
-    real_only = not any(x.has(sp.I) for x in conditions + [l, r])
+    any_complex = any(x.has(sp.I) for x in conditions + [l, r])
 
     def fits(symbol: Any, value: Any) -> bool:
         """Whether a value has what is declared of a symbol."""
@@ -1930,18 +1932,32 @@ def _under_equations(
         return not (props.get("positive") and not re > 0 or props.get("negative") and not re < 0
                     or props.get("nonnegative") and re < 0 or props.get("nonpositive") and re > 0 or props.get("nonzero") and value == 0)
 
-    def attempt(choice: Tuple[Any, ...], branch: Dict[Any, Any], flipped: Set[Any]) -> Optional[Tuple[bool, Dict[Any, Any], Any, Any]]:
-        """One point: whether the sides agree there, or None where it doesn't meet the equations or has no value."""
-        drawn = _draw_point([v for v in atoms if v not in choice], assump_map, rng, flipped=frozenset(flipped))
-        point = {k: v if v.is_Integer else sp.Rational(int(round(float(v) * 100)) or 1, 100) for k, v in drawn.items()}
+    def not_negative(value: Any) -> bool:
+        re, im = value.evalf(40).as_real_imag()
+        return bool(abs(im) < sp.Float("1e-20") and re >= 0)
+
+    def hundredths(value: Any) -> Any:
+        return sp.Rational(int(round(float(value) * 100)), 100)
+
+    def attempt(choice: Tuple[Any, ...], branch: Dict[Any, Any], flipped: Set[Any], turned: Set[Any],
+                held: Sequence[Any]) -> Optional[Tuple[bool, Dict[Any, Any], Any, Any]]:
+        """One point: whether the sides agree there, or None where it doesn't meet the equations or has no value, or where one of the
+        quantities "held" is not a number that isn't negative, whether it was drawn or follows from the equations."""
+        drawn = _draw_point([v for v in atoms if v not in choice], assump_map, rng, flipped=frozenset(flipped), turned=frozenset(turned))
+        point = {}
+        for k, v in drawn.items():
+            re, im = v.as_real_imag()
+            point[k] = v if v.is_Integer else (hundredths(re) or sp.Rational(1, 100)) + sp.I * hundredths(im)
         for symbol in choice:
             value = branch[symbol].xreplace(point)
             number = value.evalf(40)
             if not number.is_number or number.has(sp.nan, sp.zoo, sp.oo, -sp.oo):
                 return None
-            if real_only and abs(number.as_real_imag()[1]) > sp.Float("1e-20") or not fits(symbol, number):
+            if not any_complex and not turned and abs(number.as_real_imag()[1]) > sp.Float("1e-20") or not fits(symbol, number):
                 return None
             point[symbol] = value
+        if not all(not_negative(point[v]) for v in held):
+            return None
         for q in equal:
             a, b = _eval_numeric(q.lhs, point, dps=50), _eval_numeric(q.rhs, point, dps=50)
             if a is None or b is None or isinstance(a, list) or isinstance(b, list):
@@ -1954,54 +1970,113 @@ def _under_equations(
         ok = _compare_numeric(lv, rv, tolerance=tol)
         return None if ok is None else (ok, point, lv, rv)
 
-    def stage(flips: List[Any]) -> Tuple[int, Optional[Tuple[Dict[Any, Any], Any, Any, List[Any]]]]:
+    # The quantities that may have either sign, and among them those whose sign or range nothing states.
+    signable = [v for v in atoms if not any(assump_map.get(v.name, {}).get(k)
+                                            for k in ("positive", "negative", "nonnegative", "nonpositive"))]
+    bounded = set().union(*[c.free_symbols for c in other
+                            if isinstance(c, sp.core.relational.Relational) and not isinstance(c, sp.Unequality)])
+    unstated = [v for v in signable if v not in bounded]
+    negatives = False
+
+    def test(held: Sequence[Any], turned: Sequence[Any]) -> Tuple[int, Optional[Tuple[Dict[Any, Any], Any, Any]]]:
+        """How many points agreed, and the first that didn't or None. The held quantities are kept from being negative, the turned
+        ones take complex values, and the rest take either sign where they may have it."""
+        nonlocal negatives
+        flips = [v for v in signable if v not in held and v not in turned]
         agreed = 0
         until = min(deadline, time.monotonic() + 6.0)
         for tries in range(40 * len(solutions)):
-            if agreed >= 8 or time.monotonic() > until:
+            if agreed >= 8 and tries >= 4 + 2 * len(flips) or time.monotonic() > until:
                 break
-            flipped = [] if not flips else [flips[tries]] if tries < len(flips) else rng.sample(flips, rng.randint(1, len(flips)))
+            flipped = ([] if tries == 0 else [flips[tries - 1]] if tries <= len(flips)
+                       else rng.sample(flips, rng.randint(0, len(flips))))
             choice, branches = solutions[tries % len(solutions)]
             for branch in branches:
                 try:
-                    got = _with_timeout(2.0, lambda: attempt(choice, branch, set(flipped)))
+                    got = _with_timeout(2.0, lambda: attempt(choice, branch, set(flipped), set(turned), held))
                 except Exception:
                     got = None
                 if got is None:
                     continue
                 if got[0]:
                     agreed += 1
+                    negatives = negatives or any(got[1][v].evalf(20).as_real_imag()[0] < 0 for v in signable)
                 else:
-                    # Only what was drawn can be blamed: the rest follows from it.
-                    return agreed, (got[1], got[2], got[3], [v for v in flipped if v not in choice])
+                    return agreed, (got[1], got[2], got[3])
         return agreed, None
 
-    def undeclared(v: Any) -> bool:
-        props = assump_map.get(v.name, {})
-        return not any(props.get(k) for k in ("positive", "negative", "nonnegative", "nonpositive", "integer"))
-
-    # Positive values first, then either sign for what may have either.
-    turnable = [v for v in atoms if undeclared(v)]
-    count, failed = stage([])
-    turned = 0
-    if failed is None and turnable:
-        turned, failed = stage(turnable)
-    if failed is not None:
-        point, lv, rv, flipped = failed
-        shown = {back.get(k, k): v for k, v in point.items()}
+    def shown(failure: Tuple[Dict[Any, Any], Any, Any]) -> Dict[str, Any]:
+        point, lv, rv = failure
+        values = {back.get(k, k): v for k, v in point.items()}
         sides = lhs.free_symbols | rhs.free_symbols
-        at = ", ".join(f"{ctx.format_display(k)} = {_format_mp(_eval_numeric(v, {}))}" for k, v in shown.items()
+        at = ", ".join(f"{ctx.format_display(k)} = {_format_mp(_eval_numeric(v, {}))}" for k, v in values.items()
                        if (k in side_calls) or (k in sides and k not in stands))
-        info: Dict[str, Any] = {"at": at, **_format_pair(lv, rv)}
-        blamed = [v for v in flipped if not assump_map.get(v.name, {}).get("real")]
-        if blamed and count:
-            cond = sp.And(*[sp.Ge(back.get(v, v), 0, evaluate=False) for v in blamed])
-            info.update({"condition": ctx.format_display(cond), "conditionTeX": ctx.format_latex(cond), "conditionProved": False})
-            return "CONDITIONAL", info
-        return "COUNTEREXAMPLE", info
+        return {"at": at, **_format_pair(lv, rv)}
+
+    def conditional(failure: Tuple[Dict[Any, Any], Any, Any], display: str, tex: str, proved: bool) -> Tuple[str, Dict[str, Any]]:
+        return "CONDITIONAL", {**shown(failure), "condition": display, "conditionTeX": tex, "conditionProved": proved}
+
+    def proved_for(held: Sequence[Any]) -> bool:
+        """Whether the sides are the same for every value of those signs: put in what the equations give for other quantities."""
+        if tol is not None or proof_from is None or any(set(s) & set(held) for s in proof_from):
+            return False
+        signed = {v: sp.Symbol(v.name, nonnegative=True) for v in held}
+        try:
+            return all(zero((l - r).xreplace(s).xreplace(signed)) for s in proof_from)
+        except Exception:
+            return False
+
+    def signs(failure: Tuple[Dict[Any, Any], Any, Any]) -> Tuple[str, Dict[str, Any]]:
+        """The fewest quantities of unstated sign that, kept from being negative, leave the step holding: added from where it fails,
+        then dropped again where it holds without them, those that the right side doesn't name first."""
+        held: List[Any] = []
+        last = failure
+        while True:
+            blamed = [v for v in unstated if v not in held and not not_negative(last[0][v])]
+            if not blamed:
+                return "COUNTEREXAMPLE", shown(last)
+            held = held + blamed
+            agreed, found = test(held, [])
+            if found is None:
+                break
+            last = found
+        # Where no values at all have those signs, the step doesn't hold with them. Too few to tell by leaves it open.
+        if agreed == 0:
+            return "COUNTEREXAMPLE", shown(failure)
+        if agreed < 4:
+            return "INCONCLUSIVE", {}
+        for q in sorted(held, key=lambda v: v in r.free_symbols):
+            if len(held) > 1:
+                fewer = [v for v in held if v != q]
+                agreed, found = test(fewer, [])
+                if found is None and agreed >= 4:
+                    held = fewer
+        held.sort(key=lambda v: (v not in r.free_symbols, str(back.get(v, v))))
+        parts = [sp.Ge(back.get(v, v), 0, evaluate=False) for v in held]
+        condition = sp.And(*parts) if len(parts) > 1 else parts[0]
+        return conditional(failure, ctx.format_display(condition), ctx.format_latex(condition), proved_for(held))
+
+    # A failure with every unstated sign positive is the step's own.
+    _, failed = test(unstated, [])
+    if failed is not None:
+        return "COUNTEREXAMPLE", shown(failed)
+    count, failed = test([], [])
+    if failed is not None:
+        return signs(failed)
+    # Complex values for what has no domain stated: a mismatch there means that it is taken to be real.
+    open_to_any = [v for v in unstated if not any(assump_map.get(v.name, {}).get(k) for k in ("real", "integer"))]
+    if open_to_any:
+        turned, failed = test([], open_to_any)
+        if failed is not None:
+            if not count:
+                return "COUNTEREXAMPLE", shown(failed)
+            named = [back.get(v, v) for v in open_to_any]
+            return conditional(failed, ", ".join(f"Element[{ctx.format_display(v)}, Reals]" for v in named),
+                               ", ".join(rf"{ctx.format_latex(v)} \in \mathbb{{R}}" for v in named), False)
+        count += turned
     # Where solving may have left solutions out, agreement shows nothing.
-    if complete and count + turned:
-        return "NUMERIC_OK", {"points": count + turned, "only": "positive" if turnable and not turned else ""}
+    if complete and count:
+        return "NUMERIC_OK", {"points": count, "only": "positive" if signable and not negatives else ""}
     return "INCONCLUSIVE", {}
 
 
@@ -3767,6 +3842,13 @@ def _run_single_pass(
                 vars_list = _free_vars([lhs_expr, rhs_expr] + assum_parts)
                 own = _free_vars([lhs_expr, rhs_expr])
                 # What was worked out as if two symbols were free of each other says nothing at any values.
+                # It may hold only for some signs: a condition is named only where it is seen to work, with the name as one of the
+                # quantities.
+                def by_signs() -> Optional[Dict[str, Any]]:
+                    if tied or auto_false:
+                        return None
+                    tag, extra = _under_equations(worked_eqs, assum_parts, name, rhs_expr, assump_map, tol, ctx, rng, deadline)
+                    return {**extra, "_aux_vars": best_aux} if tag == "CONDITIONAL" and assum_state == "fine" else None
                 for _ in range(0 if tied else 10 if own else 1):
                     pt = _draw_point(vars_list, assump_map, rng)
                     # What was solved for has the value the equations give it, not one drawn for it.
@@ -3777,6 +3859,9 @@ def _run_single_pass(
                         rv = _eval_numeric(rhs_expr, pt)
                         ok = _compare_numeric(lv, rv, tolerance=tol)
                         if ok is False:
+                            signed_only = by_signs()
+                            if signed_only is not None:
+                                return make_answer("CONDITIONAL", signed_only)
                             diag = _diagnose_counterexample(lhs_expr, rhs_expr, lv, rv, own, vars_list, assump_map, assum_parts, rng, ctx)
                             extra = {
                                 "at": ", ".join(f"{ctx.format_display(k)} = {mpmath.nstr(mpmath.re(v), 6)}" for k, v in pt.items() if k in own),
@@ -3787,6 +3872,9 @@ def _run_single_pass(
                             extra.update(diag)
                             return make_answer("COUNTEREXAMPLE", extra)
                 # Wrong only at values that meet the equations and the assumptions, and none were found.
+                signed_only = by_signs()
+                if signed_only is not None:
+                    return make_answer("CONDITIONAL", signed_only)
                 decided = ""
                 return make_answer("INCONCLUSIVE", {"_aux_vars": best_aux})
 

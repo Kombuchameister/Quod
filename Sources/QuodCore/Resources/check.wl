@@ -1862,7 +1862,7 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
   (* "claimed" marks a step that is nothing but its equations: they are what is to be shown, so they can't also be taken as given. *)
   checkOne[stated_Hold, tolerance_, equationIn_Hold : Hold[], claimed_ : False] := Module[
     {held = stated, notNumbers = False, patience = 1, solved = None, worked = None, name, found, solving, goal, told = None, written, verdict, statement = "", decided = "", evalExpr = "", evalOut = "", asked = False, eliminated = {}, plainAnswer, deltaLeft, plainly, unheld, evidence, ran, list, working, conditionProof, qualified, listed = {}, lacking = None, holdsIf = None, failsAt, proved, refuted, safely, side, numL, numR, rough, counted, answer, isEquation, full, start = AbsoluteTime[], sides, lhs, rhs, diff, zero, simp, own, vars, implied, reals, ints, negOnly, posOnly,
-      signed, open, draw, compare, sample, allowedQ, meets, underEquations, tied, premised, solvedRules = {}, ofMatrices, premises, farValues, exactly, farPoints, particular, point, diagnose, under, bad = None, okPos = 0, okSigned = 0, okReal = 0, okComplex = 0, claim, result},
+      signed, open, draw, compare, sample, allowedQ, meets, underEquations, bySigns, tied, premised, solvedRules = {}, ofMatrices, premises, farValues, exactly, farPoints, particular, point, diagnose, under, bad = None, okPos = 0, okSigned = 0, okReal = 0, okComplex = 0, claim, result},
     isEquation = Length[stated] == 2;
     full = substitute[exact[held]];
     plainAnswer[tag_, extra_] := Join[<|"tag" -> If[tag === "NUMERIC_OK" && deltaLeft[], "DELTA", tag],
@@ -2220,8 +2220,9 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
     (* A step checked with equations, whose left side isn't a name to solve for. It is proved from them, or compared at values that
        meet every one of them and every assumption: some are drawn, and the rest follow from the equations. Where no such values are
        found it stays open. *)
-    underEquations[] := Module[{all, parts, proof, calls, stands, plain, equal, other, l, r, inEquations, atoms, turnable,
-      solutions = {}, choices, got, complete = True, attempt, stage, count = 0, turnedCount = 0, found = None, tolerated, names, at, failed = None},
+    underEquations[] := Module[{all, proof, calls, stands, plain, equal, other, l, r, inEquations, atoms, signable, unstated, open2,
+      solutions = {}, choices, got, complete = True, attempt, test, shown, conditional, signs, result, count = 0, negatives = False,
+      tolerated, names, at},
       all = Flatten[If[Head[#] === And, List @@ #, {#}] & /@ Join[worked, assumParts]];
       all = Flatten[If[MatchQ[#, Equal[_List, _List]], Quiet@Check[Thread[#], #], #] & /@ DeleteCases[all, True]];
       If[ofMatrices || MemberQ[all, False], Return[answer["INCONCLUSIVE"], Module]];
@@ -2255,15 +2256,18 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
         {choice, Take[choices, UpTo[30]]}];
       If[solutions === {}, Return[answer["UNSOLVED"], Module]];
       tolerated = Which[tolerance =!= None, tolerance, rough, 10^-8, True, 10^-15];
-      (* One point: {agree, at, left, right}, or None where it doesn't meet the equations or has no value. *)
-      attempt[{choice_, branches_}, branch_, flipped_] := Module[{drawn, given, point, values, holds, a, b, size},
-        drawn = (# -> Rationalize[draw[#, flipped, {}], 1/100]) & /@ Complement[atoms, choice];
+      (* One point: {agree, at, left, right}, or None where it doesn't meet the equations or has no value, or where one of the
+         quantities "held" is not seen to be a number that isn't negative, whether it was drawn or follows from the equations. *)
+      attempt[{choice_, branches_}, branch_, flipped_, turned_, held_] := Module[{drawn, given, point, values, holds, a, b, size},
+        drawn = (# -> Rationalize[draw[#, flipped, turned], 1/100]) & /@ Complement[atoms, choice];
         given = If[choice === {}, {}, Thread[choice -> ((choice /. branch) /. drawn /. C[_] -> 0)]];
         If[! AllTrue[Last /@ given, NumericQ], Return[None, Module]];
         values = N[Last /@ given, 30];
-        If[! AllTrue[values, NumericQ] || FreeQ[{equal, lhs, rhs, assumParts}, Complex] && ! AllTrue[values, TrueQ[Abs[Im[#]] < 10^-20] &],
+        If[! AllTrue[values, NumericQ] ||
+            turned === {} && FreeQ[{equal, lhs, rhs, assumParts}, Complex] && ! AllTrue[values, TrueQ[Abs[Im[#]] < 10^-20] &],
           Return[None, Module]];
         point = Join[drawn, given];
+        If[! AllTrue[N[held /. point, 30], TrueQ[Abs[Im[#]] < 10^-20 && Re[#] >= 0] &], Return[None, Module]];
         holds = AllTrue[equal, With[{v = Quiet[N[(List @@ #) /. point, 40]]},
             AllTrue[v, NumericQ] && TrueQ[Max[Abs[v - First[v]]] <= 10^-20 (1 + Max[Abs[v]])]] &] &&
           AllTrue[other, TrueQ[Quiet[# /. point]] || TrueQ[Quiet[N[# /. point, 30]]] &];
@@ -2271,43 +2275,90 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
         {a, b} = Quiet@within[{atPoint[l, point], atPoint[r, point]}, 6, {None, None}];
         If[! AllTrue[Flatten[{a, b}], NumericQ] || Dimensions[a] =!= Dimensions[b], Return[None, Module]];
         size = Max[Abs[Flatten[{a, b}]]];
-        {TrueQ[Max[Abs[Flatten[{a - b}]]] <= tolerated size] || TrueQ[Max[Abs[Flatten[{a - b}]]] == 0], point, a, b,
-          Select[flipped, MemberQ[First /@ drawn, #] &]}];
-      (* Positive values first, then either sign for what may have either. *)
-      turnable = Select[atoms, ! MemberQ[negOnly, #] && ! MemberQ[posOnly, #] && ! MemberQ[ints, #] && ! TrueQ[implied[# > 0]] &];
-      stage[flips_] := Module[{agreed = 0, tries = 0, flipped, got},
+        {TrueQ[Max[Abs[Flatten[{a - b}]]] <= tolerated size] || TrueQ[Max[Abs[Flatten[{a - b}]]] == 0], point, a, b}];
+      (* The quantities that may have either sign, and among them those whose sign or range nothing states. *)
+      signable = Select[atoms, FreeQ[{implied[# > 0], implied[# < 0]}, True | False] &];
+      unstated = With[{bounded = varsOf[Cases[all, _Less | _LessEqual | _Greater | _GreaterEqual | _Inequality, {0, Infinity}]]},
+        Select[signable, ! MemberQ[bounded, #] &]];
+      (* {how many points agreed, the first that didn't or None}. The held quantities are kept from being negative, the turned ones
+         take complex values, and the rest take either sign where they may have it. *)
+      test[held_, turned_] := Module[{flips, agreed = 0, tries = 0, flipped, got, failure = None},
+        flips = Complement[signable, held, turned];
         within[
-          While[found === None && agreed < 8 && tries < 40 Length[solutions],
+          While[failure === None && (agreed < 8 || tries < 4 + 2 Length[flips]) && tries < 40 Length[solutions],
             tries++;
-            flipped = If[flips === {}, {}, If[tries <= Length[flips], {flips[[tries]]}, RandomSample[flips, RandomInteger[{1, Length[flips]}]]]];
+            flipped = Which[tries == 1, {}, tries <= 1 + Length[flips], {flips[[tries - 1]]},
+              True, RandomSample[flips, RandomInteger[{0, Length[flips]}]]];
             With[{s = solutions[[Mod[tries - 1, Length[solutions]] + 1]]},
-              Do[If[found === None,
-                  got = attempt[s, branch, flipped];
-                  Which[got === None, Null, First[got], agreed++, True, found = got]],
+              Do[If[failure === None,
+                  got = attempt[s, branch, flipped, turned, held];
+                  Which[got === None, Null,
+                    First[got], agreed++; negatives = negatives || AnyTrue[signable /. got[[2]], TrueQ[Re[N[#]] < 0] &],
+                    True, failure = Rest[got]]],
                 {branch, Last[s]}]]],
           10, Null];
-        agreed];
-      count = stage[{}];
-      If[found === None && turnable =!= {}, turnedCount = stage[turnable]];
-      If[found =!= None,
-        Module[{point, flipped, a, b, seen, shownAt, blamed},
-          {point, a, b, flipped} = Rest[found];
-          at = Thread[(atoms /. Thread[stands -> calls]) -> (atoms /. point)];
-          shownAt = <|"at" -> StringRiffle[text /@ Select[at, ! FreeQ[{lhs, rhs}, First[#]] &], ", "],
-            "leftValue" -> text[N[a]], "rightValue" -> text[N[b]]|>;
-          (* Listed as code where every value is a symbol's own. *)
-          If[calls === {}, bad = {point, flipped, N[a], N[b]}; seen = evidence["Both sides at values that meet the equations"]];
-          If[AssociationQ[seen] && seen =!= <||>, shownAt = Join[shownAt, seen]];
-          blamed = Select[flipped, MemberQ[open, #] || (MemberQ[atoms, #] && ! TrueQ[implied[Element[#, Reals]]]) &];
-          failed = If[blamed =!= {} && count > 0,
-            With[{c = And @@ (# >= 0 & /@ (blamed /. Thread[stands -> calls]))},
-              answer["CONDITIONAL", Join[shownAt, <|"condition" -> text[c], "conditionTeX" -> tex[c], "conditionProved" -> False|>]]],
-            answer["COUNTEREXAMPLE", shownAt]]]];
-      If[failed =!= None, Return[failed, Module]];
+        {agreed, failure}];
+      (* The failing values, set out. *)
+      shown[{point_, a_, b_}] := Module[{seen, out},
+        at = Thread[(atoms /. Thread[stands -> calls]) -> (atoms /. point)];
+        out = <|"at" -> StringRiffle[text /@ Select[at, ! FreeQ[{lhs, rhs}, First[#]] &], ", "], "leftValue" -> text[N[a]], "rightValue" -> text[N[b]]|>;
+        (* Listed as code where every value is a symbol's own. *)
+        If[calls === {} && ! solving, bad = {point, {}, N[a], N[b]}; seen = evidence["Both sides at values that meet the equations"]];
+        If[AssociationQ[seen] && seen =!= <||>, Join[out, seen], out]];
+      (* Under a condition: proved where it can be, else said to have held at the values tried. *)
+      conditional[failure_, conditions_] := Module[{proved, c},
+        proved = If[tolerance =!= None, None, SelectFirst[conditions,
+          Function[c0, With[{z = plain[zero], given = And @@ all && c0},
+            TrueQ[Quiet@within[FullSimplify[z, given], 3, False]] ||
+              With[{v = varsOf[{given, z}]}, TrueQ[Quiet@within[Resolve[ForAll[v, given, z]], 3, False]]]]], None]];
+        c = If[proved === None, Last[conditions], proved] /. Thread[stands -> calls];
+        answer["CONDITIONAL", Join[shown[failure], <|"condition" -> text[c], "conditionTeX" -> tex[c], "conditionProved" -> (proved =!= None)|>]]];
+      (* The fewest quantities of unstated sign that, kept from being negative, leave the step holding: added from where it fails,
+         then dropped again where it holds without them, those that the right side doesn't name first. *)
+      signs[failure_] := Module[{held = {}, last = failure, result, blamed, without},
+        While[True,
+          blamed = Select[Complement[unstated, held], With[{v = N[# /. First[last], 30]}, ! TrueQ[Abs[Im[v]] < 10^-20 && Re[v] >= 0]] &];
+          If[blamed === {}, Return[answer["COUNTEREXAMPLE", shown[last]], Module]];
+          held = Join[held, blamed];
+          result = test[held, {}];
+          If[Last[result] === None, Break[]];
+          last = Last[result]];
+        (* Where no values at all have those signs, the step doesn't hold with them. Too few to tell by leaves it open. *)
+        If[First[result] == 0, Return[answer["COUNTEREXAMPLE", shown[failure]], Module]];
+        If[First[result] < 4, Return[answer["INCONCLUSIVE"], Module]];
+        Do[
+          If[Length[held] > 1,
+            without = test[DeleteCases[held, q], {}];
+            If[Last[without] === None && First[without] >= 4, held = DeleteCases[held, q]]],
+          {q, SortBy[held, Boole[! FreeQ[plain[numR], #]] &]}];
+        held = SortBy[held, {Boole[FreeQ[plain[numR], #]] &, ToString}];
+        conditional[failure, {And @@ (# >= 0 & /@ held), And @@ (# > 0 & /@ held)}]];
+      (* A failure with every unstated sign positive is the step's own. *)
+      result = test[unstated, {}];
+      If[Last[result] =!= None, Return[answer["COUNTEREXAMPLE", shown[Last[result]]], Module]];
+      result = test[{}, {}];
+      If[Last[result] =!= None, Return[signs[Last[result]], Module]];
+      count = First[result];
+      (* Complex values for what has no domain stated: a mismatch there means that it is taken to be real. *)
+      open2 = Select[unstated, ! MemberQ[ints, #] && ! TrueQ[implied[Element[# /. Thread[stands -> calls], Reals]]] &];
+      If[open2 =!= {},
+        result = test[{}, open2];
+        If[Last[result] =!= None,
+          Return[If[count == 0, answer["COUNTEREXAMPLE", shown[Last[result]]],
+            conditional[Last[result], {And @@ (Element[#, Reals] & /@ open2)}]], Module]];
+        count += First[result]];
       (* Where Solve may have left solutions out, agreement shows nothing. *)
-      If[complete && count + turnedCount > 0,
-        answer["NUMERIC_OK", <|"points" -> count + turnedCount, "only" -> If[turnable =!= {} && turnedCount == 0, "positive", ""]|>],
+      If[complete && count > 0,
+        answer["NUMERIC_OK", <|"points" -> count, "only" -> If[signable =!= {} && ! negatives, "positive", ""]|>],
         answer["INCONCLUSIVE"]]];
+    (* For a step solved for a name that fails for some signs: the same search, with the name as one of the quantities, so that a
+       condition is named only where it is seen to work. None where there is none. *)
+    bySigns[] := Module[{kept = {lhs, numL, zero, decided}, out},
+      lhs = name; numL = name; zero = And @@ Thread[Flatten[{name - rhs}] == 0];
+      out = underEquations[];
+      {lhs, numL, zero, decided} = kept;
+      If[out["tag"] === "CONDITIONAL",
+        answer["CONDITIONAL", KeyTake[out, {"at", "leftValue", "rightValue", "condition", "conditionTeX", "conditionProved"}]], None]];
     (* Holds only under a condition: the proof with it, and values without it at which the sides differ. *)
     qualified[missing_] := Module[{seen},
       conditionProof[lacking];
@@ -2378,13 +2429,16 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
       Return[answer["HOLDS_IF", <|"condition" -> text[holdsIf], "conditionTeX" -> tex[holdsIf]|>], Module]];
     (* 1. Positive values, unless an assumption makes a symbol negative. *)
     okPos = sample[{}, {}];
+    If[bad =!= None && premised && solving, With[{under = bySigns[]}, If[under =!= None, Return[under, Module]]]];
     If[bad =!= None, Return[answer["COUNTEREXAMPLE", Join[point[], diagnose[], evidence["Both sides at test values where they differ"]]], Module]];
     (* 2. Both signs, for symbols stated to be real: a mismatch there breaks what the step claims. *)
     If[signed =!= {}, okSigned = sample[signed, {}]];
+    If[bad =!= None && premised && solving, With[{under = bySigns[]}, If[under =!= None, Return[under, Module]]]];
     If[bad =!= None, Return[answer["COUNTEREXAMPLE",
       Join[point[], diagnose[], evidence["Both sides at test values where they differ"], If[okPos == 0, <||>, under[{And @@ (# >= 0 & /@ bad[[2]]), And @@ (# > 0 & /@ bad[[2]])}]]]], Module]];
     (* 3. Negative, then complex values for symbols with no domain stated: a mismatch means that an assumption is missing. *)
     If[open =!= {}, okReal = sample[Join[open, signed], {}]];
+    If[bad =!= None && premised && solving, With[{under = bySigns[]}, If[under =!= None, Return[under, Module]]]];
     If[bad =!= None, Return[If[okPos + okSigned == 0, answer["COUNTEREXAMPLE", Join[point[], evidence["Both sides at test values where they differ"]]],
       With[{blamed = Replace[Select[bad[[2]], MemberQ[open, #] &], {} -> bad[[2]]]},
         answer["CONDITIONAL", qualified[under[{And @@ (# >= 0 & /@ blamed), And @@ (# > 0 & /@ blamed)}]]]]], Module]];
