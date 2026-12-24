@@ -39,25 +39,20 @@ Recorded answers for 21 equations from papers, checked again without a model. A 
 
 | | Wolfram | SymPy |
 |---|---|---|
-| True steps that passed, of 48 | 34 | 32 |
-| Conditional | 4 | 3 |
-| Could Not Check | 10 | 13 |
+| True steps that passed, of 48 | 39 | 33 |
+| Conditional | 6 | 3 |
+| Could Not Check | 3 | 12 |
 | True steps called wrong | 0 | 0 |
-| False steps called wrong, of 47 | 26 | 21 |
+| False steps called wrong, of 47 | 37 | 23 |
 | False steps that passed | 0 | 0 |
 
 - [x] **C1. SymPy called a true step wrong.** It expands an anticommutator of fermion operators with complex coefficients. Fixed, and tested in a true and a false version.
 - [x] **C2. SymPy left 32 of 48 true steps open.** It now passes 32, leaves 13 open and 3 Conditional, and passes no false step. The checker was improved on these same equations, so other papers may do worse.
-- [ ] **C3. Kinds of step that both engines leave open.** From 77 statements written by hand, each in a true and a false version: series with a remainder and big O, derivatives by a matrix, least-squares gradients, eigenvalue equations, solutions of an ODE, total expectation, variance of a sample mean, maximum and argmax, and the discounted return.
-  *Done when:* each kind is either checked, or left open with a finding that says it is not supported.
-- [ ] **C4. Kinds that only SymPy leaves open.** From the same statements: Pauli matrices and rotations, expectation in a state, rank-one updates, norms, principal values, consequences of an ODE, softmax and sigmoid derivatives, Bayes' rule, Jensen's inequality, named distributions, and the KL divergence of Gaussians.
-  *Done when:* as for C3.
-- [ ] **C5. Wolfram leaves 10 of 48 true steps open.** They need the moments of Haar-random unitaries, exponentials of differential operators, matrix series with vector inequalities, and conditional probabilities over an index.
-  *Done when:* at least half of them pass.
-- [ ] **C6. False steps are often left open.** Nothing false passed, but 21 of 47 on Wolfram and 26 of 47 on SymPy were not called wrong. The reader then learns only that Quod is not sure.
-  *Done when:* Wolfram calls at least 35 of 47 wrong.
-- [ ] **C7. Some checks are slow.** One equation takes about 40 s on Wolfram, and one takes 61 s on SymPy.
-  *Done when:* no recorded equation takes more than 30 s.
+- [x] **C3. Kinds of step that both engines left open.** Series with a remainder and big O, derivatives by a matrix, least-squares gradients, eigenvalue equations, solutions of an ODE, total expectation, variance of a sample mean, maximum and argmax, and the discounted return. Both engines now check all of them, many of them in concrete examples that meet the assumptions, and then the finding says that nothing was proved. A gradient that is off by a transpose is left open, since the layout is a convention. The variance of a sample mean is Conditional until the context says that the sample is independent and alike. What stays open for want of a method says that it is not supported.
+- [x] **C4. Kinds that only SymPy left open.** Pauli matrices and rotations, expectation in a state, rank-one updates, norms, principal values, consequences of an ODE, softmax and sigmoid derivatives, Bayes' rule, Jensen's inequality, named distributions, and the KL divergence of Gaussians. SymPy now checks all of them. Of named distributions it knows the normal, exponential, uniform, Poisson and Bernoulli ones, and principal values only without letters in them.
+- [x] **C5. Wolfram left 10 of 48 true steps open.** Five of them now pass: a moment of Haar-random unitaries, worked out exactly for a few sizes, and four steps on matrix series. Two more are Conditional. Still open are an exponential of a differential operator, and two conditional probabilities that can not pass as they are printed, since the conditioning is not written.
+- [x] **C6. False steps were often left open.** Wolfram now calls 37 of 47 wrong, and SymPy 23. Part of this is a new rule: a step whose sides differ by one constant factor is wrong, even with unnamed functions in it. Most of the 47 were made false by a constant factor, so errors of other kinds are caught less often than this figure says.
+- [x] **C7. Some checks were slow.** The slowest recorded equation takes 20 s on Wolfram (40 s before) and 14 s on SymPy (61 s before).
 
 ## Reading the page
 

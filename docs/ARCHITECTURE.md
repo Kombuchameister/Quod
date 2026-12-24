@@ -25,7 +25,7 @@ Plots take the same way through `Plot.swift`. **Check Again** starts at step 5 a
 |---|---|---|
 | Started by | `WolframRunner.swift` | `SymPyRunner.swift` |
 | Worker process | `worker.wl` | `sympy_worker.py` |
-| Checks | `check.wl` | `sympy_check.py`, with expressions translated by `wl_to_sympy.py` |
+| Checks | `check.wl` | `sympy_check.py`, with concrete examples from `sympy_examples.py` and expressions translated by `wl_to_sympy.py` |
 | Plots | `plot.wl` | `sympy_plot.py` |
 | Sandbox | `sandbox.sb` | `sandbox_sympy.sb` |
 
