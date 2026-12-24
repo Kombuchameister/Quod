@@ -28,6 +28,8 @@ The floating result panel displays:
 
 You can also check an equation from your clipboard, from the menu bar menu.
 
+Without a mouse, place the selection with the arrow keys, size it with `⇧` and the arrow keys (add `⌥` for small steps), and press Return. With VoiceOver on, Quod says how a check came out and reads formulas in words. Checking from the clipboard needs no selection at all.
+
 ### What a green badge means
 
 The algebra engine verifies the expressions shown in the panel. Because the AI is responsible for reading the page and turning notation into code, it can still misread a symbol or miss a local convention. Always compare the translated expressions against the paper. If the reading is wrong, fix it inline and run **Check Again**.
@@ -78,11 +80,12 @@ cd Quod
 open dist/Quod.app
 ```
 
-Then open Quod's settings from the menu bar:
+On the first launch, a guide leads through these steps and ends with a sample check. Everything in it is also in Settings, and **Setup Guide…** in the menu bar menu opens it again.
 
 1. Grant **Screen Recording** (to capture your selection) and **Accessibility** (to identify which paper is open in the active window).
 2. Under **Model**, choose Codex, or choose Claude or Gemini, paste your API key, and press Return.
 3. Under **Math Engine**, check that your Wolfram kernel is listed, or choose **Set Up SymPy…**.
+4. Open the sample page, press `⌃⌥Q` and drag over its first equation.
 
 To update, quit Quod, then run this in the `Quod` folder:
 

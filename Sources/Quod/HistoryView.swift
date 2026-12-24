@@ -205,8 +205,11 @@ private struct HistoryRow: View {
             Divider()
             Button("Delete", role: .destructive, action: onDelete)
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(entry.title), \(entry.sourceDescription), \(timestamp)")
         .accessibilityAddTraits(.isButton)
+        .accessibilityAction(.default, onOpen)
+        .accessibilityAction(named: "Delete", onDelete)
     }
 
     private var previewBox: some View {

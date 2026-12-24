@@ -466,6 +466,7 @@ struct InteractivePlotView: View {
                         }
                         .buttonStyle(.borderless)
                         .controlSize(.mini)
+                        .accessibilityLabel("Previous zoom")
                         .help("Previous zoom")
                     }
                     Button {
@@ -475,6 +476,7 @@ struct InteractivePlotView: View {
                     }
                     .buttonStyle(.borderless)
                     .controlSize(.mini)
+                    .accessibilityLabel("Reset zoom")
                     .help("Reset zoom")
                     if isZoomed, !data.isParametric, let onApplyRange {
                         Button("Resample") {
@@ -765,6 +767,7 @@ struct InteractivePlotView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityValue(isHidden ? "Hidden" : "Shown")
                     .help(data.series.count > 1 ? "Click to toggle · Option-click to isolate" : "Click to toggle curve")
                     .contextMenu {
                         Button("Show Only This") {

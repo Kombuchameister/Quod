@@ -78,6 +78,13 @@ enum Subprocess {
             + others.filter { files.fileExists(atPath: $0) }
     }
 
+    /// What the engines run in. Without it nothing is run, since what the model wrote must not reach this Mac's files or the network.
+    static let sandbox = "/usr/bin/sandbox-exec"
+    static func sandboxProblem(_ path: String = sandbox) -> String? {
+        FileManager.default.isExecutableFile(atPath: path) ? nil
+            : "This version of macOS no longer has the tool that keeps the math engines away from your files, so Quod runs none. Look for a newer version of Quod."
+    }
+
     static func find(_ tool: String) -> String? {
         toolFolders.map { $0 + "/" + tool }.first { FileManager.default.isExecutableFile(atPath: $0) }
     }

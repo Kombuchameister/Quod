@@ -324,10 +324,12 @@ private struct PlotReportView: View {
                         let isPositive = report.plan.logX && variable.id == report.plan.variables.first?.id
                         Button("−") { zoom(variable: variable, factor: 2.0, positiveOnly: isPositive) }
                             .controlSize(.mini)
+                            .accessibilityLabel("Zoom out")
                             .help("Zoom out (×2)")
                             .disabled(model.isWorking)
                         Button("+") { zoom(variable: variable, factor: 0.5, positiveOnly: isPositive) }
                             .controlSize(.mini)
+                            .accessibilityLabel("Zoom in")
                             .help("Zoom in (×0.5)")
                             .disabled(model.isWorking)
                     }
@@ -354,7 +356,7 @@ private struct PlotReportView: View {
                         HStack(spacing: 8) {
                             FormulaView(tex: parameter.latex, size: 14).frame(width: 56, alignment: .leading)
                             Text("=").foregroundStyle(.secondary)
-                            field("Value", parameter.value) { value, plan in
+                            field(Speech.name("Value of", parameter.latex), parameter.value) { value, plan in
                                 if let at = plan.parameters.firstIndex(where: { $0.id == parameter.id }) {
                                     (plan.parameters[at].value, plan.parameters[at].grounding) = (value, .user)
                                 }
@@ -377,6 +379,7 @@ private struct PlotReportView: View {
                                 .toggleStyle(.checkbox)
                                 .font(.caption2)
                                 .controlSize(.mini)
+                                .accessibilityLabel(Speech.name("Logarithmic slider for", parameter.latex))
                                 .help("Logarithmic slider scale")
                             }
                             Spacer(minLength: 0)
@@ -410,6 +413,8 @@ private struct PlotReportView: View {
                                 )
                                 .controlSize(.small)
                                 .disabled(model.isWorking)
+                                .accessibilityLabel(Speech.name("Value of", parameter.latex))
+                                .accessibilityValue(parameter.value)
                                 .padding(.leading, 64)
                             } else {
                                 let bounds = sliderBounds[parameter.id] ?? Self.initialBounds(for: numeric)
@@ -434,6 +439,8 @@ private struct PlotReportView: View {
                                 )
                                 .controlSize(.small)
                                 .disabled(model.isWorking)
+                                .accessibilityLabel(Speech.name("Value of", parameter.latex))
+                                .accessibilityValue(parameter.value)
                                 .padding(.leading, 64)
                             }
                         }
@@ -582,16 +589,19 @@ private struct PlotContextRow: View {
             if !item.grounding.isGrounded {
                 Button("Confirm") { model.confirmContext(item.id) }
                     .controlSize(.mini)
+                    .accessibilityLabel(Speech.name("Confirm", item.latex))
                     .help("Mark this assumption as confirmed by you and remember it for this paper")
             }
             Button { isOpen.toggle() } label: { Image(systemName: "pencil") }
                 .buttonStyle(.borderless)
-                .accessibilityLabel("Edit")
+                .accessibilityLabel(Speech.name("Edit", item.latex))
+                .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
                 .help("Edit what Wolfram is given")
         }
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Toggle("Use this", isOn: Binding(get: { item.isEnabled }, set: { on in change { $0.isEnabled = on } }))
                 .labelsHidden()
+                .accessibilityLabel(Speech.name("Use", item.latex))
                 .toggleStyle(.checkbox)
             VStack(alignment: .leading, spacing: 4) {
                 ViewThatFits(in: .horizontal) {

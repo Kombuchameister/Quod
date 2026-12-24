@@ -15,6 +15,7 @@ let package = Package(
             .copy("Resources/sympy_check.py"),
             .copy("Resources/sympy_plot.py"),
             .copy("Resources/sympy_worker.py"),
+            .copy("Resources/sympy-requirements.txt"),
         ]),
         .executableTarget(name: "Quod", dependencies: ["QuodCore"]),
         .executableTarget(name: "quodcheck", dependencies: ["QuodCore"]),

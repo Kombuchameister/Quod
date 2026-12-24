@@ -303,7 +303,7 @@ final class RoadmapFeaturesTests: XCTestCase {
 
 final class RoadmapKernelTests: XCTestCase {
     func testWarmWorkerReusesProcessIsolatesContextAndBlocksImport() async throws {
-        let kernel = try XCTUnwrap(WolframRunner.kernels.first, "No Wolfram kernel")
+        let kernel = try wolframKernel()
         let pool = WarmWolframPool(idleTimeout: 10)
         defer { Task { await pool.shutdown() } }
 
@@ -329,7 +329,7 @@ final class RoadmapKernelTests: XCTestCase {
     }
 
     func testWarmWorkerShutsDownAfterIdleTimeout() async throws {
-        let kernel = try XCTUnwrap(WolframRunner.kernels.first, "No Wolfram kernel")
+        let kernel = try wolframKernel()
         let pool = WarmWolframPool(idleTimeout: 1.5)
         let answer = try await pool.run(code: "\"hi\"", on: kernel, timeLimit: 30)
         XCTAssertEqual(answer.text, "hi")
@@ -441,7 +441,7 @@ final class ShownScriptKernelTests: XCTestCase {
     /// A definition has to go into a derivative or an integral before it is taken. A script that puts it in afterwards answers
     /// differently from the check, so the window shows the script that ran.
     func testScriptThatWasRunGivesTheSameVerdictAgain() async throws {
-        _ = try XCTUnwrap(WolframRunner.kernels.first, "No Wolfram kernel")
+        _ = try wolframKernel()
         let paper = Grounding.paper(page: 1)
         let context = [
             ContextItem(id: "w", kind: .definition, latex: "", symbol: #"\[Omega]"#, wolfram: "Sqrt[g k]", grounding: paper),
@@ -483,7 +483,7 @@ final class FarPointTests: XCTestCase {
     }
 
     func testWolframFindsAFailureFarFromZero() async throws {
-        _ = try XCTUnwrap(WolframRunner.kernels.first, "No Wolfram kernel")
+        _ = try wolframKernel()
         assert(try await Checker.run(steps: steps, context: context, missing: [], with: WolframRunner()).results)
     }
 
@@ -514,7 +514,7 @@ final class LevelAndRefusalTests: XCTestCase {
 
 final class BusyKernelTests: XCTestCase {
     func testAQuickJobDoesNotWaitForALongOne() async throws {
-        _ = try XCTUnwrap(WolframRunner.kernels.first, "No Wolfram kernel")
+        _ = try wolframKernel()
         let runner = WolframRunner()
         _ = try await runner.run("\"warm\"")
         let slow = Task { () -> Date in

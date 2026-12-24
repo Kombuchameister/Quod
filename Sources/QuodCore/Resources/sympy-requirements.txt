@@ -1,0 +1,9 @@
+# The versions Quod's tests have passed with, so that a later release of one of them does not break new setups. NumPy and Matplotlib
+# have none that runs on both old and new Pythons. A Python newer than all of these gets the newest.
+sympy==1.14.0
+numpy==2.0.2; python_version < '3.11'
+numpy==2.4.6; python_version >= '3.11' and python_version < '3.15'
+numpy; python_version >= '3.15'
+matplotlib==3.9.4; python_version < '3.11'
+matplotlib==3.11.2; python_version >= '3.11' and python_version < '3.15'
+matplotlib; python_version >= '3.15'

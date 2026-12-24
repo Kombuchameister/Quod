@@ -52,6 +52,9 @@ final class SetupTests: XCTestCase {
 
     /// Under a name of their own in the keychain, so that no real key is touched.
     func testAKeyIsSavedReplacedAndRemoved() throws {
+        // Without a default keychain, macOS would open a window and wait for an answer.
+        var keychain: SecKeychain?
+        try XCTSkipIf(SecKeychainCopyDefault(&keychain) != errSecSuccess, "No default keychain")
         let service = "quod.tests.\(UUID().uuidString)"
         defer { try? Keys.save("", for: .gemini, service: service) }
         XCTAssertNil(Keys.read(.gemini, service: service))

@@ -43,8 +43,17 @@ public enum MathBackendPreference: String, Sendable, CaseIterable, Identifiable,
 extension MathBackendPreference {
     static let noEngine = "No math engine is set up, so nothing was sent to the model. Set up SymPy in Settings → Math Engine, or install Wolfram."
 
+    /// The engine that a check would use now, or nil when none can run.
+    public static func readyEngine(_ preference: MathBackendPreference = .current) async -> ActiveMathBackend? {
+        guard Subprocess.sandboxProblem() == nil else { return nil }
+        if preference != .sympy, await WolframRunner.unusable() == nil { return .wolfram }
+        if preference != .wolfram, await SymPyRunner.resolvePython() != nil { return .sympy }
+        return nil
+    }
+
     /// Throws unless the chosen engine can run here.
     static func requireEngine(_ preference: MathBackendPreference, forPlot: Bool) async throws {
+        if let problem = Subprocess.sandboxProblem() { throw QuodError(problem + " Nothing was sent to the model.") }
         try await requireEngine(preference, forPlot: forPlot, wolfram: { await WolframRunner.unusable() },
                                 sympy: { await SymPyRunner.resolvePython(requirePlot: forPlot) != nil })
     }

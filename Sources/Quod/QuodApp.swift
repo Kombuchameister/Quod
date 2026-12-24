@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuodCore
 import SwiftUI
 
@@ -13,6 +14,9 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settings: NSWindow?
     private var historyWindow: NSWindow?
     private var glossaryWindow: NSWindow?
+    private var welcomeWindow: NSWindow?
+    private let welcome = WelcomeModel()
+    private var watching: Set<AnyCancellable> = []
     private var pinnedPanels: [ResultPanel] = []
     private lazy var panel = ResultPanel(title: "Quod", kind: .check, content: ResultView(model: model, onOpenSettings: { [weak self] in self?.showSettings() }),
                                          toolbar: CheckToolbar(model: model, onPin: { [weak self] in self?.pinCurrentCheck() }))
@@ -56,12 +60,41 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         HotKey.shared.action = { [weak self] in self?.select(for: $0) }
         var registered = true
         for command in Shortcut.Command.allCases where !HotKey.shared.register(.current(command), for: command) { registered = false }
-        if !registered || !Permissions.screen || !Permissions.accessibility { return showSettings() }
-        // Without a model or a math engine no check can run, and Settings is where both are set up.
+        watchForResults()
+        let allowed = registered && Permissions.screen && Permissions.accessibility
+        // The guide leads through what is missing the first time. Later, Settings opens for it.
+        if WelcomeModel.isFinished, !allowed { return showSettings() }
+        if history.entries.isEmpty, !WelcomeModel.isFinished { return showWelcome() }
         Task {
-            if await ModelProvider.current.problem() != nil { return showSettings() }
-            if WolframRunner.kernels.isEmpty, await SymPyRunner.resolvePython() == nil { showSettings() }
+            // Without a model or a math engine no check can run.
+            let ready = await ModelProvider.current.problem() == nil
+            let canRun = await MathBackendPreference.readyEngine() != nil
+            if allowed, ready, canRun { WelcomeModel.isFinished = true } else if WelcomeModel.isFinished { showSettings() } else { showWelcome() }
         }
+    }
+
+    /// Tells VoiceOver how a check or plot came out, and the guide that there was one.
+    private func watchForResults() {
+        // The phase is published before it is set, so what goes with it is read one turn later.
+        model.$phase.receive(on: DispatchQueue.main).sink { [weak self] phase in
+            guard let self else { return }
+            switch phase {
+            case .done:
+                guard let report = model.report else { return }
+                welcome.checkFinished()
+                Speech.announce(Speech.summary(of: report), in: panel)
+            case .failed(let reason): Speech.announce("Could Not Check. \(reason)", in: panel)
+            case .idle, .working: break
+            }
+        }.store(in: &watching)
+        plot.$phase.receive(on: DispatchQueue.main).sink { [weak self] phase in
+            guard let self else { return }
+            switch phase {
+            case .done: if let report = plot.report { Speech.announce("The plot is ready. \(report.plan.kind.title)", in: plotPanel) }
+            case .failed(let reason): Speech.announce("Could Not Plot. \(reason)", in: plotPanel)
+            case .idle, .working: break
+            }
+        }.store(in: &watching)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool { showSettings(); return false }
@@ -97,6 +130,7 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         backendMenuItem.submenu = makeBackendMenu()
         menu.addItem(backendMenuItem)
         add("Settings…", #selector(showSettings), to: menu, key: ",")
+        add("Setup Guide…", #selector(showWelcome), to: menu)
         add("About Quod", #selector(showAbout), to: menu)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Quod", action: #selector(NSApplication.terminate), keyEquivalent: "q"))
@@ -175,13 +209,14 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard SendingNotice.accepted() else { return }
         Task {
             guard let picked = await overlay.select(initialMode: command) else { return }
+            let takesKeys = overlay.usedKeys || Speech.isOn
             switch picked.mode {
             case .check:
                 model.check(picked.rect)
-                panel.show(beside: picked.rect)
+                panel.show(beside: picked.rect, takingKeys: takesKeys)
             case .plot:
                 plot.plot(picked.rect)
-                plotPanel.show(beside: picked.rect)
+                plotPanel.show(beside: picked.rect, takingKeys: takesKeys)
             }
         }
     }
@@ -369,6 +404,24 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         glossaryWindow?.makeKeyAndOrderFront(nil)
     }
 
+    @objc private func showWelcome() {
+        if welcomeWindow == nil {
+            let view = WelcomeView(model: welcome, onOpenSettings: { [weak self] in self?.showSettings() }, onClose: { [weak self] in
+                WelcomeModel.isFinished = true
+                self?.welcomeWindow?.close()
+            })
+            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+            window.title = "Quod Setup"
+            window.styleMask = [.titled, .closable]
+            window.isReleasedWhenClosed = false
+            window.setContentSize(CGSize(width: 520, height: 560))
+            window.center()
+            welcomeWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        welcomeWindow?.makeKeyAndOrderFront(nil)
+    }
+
     @objc private func showAbout() {
         NSApp.activate(ignoringOtherApps: true)
         NSApp.orderFrontStandardAboutPanel(options: [.credits: Self.credits])
@@ -498,16 +551,18 @@ final class ResultPanel: NSPanel, NSWindowDelegate {
             center()
             hasBeenPlaced = true
         }
-        orderFrontRegardless()
+        // It was asked for from the menu, so it may take the keyboard, which the other ways of showing it do not.
+        makeKeyAndOrderFront(nil)
     }
 
     /// Shows next to the selection, which counts from the main display's top left, and doesn't cover it where there is room.
-    func show(beside rect: CGRect) {
+    func show(beside rect: CGRect, takingKeys: Bool = false) {
         let spot = SelectionOverlay.fromTopLeft(rect)
         let screen = NSScreen.screens.first { $0.frame.contains(CGPoint(x: spot.midX, y: spot.midY)) } ?? NSScreen.screens[0]
         setFrameOrigin(Self.origin(size: frame.size, beside: spot, in: screen.visibleFrame))
         hasBeenPlaced = true
         orderFrontRegardless()
+        if takingKeys { makeKey() }
     }
 
     nonisolated static func origin(size: CGSize, beside spot: CGRect, in area: CGRect) -> CGPoint {

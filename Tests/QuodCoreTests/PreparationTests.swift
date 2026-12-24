@@ -114,7 +114,7 @@ final class PreparationSymPyTests: XCTestCase {
 
 final class PreparationKernelTests: XCTestCase {
     func testAPreparedKernelIsWaitedForAndStopsWhenNothingComes() async throws {
-        let kernel = try XCTUnwrap(WolframRunner.kernels.first, "No Wolfram kernel")
+        let kernel = try wolframKernel()
         let pool = WarmWolframPool(idleTimeout: 1.5)
         let code = try Plotter.rendering(Engine.samplePlot)
         let preparing = Task { await pool.prepare("plot", code: code, on: kernel) }

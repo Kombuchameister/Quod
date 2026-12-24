@@ -204,7 +204,7 @@ final class QuodCoreTests: XCTestCase {
 /// These start a Wolfram kernel, and are left out where there is none.
 final class KernelTests: XCTestCase {
     func testAKernelThatWorksSaysWhichVersionItIs() async throws {
-        let kernel = try XCTUnwrap(WolframRunner.kernels.first, "No Wolfram kernel")
+        let kernel = try wolframKernel()
         let (version, problem) = await WolframRunner.test(kernel)
         XCTAssertEqual(version?.first?.isNumber, true, problem)
     }

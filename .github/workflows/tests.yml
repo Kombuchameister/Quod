@@ -1,0 +1,40 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+# A newer push to the same branch replaces the run of the one before.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Wolfram needs a license, so its tests are left out here.
+  sympy:
+    name: SymPy on Python ${{ matrix.python }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.9"   # the one in Apple's command line tools
+            os: macos-15
+          - python: "3.13"
+            os: macos-26
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        if: matrix.python != '3.9'
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Set up SymPy where Quod looks for it
+        run: Scripts/setup_test_python.sh "${{ matrix.python }}"
+      - name: Build
+        run: swift build --build-tests
+      - name: Test
+        run: swift test --skip-build

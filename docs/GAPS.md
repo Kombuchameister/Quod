@@ -14,10 +14,10 @@ What is missing or weak in Quod, and what has to be done about it before each st
 
 | Area | Public repository | Next | Later |
 |---|---|---|---|
-| Setup | | S7 | |
+| Setup | | | |
 | Checking | | C3, C4 | C5, C6, C7 |
 | Reading | | P1, P2, P3, P4, P5 | |
-| Distribution | D1 | D6 | D8 |
+| Distribution | D1 | D6 | |
 | App | | A4 | A5 |
 | Documentation | | T2 | |
 
@@ -29,8 +29,7 @@ Quod is meant to be built from source. A signed download and tests on other Macs
 - [x] **S3. Codex counted as ready when it was installed but not signed in.** Settings now asks Codex itself and says how to sign in, and so does a check that fails for this reason.
 - [x] **S4. Codex was found only in a few folders.** It is now also found in those of nvm, fnm, Volta, Bun, pnpm, asdf, mise and a personal npm folder.
 - [x] **S6. SymPy, NumPy and Matplotlib were installed in whatever version was newest.** Setup now installs fixed versions. They load on Python 3.9, 3.10, 3.12, 3.13 and 3.14. A Python newer than 3.14 still gets the newest.
-- [ ] **S7. There is no guided first launch.** Settings now opens whenever a permission, a model or a math engine is missing, but nothing walks through the steps in order.
-  *Done when:* a first launch leads from permissions to model to math engine, and ends with a sample check.
+- [x] **S7. There was no guided first launch.** A setup guide now leads from permissions to model to math engine and ends with a sample check, on a page with one equation that holds and one that does not. Both engines give the promised results. The sample check itself needs a model request, so that last step is part of A4.
 - [x] **S8. An API key that could not be saved was dropped silently.** Settings now shows the keychain's error, and the earlier key is kept.
 
 ## Checking
@@ -81,11 +80,10 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
   *Done when:* the repository is public, a clone without an account builds, and private vulnerability reporting is switched on in its settings, since `SECURITY.md` relies on it.
 - [x] **D3. The app's identifier was a placeholder.** It is now `io.github.kombuchameister.quod`.
 - [x] **D4. It was not said that Quod is for Apple silicon.** The README now says so, and that Intel Macs are not tested.
-- [ ] **D6. Tests run only by hand.** There is no continuous integration, and the full suite takes over ten minutes in one go.
-  *Done when:* the tests that need no Wolfram run on every push, SymPy on Python 3.9 and 3.13 included.
+- [ ] **D6. Tests run only by hand.** `.github/workflows/tests.yml` now runs them on every push, with SymPy on Python 3.9 and 3.13. A rehearsal on this Mac, without Wolfram and on Python 3.9, passed: 208 tests passed, and the 119 that need Wolfram were skipped. The one that needs a keychain was run separately.
+  *Done when:* it has passed on GitHub.
 - [x] **D7. There was no way to learn of a new version.** The README now says how to update and how to follow releases on GitHub.
-- [ ] **D8. The engines' sandbox uses `sandbox-exec`,** which Apple has marked as deprecated. If a macOS version drops it, no check runs.
-  *Done when:* there is a plan for replacing it.
+- [x] **D8. The engines' sandbox uses `sandbox-exec`,** which Apple has marked as deprecated. There is now a [tested plan](ARCHITECTURE.md#if-macos-drops-sandbox-exec) for replacing it. If the tool is missing, Quod says so and runs nothing.
 - [x] **D9. Every commit shows the author's email address.** Decided: it stays, and the history is not rewritten.
 
 ## App
@@ -93,10 +91,10 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 - [x] **A1. There was no app icon.** Fixed: `Scripts/make_icon.swift` draws one, a Q whose tail is the square that ends a proof, and `build.sh` puts it in the bundle. The menu bar shows the same mark in one colour.
 - [x] **A2. Nothing in the app said what is sent before the first check.** It now says so once for each provider, names who receives it, and sends nothing if the answer is no.
 - [x] **A3. There was no About window.** The menu now has one, with the version, the license and where to report a problem.
-- [ ] **A4. The live app has not been tested as a whole since the latest changes to the checker.** The tests cover the code and parts of the windows. Not tested: a check and a plot by shortcut in Preview, Skim, Safari, Chrome and Zotero, two displays, and light and dark mode.
-  *Done when:* a written list of these has been gone through.
-- [ ] **A5. Use with VoiceOver and the keyboard alone is not tested.** Some controls have labels.
-  *Done when:* a check can be made, read and corrected with VoiceOver.
+- [ ] **A4. The live app has not been tested as a whole since the latest changes to the checker.** The list is in [LIVE_TESTS.md](LIVE_TESTS.md). Done so far: Quod finds and reads the sample page in Preview, Safari and Chrome. Open: Firefox, where the one try found no paper, Zotero, Skim, two displays, light mode, and everything that needs a model request.
+  *Done when:* the whole list has been gone through.
+- [ ] **A5. Use with VoiceOver has not been tried by ear.** The selection can now be made with the keyboard, results are announced, and a test checks that every control in the result window and the setup guide has a name.
+  *Done when:* a check has been made, read and corrected with VoiceOver on (step 8 of [LIVE_TESTS.md](LIVE_TESTS.md)).
 - [x] **A6. Messages had contractions.** Decided: Quod shows none. A test keeps them out. The instructions for the model still have some, since changing those would make every recording outdated.
 
 ## Documentation

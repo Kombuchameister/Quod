@@ -227,17 +227,8 @@ print(json.dumps(out))
         }
     }
 
-    /// The versions Quod's tests have passed with, so that a later release of one of them does not break new setups. NumPy and Matplotlib
-    /// have none that runs on both old and new Pythons. A Python newer than all of these gets the newest.
-    static let packages = [
-        "sympy==1.14.0",
-        "numpy==2.0.2; python_version < '3.11'",
-        "numpy==2.4.6; python_version >= '3.11' and python_version < '3.15'",
-        "numpy; python_version >= '3.15'",
-        "matplotlib==3.9.4; python_version < '3.11'",
-        "matplotlib==3.11.2; python_version >= '3.11' and python_version < '3.15'",
-        "matplotlib; python_version >= '3.15'",
-    ]
+    /// The versions that setup installs. The tests on GitHub install the same ones.
+    static let requirements = "sympy-requirements.txt"
 
     /// Creates or replaces the managed SymPy venv under `~/Library/Application Support/Quod/sympy-venv`.
     /// Prefers `uv` for fast installation; falls back to `python3 -m venv` + `pip`.
@@ -278,7 +269,7 @@ print(json.dumps(out))
                 }
 
                 progress("Installing SymPy, NumPy, and Matplotlib…")
-                let installArgs = ["pip", "install", "--python", managedPythonPath] + packages
+                let installArgs = ["pip", "install", "--python", managedPythonPath] + ["-r", try resource(requirements).path]
                 let installOut = try await Subprocess.run(uvPath, installArgs, environment: env, directory: parentDir, timeout: 300)
                 guard installOut.status == 0, !installOut.timedOut else {
                     let msg = String(decoding: installOut.err + installOut.out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -295,7 +286,7 @@ print(json.dumps(out))
                 progress("Installing SymPy, NumPy, and Matplotlib…")
                 let pipOut = try await Subprocess.run(
                     managedPythonPath,
-                    ["-m", "pip", "install", "--upgrade", "pip"] + packages,
+                    ["-m", "pip", "install", "--upgrade", "pip", "-r", try resource(requirements).path],
                     environment: env,
                     directory: parentDir,
                     timeout: 420
@@ -382,7 +373,7 @@ print(json.dumps(out))
         environment["MPLCONFIGDIR"] = mplConfig
         environment["XDG_CACHE_HOME"] = xdgCache
 
-        let output = try await Subprocess.run("/usr/bin/sandbox-exec", [
+        let output = try await Subprocess.run(Subprocess.sandbox, [
             "-f", sandbox.path,
             "-D", "HOME=" + NSHomeDirectory(),
             "-D", "HOST=" + worker.deletingLastPathComponent().path,
@@ -842,7 +833,7 @@ public actor WarmSymPyPool {
         }
 
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        process.executableURL = URL(fileURLWithPath: Subprocess.sandbox)
         process.arguments = [
             "-f", sandboxProfile.path,
             "-D", "HOME=" + NSHomeDirectory(),

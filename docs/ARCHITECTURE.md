@@ -33,6 +33,17 @@ These files are in `Sources/QuodCore/Resources`. The model always writes Wolfram
 
 A worker stays ready between checks and stops after a few minutes without work. It runs under `sandbox-exec`: no network, no writing to the home folder except for what Wolfram's license needs, and no reading of folders such as Documents, Mail and the keychains.
 
+### If macOS drops `sandbox-exec`
+
+Apple has marked the `sandbox-exec` command as deprecated. If it is missing, Quod says so, runs no engine and sends nothing to the model. It never runs an engine without a sandbox. These replacements were tried on macOS 27.3, in this order of preference:
+
+1. **The same profiles without the command.** A small helper calls `sandbox_init_with_parameters` in the system's sandbox library and then starts the engine. Python with SymPy ran this way, and the network, the home folder and the private folders stayed closed. The function is not documented either, so it may disappear together with the command. Wolfram has not been tried with it.
+2. **Apple's App Sandbox,** which is supported. A helper signed with the `com.apple.security.app-sandbox` entitlement starts the engine, which inherits the sandbox. An ad hoc signature is enough. SymPy ran this way with read access to its environment and to Python. It could list the names of the files in the keychain folder, which the present profile prevents. Wolfram did not start, because App Sandbox refuses the shared memory it asks for.
+
+So SymPy has a supported way forward. For Wolfram, only the first way is left, unless a later version starts in App Sandbox.
+
+## Python versions
+
 The Python scripts must run on Python 3.9, the version in Apple's command line tools. A test reads them with it. In practice this means no backslash and no repeated quote mark inside the braces of an f-string.
 
 ## What is stored
@@ -42,6 +53,7 @@ Everything is in `~/Library/Application Support/Quod`: the history (`History`), 
 ## Tests
 
 - `swift test` runs everything and asks no model. Tests for an engine that is not installed are skipped. The free Wolfram Engine allows two kernels at a time, so do not run several Wolfram test groups at once.
+- GitHub runs the tests on every push, without Wolfram, with SymPy on Python 3.9 and 3.13 (`.github/workflows/tests.yml`).
 - `Scripts/papers.py replay` checks recorded readings of real papers again, together with a false version of every step. The recordings are not in the repository.
 - `Scripts/papers.py record` and `Scripts/evaluate.py` ask a model and use your plan or API key.
 

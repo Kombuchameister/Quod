@@ -126,6 +126,7 @@ struct RefineBar: View {
             HStack(spacing: 6) {
                 TextField(placeholder, text: $text)
                     .textFieldStyle(.plain)
+                    .accessibilityLabel("Follow-up instruction")
                     .disabled(isDisabled)
                     .onSubmit { submit() }
                 Button(action: submit) {

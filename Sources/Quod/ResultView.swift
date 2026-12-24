@@ -271,8 +271,8 @@ private struct StepView: View {
         let step = result.step
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Image(systemName: result.verdict.symbol).foregroundStyle(result.verdict.color)
-                Text(result.verdict.title).fontWeight(.semibold)
+                Image(systemName: result.verdict.symbol).foregroundStyle(result.verdict.color).accessibilityHidden(true)
+                Text(result.verdict.title).fontWeight(.semibold).accessibilityLabel("Step \(step.id): \(result.verdict.title)").accessibilityAddTraits(.isHeader)
             }
             // With equations, what was done is the statement below; the model's words for it are left out.
             if !step.operation.isEmpty, step.equations.isEmpty {
@@ -379,12 +379,14 @@ private struct ContextRow: View {
             if !item.grounding.isGrounded {
                 Button("Confirm") { model.confirmContext(item.id) }
                     .controlSize(.mini)
+                    .accessibilityLabel(Speech.name("Confirm", item.latex))
                     .help("Mark this assumption as confirmed by you and remember it for this paper")
             }
-            Button { isOpen.toggle() } label: { Image(systemName: "pencil") }.buttonStyle(.borderless).accessibilityLabel("Edit").help("Edit what Wolfram is given")
+            Button { isOpen.toggle() } label: { Image(systemName: "pencil") }.buttonStyle(.borderless).accessibilityLabel(Speech.name("Edit", item.latex)).accessibilityValue(isOpen ? "Expanded" : "Collapsed").help("Edit what Wolfram is given")
         }
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Toggle("Use this", isOn: Binding(get: { item.isEnabled }, set: { on in change { $0.isEnabled = on } })).labelsHidden().toggleStyle(.checkbox)
+                .accessibilityLabel(Speech.name("Use", item.latex))
             VStack(alignment: .leading, spacing: 4) {
                 // A long one gets the whole width, with its marks above it.
                 ViewThatFits(in: .horizontal) {
@@ -448,6 +450,8 @@ struct GroundingBadge: View {
                 pill
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Found on page \(page)")
+            .accessibilityHint("Shows the page")
             .popover(isPresented: $showingPreview, arrowEdge: .bottom) {
                 PagePreviewPopover(paper: paper, page: page, quote: quote)
             }
