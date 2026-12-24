@@ -108,7 +108,7 @@ struct ResultView: View {
                 Button("Cancel") { model.cancel() }
             }
         case .failed:
-            StatusBanner(tint: Theme.red, title: "Couldn't Check", titleColor: Theme.red) {
+            StatusBanner(tint: Theme.red, title: "Could Not Check", titleColor: Theme.red) {
                 BannerSymbol(name: "exclamationmark.circle", color: Theme.red)
             } trailing: {
                 Button("Try Again") { model.again() }
@@ -170,7 +170,7 @@ struct CheckToolbar: View {
                 .accessibilityLabel("Copy")
                 Button { model.again() } label: { TitleBarIcon(name: "arrow.clockwise") }
                     .disabled(!model.canReadAgain || model.isWorking)
-                    .help(model.canReadAgain ? "Read Again: ask the model to read the selection again" : "The original selection isn't kept from earlier sessions")
+                    .help(model.canReadAgain ? "Read Again: ask the model to read the selection again" : "The original selection is not kept from earlier sessions")
                     .accessibilityLabel("Read Again")
                 if let onPin {
                     Button(action: onPin) { TitleBarIcon(name: "pin") }
@@ -232,7 +232,7 @@ private struct ReportView: View {
                         if !given.isEmpty || item != report.plan.missing.first { Divider() }
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Image(systemName: "questionmark.circle").foregroundStyle(Theme.amber).accessibilityLabel("Missing")
-                            MathText("$\(item.latex)$ isn't defined. \(item.why)")
+                            MathText("$\(item.latex)$ is not defined. \(item.why)")
                         }
                         .padding(.horizontal, 12).padding(.vertical, 9)
                     }

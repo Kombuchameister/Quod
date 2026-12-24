@@ -409,7 +409,7 @@ public enum Plotter {
     static func run(_ plan: PlotPlan, with runner: WolframRunner) async throws
         -> (image: Data, tex: [String], plotted: [String], notes: [String], seriesData: PlotSeriesData?, answer: WolframRunner.Answer) {
         let answer = try await runner.run(rendering(plan))
-        guard let drawn = try? JSONValue.parse(Data(answer.text.utf8)), drawn.objectValue != nil else { throw QuodError("Wolfram's picture couldn't be read.") }
+        guard let drawn = try? JSONValue.parse(Data(answer.text.utf8)), drawn.objectValue != nil else { throw QuodError("Wolfram's picture could not be read.") }
         if let problem = drawn["error"]?.stringValue { throw WolframRefusal(message: problem) }
         guard let encoded = drawn["png"]?.stringValue, let image = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters), !image.isEmpty else {
             throw WolframRefusal(message: "Wolfram drew no picture. \(answer.text.prefix(200))")
@@ -422,7 +422,7 @@ public enum Plotter {
     public static func exportPDF(_ plan: PlotPlan, with runner: WolframRunner = WolframRunner()) async throws -> Data {
         let answer = try await runner.run(core() + "\n\nquodRenderPDF[\(call(plan))]")
         guard let drawn = try? JSONValue.parse(Data(answer.text.utf8)), drawn.objectValue != nil else {
-            throw QuodError("Wolfram's PDF couldn't be read.")
+            throw QuodError("Wolfram's PDF could not be read.")
         }
         if let problem = drawn["error"]?.stringValue { throw WolframRefusal(message: problem) }
         guard let encoded = drawn["pdf"]?.stringValue,
@@ -465,7 +465,7 @@ public enum Plotter {
         -> (image: Data, tex: [String], plotted: [String], notes: [String], seriesData: PlotSeriesData?, standaloneScript: String, answer: SymPyRunner.Answer) {
         let answer = try await runner.run(request: sympyRequest(plan, mode: "plot"), requirePlot: true)
         guard let drawn = try? JSONValue.parse(Data(answer.text.utf8)), drawn.objectValue != nil else {
-            throw QuodError("SymPy's picture couldn't be read.")
+            throw QuodError("SymPy's picture could not be read.")
         }
         if let problem = drawn["error"]?.stringValue { throw WolframRefusal(message: problem) }
         guard let encoded = drawn["png"]?.stringValue,
@@ -482,7 +482,7 @@ public enum Plotter {
     public static func exportPDF(_ plan: PlotPlan, with runner: SymPyRunner) async throws -> Data {
         let answer = try await runner.run(request: sympyRequest(plan, mode: "plot_pdf"), requirePlot: true)
         guard let drawn = try? JSONValue.parse(Data(answer.text.utf8)), drawn.objectValue != nil else {
-            throw QuodError("SymPy's PDF couldn't be read.")
+            throw QuodError("SymPy's PDF could not be read.")
         }
         if let problem = drawn["error"]?.stringValue { throw WolframRefusal(message: problem) }
         guard let encoded = drawn["pdf"]?.stringValue,

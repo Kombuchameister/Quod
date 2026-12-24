@@ -226,7 +226,7 @@ final class PlotModel: ObservableObject {
     func attachPDF(_ url: URL) {
         guard let currentSelection = selection else { return }
         guard let paper = Paper(file: url) else {
-            redrawProblem = "That file couldn't be opened as a PDF."
+            redrawProblem = "That file could not be opened as a PDF."
             return
         }
         var updatedSelection = currentSelection

@@ -212,7 +212,7 @@ public struct Engine: Sendable {
                     return await chosen + "\n" + (await around ?? "")
                 }
             }
-            guard let png = Pictures.png(image) else { throw QuodError("The selection couldn't be read as a picture.") }
+            guard let png = Pictures.png(image) else { throw QuodError("The selection could not be read as a picture.") }
             shot = png
         } else if let clipboardText, !clipboardText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             chosenText = clipboardText
@@ -236,7 +236,7 @@ public struct Engine: Sendable {
                 question.document += "\n\nThe paper is long: only pages \(Self.ranges(sent)) are given here."
                 limits.append("The paper is long, so only pages \(Self.ranges(sent)) were read.")
             }
-            if page == nil { limits.append("The page of the selection wasn't found in the paper.") }
+            if page == nil { limits.append("The page of the selection was not found in the paper.") }
             if paper.hasPictures {
                 // All of a short paper; of a longer one its opening, where notation is set, and the pages around the selection.
                 let near = [1, 2] + (page.map { [$0 - 1, $0, $0 + 1] } ?? [])
@@ -490,7 +490,7 @@ public struct Engine: Sendable {
         guard let answer else { return "" }
         let used = "\(WolframRunner.name(answer.kernel)) \(answer.version.split(separator: " ").first ?? "")"
         guard let chosen = UserDefaults.standard.string(forKey: WolframRunner.kernelKey), !chosen.isEmpty, chosen != answer.kernel else { return used }
-        return "\(used), since \(WolframRunner.name(chosen)) didn't start"
+        return "\(used), since \(WolframRunner.name(chosen)) did not start"
     }
 
     static func sympyKernelName(_ answer: SymPyRunner.Answer?, fallback: Bool = false) -> String {

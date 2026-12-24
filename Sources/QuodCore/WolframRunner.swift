@@ -55,7 +55,7 @@ public struct WolframRunner: Sendable {
                     refusals.append("\(Self.name(kernel)): \(refusal.reason)")
                 }
             }
-            if attempt == attempts - 1 { throw QuodError("Wolfram didn't start. " + refusals.joined(separator: "\n")) }
+            if attempt == attempts - 1 { throw QuodError("Wolfram did not start. " + refusals.joined(separator: "\n")) }
         }
         throw CancellationError()
     }
@@ -114,7 +114,7 @@ public struct WolframRunner: Sendable {
         try files.createDirectory(at: made, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? files.removeItem(at: made) }
         // The sandbox goes by real paths, and the temporary folder is reached through a link.
-        guard let real = realpath(made.path, nil) else { throw QuodError("Couldn't make a folder for Wolfram.") }
+        guard let real = realpath(made.path, nil) else { throw QuodError("Could not make a folder for Wolfram.") }
         let work = String(cString: real)
         free(real)
         try JSONValue.object(["code": .string(code)]).data().write(to: URL(fileURLWithPath: work + "/req.json"))
@@ -136,7 +136,7 @@ public struct WolframRunner: Sendable {
             if said.contains("license") {
                 throw KernelRefused(reason: "its licence was refused. It may have expired, or too many kernels may be open.")
             }
-            throw KernelRefused(reason: said.isEmpty ? "it stopped without an answer, which usually means it isn't activated." : String(said.prefix(200)))
+            throw KernelRefused(reason: said.isEmpty ? "it stopped without an answer, which usually means it is not activated." : String(said.prefix(200)))
         }
         let answer = try JSONValue.parse(data)
         guard answer["ok"]?.boolValue == true, let text = answer["text"]?.stringValue else {
@@ -445,7 +445,7 @@ public actor WarmWolframPool {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: resPath)), !data.isEmpty else {
             let reason = worker.stderr.text
             shutdown()
-            throw WolframRunner.KernelRefused(reason: reason.isEmpty ? "it stopped without an answer, which usually means it isn't activated." : String(reason.prefix(200)))
+            throw WolframRunner.KernelRefused(reason: reason.isEmpty ? "it stopped without an answer, which usually means it is not activated." : String(reason.prefix(200)))
         }
 
         let answer = try JSONValue.parse(data)
@@ -471,7 +471,7 @@ public actor WarmWolframPool {
         try files.createDirectory(at: made, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard let real = realpath(made.path, nil) else {
             try? files.removeItem(at: made)
-            throw QuodError("Couldn't make a folder for Wolfram.")
+            throw QuodError("Could not make a folder for Wolfram.")
         }
         let work = String(cString: real)
         free(real)
@@ -559,7 +559,7 @@ public actor WarmWolframPool {
             if reason.contains("license") {
                 throw WolframRunner.KernelRefused(reason: "its licence was refused. It may have expired, or too many kernels may be open.")
             }
-            throw WolframRunner.KernelRefused(reason: reason.isEmpty ? "it stopped without an answer, which usually means it isn't activated." : String(reason.prefix(200)))
+            throw WolframRunner.KernelRefused(reason: reason.isEmpty ? "it stopped without an answer, which usually means it is not activated." : String(reason.prefix(200)))
         }
         return created
     }

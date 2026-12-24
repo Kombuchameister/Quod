@@ -52,7 +52,7 @@ final class SetupTests: XCTestCase {
 
     /// Under a name of their own in the keychain, so that no real key is touched.
     func testAKeyIsSavedReplacedAndRemoved() throws {
-        let service = "local.quod.tests.\(UUID().uuidString)"
+        let service = "quod.tests.\(UUID().uuidString)"
         defer { try? Keys.save("", for: .gemini, service: service) }
         XCTAssertNil(Keys.read(.gemini, service: service))
         XCTAssertNoThrow(try Keys.save("", for: .gemini, service: service), "There is nothing to remove")
@@ -87,5 +87,21 @@ final class SetupTests: XCTestCase {
         var links: [URL] = []
         QuodApp.credits.enumerateAttribute(.link, in: NSRange(location: 0, length: QuodApp.credits.length)) { value, _, _ in if let url = value as? URL { links.append(url) } }
         XCTAssertEqual(links.map(\.lastPathComponent), ["Quod", "issues", "LICENSE"])
+    }
+
+    /// What Quod shows says "could not", never "couldn't". Instructions for the model are left alone, as recordings depend on them.
+    func testShownTextHasNoContractions() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../../Sources").standardizedFileURL
+        let forTheModel = ["Write it so that it can be read", "Answer from what is given here", "You don't write plotting code", "An earlier answer couldn't be drawn", "The updated plot couldn't be drawn"]
+        var read = 0
+        for case let file as URL in try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+        where file.pathExtension == "swift" && file.lastPathComponent != "Planner.swift" {
+            read += 1
+            for (number, line) in try String(contentsOf: file, encoding: .utf8).components(separatedBy: "\n").enumerated()
+            where !line.trimmingCharacters(in: .whitespaces).hasPrefix("//") && !forTheModel.contains(where: line.contains) {
+                XCTAssertNil(line.range(of: #""[^"]*[a-z]n['’]t\b"#, options: [.regularExpression, .caseInsensitive]), "\(file.lastPathComponent):\(number + 1): \(line)")
+            }
+        }
+        XCTAssertGreaterThan(read, 30)
     }
 }

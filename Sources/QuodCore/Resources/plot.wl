@@ -29,14 +29,14 @@ quodPlot[defsIn_Hold, valuesIn_Hold, givenIn_Hold, kind_String, rangesIn_Hold, e
     named[e_] := e //. (atoms /. {(a_ -> b_) :> (b -> a), (Verbatim[RuleDelayed][Subscript[base_, __], fresh_[__]]) :> (fresh[l__] :> Subscript[base, l])});
 
     vars = Table[Extract[ranges, {i, 1}], {i, Length[ranges]}];
-    If[! AllTrue[vars, Head[#] === symHead &], fail["A variable to plot over isn't a plain name."]];
+    If[! AllTrue[vars, Head[#] === symHead &], fail["A variable to plot over is not a plain name."]];
     (* A variable is never also given a value. *)
     rules = DeleteCases[Join[List @@ defs, List @@ values], Verbatim[RuleDelayed][s_, _] /; MemberQ[vars, Unevaluated[s]]];
     substitute[h_] := Nest[# /. rules &, h, Length[rules]];
     If[rules =!= {} && AnyTrue[rules[[All, 1]], ! FreeQ[substitute[Hold @@ {#}], #] &], fail["The definitions refer to each other in a circle."]];
 
     bounds = Table[Quiet@N[ReleaseHold[substitute[Extract[ranges, {i}, Hold] /. Hold[{_, a_, b_}] :> Hold[{a, b}]]]], {i, Length[ranges]}];
-    If[! AllTrue[bounds, MatchQ[#, {a_Real, b_Real} /; a < b] &], fail["A range to plot over isn't two numbers in order, once the values are put in."]];
+    If[! AllTrue[bounds, MatchQ[#, {a_Real, b_Real} /; a < b] &], fail["A range to plot over is not two numbers in order, once the values are put in."]];
     logs = {TrueQ[logX] && MemberQ[{"line"}, kind], TrueQ[logY] && kind === "line"};
     If[logs[[1]] && bounds[[1, 1]] <= 0, fail["A logarithmic axis needs a range above zero."]];
     {lo, hi} = Transpose[bounds];
@@ -74,7 +74,7 @@ quodPlot[defsIn_Hold, valuesIn_Hold, givenIn_Hold, kind_String, rangesIn_Hold, e
         "surface" | "contour" | "density",
           exprs = Abs /@ exprs; names = Abs @@@ List /@ names;
           AppendTo[notes, "The quantity is complex, so its absolute value is drawn."],
-        _, fail["The quantity is complex, which this kind of plot can't show."]]];
+        _, fail["The quantity is complex, which this kind of plot cannot show."]]];
 
     (* Stated conditions that the chosen values don't meet. *)
     Do[With[{met = Quiet@ReleaseHold[substitute[Extract[given, {i}, Hold]]]},

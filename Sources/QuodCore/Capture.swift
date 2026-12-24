@@ -30,7 +30,7 @@ public enum Capture {
     public static func images(of rect: CGRect, window: WindowInfo?) async throws -> (selection: CGImage, window: CGImage?) {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.max(by: { area($0.frame.intersection(rect)) < area($1.frame.intersection(rect)) }) else {
-            throw QuodError("The screen of the selection wasn't found.")
+            throw QuodError("The screen of the selection was not found.")
         }
         let own = content.applications.filter { $0.processID == getpid() }
         let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])

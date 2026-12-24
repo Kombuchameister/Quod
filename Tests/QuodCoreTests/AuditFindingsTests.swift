@@ -123,7 +123,7 @@ final class AuditFindingsTests: XCTestCase {
         let proved = try answer(#"{"tag":"VERIFIED","evidence":[]}"#), tested = try answer(#"{"tag":"NUMERIC_OK","points":12,"only":"positive","evidence":[]}"#)
         let weaker = Checker.judge(step(1, "a", "b"), proved, without: tested, context: [], missing: [])
         XCTAssertEqual(weaker.verdict, .numeric)
-        XCTAssertEqual(weaker.finding, "Agrees at 12 test points, but wasn't proved. Only positive values could be evaluated.")
+        XCTAssertEqual(weaker.finding, "Agrees at 12 test points, but was not proved. Only positive values could be evaluated.")
         let stronger = Checker.judge(step(1, "a", "b"), tested, without: proved, context: [], missing: [])
         XCTAssertEqual(stronger.verdict, .verified)
         XCTAssertFalse(stronger.finding.contains("test point"), stronger.finding)

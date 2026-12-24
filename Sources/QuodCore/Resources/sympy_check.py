@@ -7250,8 +7250,9 @@ def _run_single_pass(
     for code in assums_code:
         try:
             read = wl.parse_wl(code) if isinstance(code, str) else code
-            # What is said of averages bears on the steps that have one, which are settled already.
-            about_averages = _ast_has_head(read, _AVERAGE_HEADS | _SAID_HEADS)
+            # What is said of averages bears on the steps that have one, which are settled already. A named distribution limits
+            # the values themselves, so it stays, and leaves a step open that fails at other values.
+            about_averages = _ast_has_head(read, _AVERAGE_HEADS | _SAID_HEADS) and not _ast_has_head(read, {"Distributed"})
             shown_instead[len(assum_asts)] = read if about_averages else None
             assum_asts.append(wl.Sym("True") if about_averages else read)
         except wl.WLParseError as exc:

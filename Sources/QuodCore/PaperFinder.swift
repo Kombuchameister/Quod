@@ -252,13 +252,13 @@ public actor PaperFinder {
         if let element, let paper = await readText(of: element, title: onWeb?.host() ?? windowTitle ?? window.app,
                                                   key: Self.memoryKey(address: address, app: window.app, windowTitle: windowTitle)) {
             let reason = triedWebPDF
-                ? "The PDF from \(onWeb?.host() ?? window.app) couldn't be fetched (it may require a sign-in). Only scraped text was read, without page images."
+                ? "The PDF from \(onWeb?.host() ?? window.app) could not be fetched (it may require a sign-in). Only scraped text was read, without page images."
                 : "Only text could be read from \(window.app), without page images — equations on other pages may be misread."
             return Found(paper: paper, status: .textOnly(reason: reason), sourceKey: sourceKey)
         }
 
         let reason = triedWebPDF
-            ? "The PDF from \(onWeb?.host() ?? window.app) couldn't be fetched (it may require a sign-in) and no text was available, so only the selection was read."
+            ? "The PDF from \(onWeb?.host() ?? window.app) could not be fetched (it may require a sign-in) and no text was available, so only the selection was read."
             : inZotero ? "The PDF shown was not found in Zotero's library, so only the selection was read."
             : "\(window.app) does not expose which document it shows, so only the selection was read."
         return Found(status: .selectionOnly(reason: reason), sourceKey: sourceKey)

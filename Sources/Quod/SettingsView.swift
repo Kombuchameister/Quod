@@ -106,7 +106,7 @@ struct SettingsView: View {
                 if isLoading {
                     HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Getting the models from \(provider.title)…").font(.callout).foregroundStyle(.secondary) }
                 } else if !listProblem.isEmpty {
-                    LabeledContent { Button("Try Again") { load() } } label: { Text("The model list couldn't be loaded. \(listProblem)").font(.callout).foregroundStyle(.secondary) }
+                    LabeledContent { Button("Try Again") { load() } } label: { Text("The model list could not be loaded. \(listProblem)").font(.callout).foregroundStyle(.secondary) }
                 }
             } header: { Text("Model") } footer: {
                 Text("For each check or plot, the model gets the selection, the paper's text and pictures of the pages around it. Math runs locally on this Mac.").font(.callout).foregroundStyle(.secondary)
@@ -422,7 +422,7 @@ struct SettingsView: View {
                 Image(nsImage: NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)).resizable().frame(width: 32, height: 32)
                     .onDrag { NSItemProvider(object: Bundle.main.bundleURL as NSURL) }
                     .accessibilityLabel("Quod")
-                Text("If Quod isn't in the list that opens, drag this icon into it, or press + there and choose Quod.").font(.callout).foregroundStyle(.secondary)
+                Text("If Quod is not in the list that opens, drag this icon into it, or press + there and choose Quod.").font(.callout).foregroundStyle(.secondary)
             }
         }
     }

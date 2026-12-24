@@ -4,7 +4,7 @@
 
 Quod is a macOS menu bar app for checking derivations and plotting formulas while you read. Drag over an equation in a PDF viewer, Zotero, or a browser tab. Quod reads the surrounding paper in the background, translates the step into computer algebra code, and runs it locally in Wolfram or SymPy. You get a verdict backed by deterministic, inspectable code rather than an LLM's say-so.
 
-> **Early version.** You build Quod from source, and it has only been set up on one Mac so far. Checks work best with Wolfram. SymPy support is experimental ([how they compare](#math-engines)). Open problems are listed in [docs/GAPS.md](docs/GAPS.md).
+> **Early version.** Checks work best with Wolfram. SymPy support is experimental ([how they compare](#math-engines)). Open problems are listed in [docs/GAPS.md](docs/GAPS.md).
 
 <!-- Demo GIF goes here -->
 
@@ -43,7 +43,7 @@ Quod's end-to-end accuracy has not yet been formally benchmarked on published pa
 | Only a Definition | Introduces notation without making a claim |
 | Conditional | Holds only under an extra condition not stated in the paper, which the panel names (routine conditions, such as a variable being real, are noted without flagging the step) |
 | Missing Context | Fails, and depends on a symbol or definition not found in the paper |
-| Couldn't Check | Neither proved nor tested; the panel explains why |
+| Could Not Check | Neither proved nor tested; the panel explains why |
 | Does Not Hold | Fails; the panel shows the counterexample or discrepancy |
 
 ## Quick plotting (`⌃⌥P`)
@@ -64,9 +64,10 @@ If Quod only finds part of the document, or none of it, the panel tells you. You
 
 ## Install
 
-There is no prebuilt release yet, so you build Quod from source. You need:
+You build Quod from source. You need:
 
-- macOS 14 or later, with the Xcode command line tools (`xcode-select --install`). Quod has only been tested on Apple silicon.
+- A Mac with Apple silicon and macOS 14 or later. Intel Macs are not tested.
+- The Xcode command line tools (`xcode-select --install`)
 - An AI provider: [Codex](https://developers.openai.com/codex/cli) (installed and signed in), or an API key for [Claude](https://platform.claude.com/) or [Gemini](https://aistudio.google.com/apikey). Each check or plot uses your Codex plan or is billed to your key.
 - A math engine: Wolfram (recommended) or SymPy (experimental, needs Python 3.9 or later). See [Math engines](#math-engines).
 
@@ -95,20 +96,21 @@ There are no version announcements yet. To hear about them later, choose **Watch
 
 ### Math engines
 
-By default, Quod uses Wolfram when installed and falls back to SymPy otherwise. The two are not equally capable. We took the AI's recorded readings of 21 equations from published papers and checked them again with each engine. These are the results as of December 24, 2026:
+By default, Quod uses Wolfram when installed and falls back to SymPy otherwise. The two are not equally capable. We took the AI's recorded readings of 21 equations from published papers and checked them again with each engine. These are the results as of December 25, 2026:
 
 | | Wolfram | SymPy |
 |---|---|---|
-| Correct steps that passed (of 48) | 34 | 10 |
-| Correct steps left Conditional or Couldn't Check | 14 | 37 |
-| Correct steps called wrong | 0 | 1 |
+| Correct steps that passed (of 48) | 34 | 32 |
+| Correct steps left Conditional or Could Not Check | 14 | 16 |
+| Correct steps called wrong | 0 | 0 |
+| Deliberately false steps called wrong (of 47) | 26 | 21 |
 | Deliberately false steps that passed (of 47) | 0 | 0 |
 
-This compares the engines only. It does not measure how often the AI reads a page correctly. All 21 readings were made by `gpt-6.1-terra` through Codex. Claude and Gemini have not been measured.
+This compares the engines only. Both were improved with the help of these same equations, so expect lower figures on other papers, above all with SymPy. The table does not measure how often the AI reads a page correctly. All 21 readings were made by `gpt-6.1-terra` through Codex. Claude and Gemini have not been measured.
 
 **Wolfram** (recommended) is commercial. Quod uses an existing Mathematica or Wolfram Engine installation on your Mac under your own license. The free Wolfram Engine is limited to development and personal non-commercial use; review [Wolfram's terms](https://www.wolfram.com/legal/terms/wolfram-engine.html) before using it for research or commercial work.
 
-**SymPy** (experimental) is free and open source. Quod installs it into its own private environment when you choose **Set Up SymPy…** in Settings. It needs Python 3.9 or later, which the Xcode command line tools include. Expect many steps to come back as Couldn't Check, and if SymPy says that a step does not hold, look at the discrepancy it shows before you trust it.
+**SymPy** (experimental) is free and open source. Quod installs it into its own private environment when you choose **Set Up SymPy…** in Settings. It needs Python 3.9 or later, which the Xcode command line tools include. It covers less than Wolfram, so more steps come back as Could Not Check. If SymPy says that a step does not hold, look at the discrepancy it shows before you trust it.
 
 #### Installing and activating Wolfram Engine
 

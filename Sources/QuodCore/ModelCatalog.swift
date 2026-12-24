@@ -40,7 +40,7 @@ public enum ModelCatalog {
     }
 
     private static func output(_ name: String, _ arguments: [String]) async throws -> Data {
-        guard let tool = Subprocess.find(name) else { throw QuodError("This tool isn't installed on your Mac.") }
+        guard let tool = Subprocess.find(name) else { throw QuodError("This tool is not installed on your Mac.") }
         let result = try await Subprocess.run(tool, arguments, environment: Subprocess.environment(keeping: ["CODEX_HOME"]), directory: FileManager.default.temporaryDirectory, timeout: 30)
         return result.out
     }

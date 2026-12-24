@@ -191,7 +191,7 @@ final class CheckModel: ObservableObject {
     func attachPDF(_ url: URL) {
         guard let currentSelection = selection else { return }
         guard let paper = Paper(file: url) else {
-            refineProblem = "That file couldn't be opened as a PDF."
+            refineProblem = "That file could not be opened as a PDF."
             return
         }
         var updatedSelection = currentSelection

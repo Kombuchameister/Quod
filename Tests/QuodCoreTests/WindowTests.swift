@@ -70,7 +70,7 @@ final class WindowTests: XCTestCase {
         ]
         let tex = #"\frac{\gamma\omega}{\left(\omega_0^2-\omega^2\right)^2+\gamma^2\omega^2}"#
         let results = [
-            StepResult(step: steps[0], verdict: .conditional, finding: #"Proved symbolically. It relies on $\omega_0>0$, which Quod didn't find in the paper."#, readLeft: #"|\chi(\omega)|^2"#, readRight: #"\frac{1}{m^2\left(\left(\omega_0^2-\omega^2\right)^2+\gamma^2\omega^2\right)}"#),
+            StepResult(step: steps[0], verdict: .conditional, finding: #"Proved symbolically. It relies on $\omega_0>0$, which Quod did not find in the paper."#, readLeft: #"|\chi(\omega)|^2"#, readRight: #"\frac{1}{m^2\left(\left(\omega_0^2-\omega^2\right)^2+\gamma^2\omega^2\right)}"#),
             StepResult(step: steps[1], verdict: .wrong, finding: "The two sides differ. At m = 1.2, γ = 0.4: left side = 0.31, right side = -0.31.", readLeft: #"\text{Im}(\chi(\omega))"#, readRight: "-" + tex),
         ]
         model.report = Report(plan: Plan(latex: [#"\operatorname{Im}\chi(\omega)=-\frac{1}{m}"# + tex], context: context, steps: steps, missing: [], model: "claude-opus-5-6"),

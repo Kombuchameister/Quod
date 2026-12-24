@@ -160,7 +160,7 @@ public enum Verdict: String, Sendable, Codable, CaseIterable {
         case .approximate: "Holds as an Approximation"
         case .conditional: "Conditional"
         case .needsContext: "Missing Context"
-        case .unchecked: "Couldn't Check"
+        case .unchecked: "Could Not Check"
         case .wrong: "Does Not Hold"
         }
     }
@@ -307,7 +307,7 @@ public enum Checker {
             guard let parts = try? JSONValue.parse(Data(answer.text.utf8)).arrayValue, parts.count == asked.count,
                   let fullList = parts[0].arrayValue, fullList.count == checkable.count,
                   let groundedList = parts[1].arrayValue, groundedList.count == checkable.count else {
-                throw QuodError("Wolfram's answer couldn't be read.")
+                throw QuodError("Wolfram's answer could not be read.")
             }
             all = fullList
             without = Premise.best(groundedList, apart.premises, parts.dropFirst(2).map { $0.arrayValue?.first })
@@ -398,7 +398,7 @@ public enum Checker {
             guard let parts = try? JSONValue.parse(Data(answer.text.utf8)).arrayValue, parts.count == passes.count,
                   let fullList = parts[0].arrayValue, fullList.count == checkable.count,
                   let groundedList = parts[1].arrayValue, groundedList.count == checkable.count else {
-                throw QuodError("SymPy's answer couldn't be read.")
+                throw QuodError("SymPy's answer could not be read.")
             }
             all = fullList
             without = Premise.best(groundedList, apart.premises, parts.dropFirst(2).map { $0.arrayValue?.first })
@@ -410,7 +410,7 @@ public enum Checker {
             }
             answer = try await runner.run(request: base, requirePlot: false)
             guard let list = try? JSONValue.parse(Data(answer.text.utf8)).arrayValue, list.count == checkable.count else {
-                throw QuodError("SymPy's answer couldn't be read.")
+                throw QuodError("SymPy's answer could not be read.")
             }
             all = list
             without = nil
@@ -433,7 +433,7 @@ public enum Checker {
 
     static func parse(_ text: String, count: Int) throws -> [JSONValue] {
         guard let list = try? JSONValue.parse(Data(text.utf8)).arrayValue, list.count == count else {
-            throw QuodError("Wolfram's answer couldn't be read.")
+            throw QuodError("Wolfram's answer could not be read.")
         }
         return list
     }
@@ -484,8 +484,8 @@ public enum Checker {
         case "FAILS_AT":
             result.verdict = .conditional
             result.finding = text("conditionTeX").isEmpty
-                ? "Solving gives the same formula, but it fails at special values that \(backendName) couldn't name."
-                : "It holds for $\(text("conditionTeX"))$, which the context does not state. Elsewhere the equations don't fix the quantity."
+                ? "Solving gives the same formula, but it fails at special values that \(backendName) could not name."
+                : "It holds for $\(text("conditionTeX"))$, which the context does not state. Elsewhere the equations do not fix the quantity."
         case "BY_DEFINITION":
             (result.verdict, result.finding) = (.byDefinition, "Both sides are the same once the definitions are put in, so this restates a definition.")
         case "BY_ASSUMPTION":
@@ -500,10 +500,10 @@ public enum Checker {
                 let sizes = text("sizes")
                 switch domainKind {
                 case "averages":
-                    (result.verdict, result.finding) = (.numeric, "Agrees in \(points) random example\(points == 1 ? "" : "s") with a few outcomes each, but wasn't proved.\(only)")
+                    (result.verdict, result.finding) = (.numeric, "Agrees in \(points) random example\(points == 1 ? "" : "s") with a few outcomes each, but was not proved.\(only)")
                 case "matrices":
                     let sizeNote = sizes.isEmpty ? "" : " (\(sizes))"
-                    (result.verdict, result.finding) = (.numeric, "Agrees across \(points) random matrix test\(points == 1 ? "" : "s")\(sizeNote), but wasn't proved.\(only)")
+                    (result.verdict, result.finding) = (.numeric, "Agrees across \(points) random matrix test\(points == 1 ? "" : "s")\(sizeNote), but was not proved.\(only)")
                 case "terms":
                     let sizes = (answer["sizesTeX"]?.arrayValue ?? []).compactMap(\.text).map(tidy).filter { !$0.isEmpty }.map { "$\($0)$" }
                     let tried = sizes.isEmpty ? "" : " for " + sizes.joined(separator: sizes.contains { $0.contains(",") } ? "; " : ", ")
@@ -512,9 +512,9 @@ public enum Checker {
                     let sizes = (answer["sizesTeX"]?.arrayValue ?? []).compactMap(\.text).map(tidy).filter { !$0.isEmpty }.map { "$\($0)$" }
                     (result.verdict, result.finding) = (.numeric, "Both sides were worked out for \(sizes.joined(separator: "; ")), with random values for the rest, and agreed in all \(points) tests. This was not proved for other sizes.\(only)")
                 case "operators":
-                    (result.verdict, result.finding) = (.numeric, "Agrees across \(points) truncated operator test\(points == 1 ? "" : "s"), but wasn't proved.\(only)")
+                    (result.verdict, result.finding) = (.numeric, "Agrees across \(points) truncated operator test\(points == 1 ? "" : "s"), but was not proved.\(only)")
                 default:
-                    (result.verdict, result.finding) = (.numeric, "Agrees at \(points) test point\(points == 1 ? "" : "s"), but wasn't proved.\(only)")
+                    (result.verdict, result.finding) = (.numeric, "Agrees at \(points) test point\(points == 1 ? "" : "s"), but was not proved.\(only)")
                 }
             }
         case "CONDITIONAL", "HOLDS_IF":
@@ -551,9 +551,9 @@ public enum Checker {
         case "CONTRADICTORY":
             result.finding = "The assumptions contradict each other, so anything would pass. Nothing was checked."
         case "UNSOLVED" where result.decided == "False":
-            result.finding = "\(backendName) couldn't solve the equations to show why."
+            result.finding = "\(backendName) could not solve the equations to show why."
         case "UNSURE_ASSUMPTIONS":
-            (result.verdict, result.finding) = (.conditional, "Follows from the assumptions, but \(backendName) couldn't confirm that they can all hold at once. If they can't, anything would pass.")
+            (result.verdict, result.finding) = (.conditional, "Follows from the assumptions, but \(backendName) could not confirm that they can all hold at once. If they cannot, anything would pass.")
         case "NOTHING_RANDOM":
             result.finding = "The context does not say what is random in the average, so nothing was tested."
         case "UNREAD_ASSUMPTIONS":
@@ -580,7 +580,7 @@ public enum Checker {
         case "OUT_OF_TIME":
             result.finding = "The steps before it used up the time for one check. Select this step by itself."
         case "TIMEOUT":
-            result.finding = "\(backendName) couldn't evaluate the two sides in time."
+            result.finding = "\(backendName) could not evaluate the two sides in time."
         case "UNDEFINED":
             result.finding = "One side has no finite value in \(backendName), for example because an integral diverges."
         case "DELTA":
@@ -588,7 +588,7 @@ public enum Checker {
         case "SHAPES":
             result.finding = "The two sides have different dimensions."
         case "UNSOLVED":
-            result.finding = "\(backendName) couldn't solve the equations for the quantity, so nothing was tested."
+            result.finding = "\(backendName) could not solve the equations for the quantity, so nothing was tested."
         case "ERROR" where !text("reason").isEmpty:
             result.finding = text("reason")
         case "ERROR":
@@ -630,7 +630,7 @@ let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(
             result.verdict = .conditional
             func named(_ items: [ContextItem]) -> String { items.map { "$\(shown[$0.code] ?? $0.latex)$" }.joined(separator: ", ") }
             let missed = rests.filter { !$0.grounding.isGrounded }, stated = rests.filter(\.grounding.isGrounded)
-            if !missed.isEmpty { result.finding += " It relies on \(named(missed)), which Quod didn't find in the paper." }
+            if !missed.isEmpty { result.finding += " It relies on \(named(missed)), which Quod did not find in the paper." }
             if !stated.isEmpty {
                 result.finding += " It relies on \(named(stated)), which only your selection states. Quod could not rule out that this is the claim in another form."
             }
@@ -651,7 +651,7 @@ let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(
             if equations.count == step.equations.count {
                 // A condition under which it does hold is not told as a refusal.
                 if result.decided == "False", result.verdict != .conditional { result.finding = "\(backendName) returned False. " + result.finding }
-                if result.decided == "Undecided" { result.finding += " \(backendName) couldn't decide the true-or-false statement itself." }
+                if result.decided == "Undecided" { result.finding += " \(backendName) could not decide the true-or-false statement itself." }
             }
             // A failure against equations that aren't the paper's says nothing final about the paper.
             if result.verdict == .wrong, !equations.allSatisfy(\.grounding.isGrounded) {
@@ -673,7 +673,7 @@ let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(
             if !unknown.isEmpty {
                 result.verdict = .needsContext
                 result.finding = "It does not hold as it stands, but the meaning of " + unknown.map { "$\($0.latex)$" }.joined(separator: ", ")
-                    + " wasn't found, so that may be why. " + unknown.map(\.why).filter { !$0.isEmpty }.joined(separator: " ")
+                    + " was not found, so that may be why. " + unknown.map(\.why).filter { !$0.isEmpty }.joined(separator: " ")
             }
         }
         return result

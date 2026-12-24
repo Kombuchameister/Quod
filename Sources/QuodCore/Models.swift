@@ -122,7 +122,7 @@ public enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
 
 /// API keys, in this Mac's keychain.
 public enum Keys {
-    public static let service = "local.quod"
+    public static let service = "io.github.kombuchameister.quod"
 
     private static func query(_ provider: ModelProvider, _ service: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: provider.rawValue]
@@ -180,7 +180,7 @@ struct ModelClient: Sendable {
     }
 
     private func object(_ text: String?) throws -> JSONValue {
-        guard let text, let value = JSONValue.object(in: text) else { throw QuodError("\(provider.title) didn't answer in the form asked for.") }
+        guard let text, let value = JSONValue.object(in: text) else { throw QuodError("\(provider.title) did not answer in the form asked for.") }
         return value
     }
 
@@ -224,7 +224,7 @@ struct ModelClient: Sendable {
         switch reply["stop_reason"]?.stringValue {
         case "refusal": throw QuodError("Claude declined this request.")
         case "max_tokens": throw QuodError("Claude's answer was cut off. Select a shorter piece.")
-        case "schema_enforcement_failed": throw QuodError("Claude's answer didn't fit the form asked for. Try again.")
+        case "schema_enforcement_failed": throw QuodError("Claude's answer did not fit the form asked for. Try again.")
         default: break
         }
         let text = reply["content"]?.arrayValue?.filter { $0["type"]?.stringValue == "text" }.compactMap { $0["text"]?.stringValue }.joined()
@@ -240,7 +240,7 @@ struct ModelClient: Sendable {
         .flatMap { ["-c", "features.\($0)=false"] } + ["-c", "web_search=\"disabled\""]
 
     private func codex(_ question: Question) async throws -> (JSONValue, String) {
-        guard let tool = Subprocess.find("codex") else { throw QuodError("Codex isn't installed. Choose another model in Settings.") }
+        guard let tool = Subprocess.find("codex") else { throw QuodError("Codex is not installed. Choose another model in Settings.") }
         let files = FileManager.default
         let box = files.temporaryDirectory.appending(path: "quod-codex-\(UUID().uuidString)")
         try files.createDirectory(at: box, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -263,7 +263,7 @@ struct ModelClient: Sendable {
         let prompt = promptParts.joined(separator: "\n\n")
         let output = try await Subprocess.run(tool, arguments + ["-"], environment: Subprocess.environment(keeping: ["CODEX_HOME"]), directory: box,
                                               input: Data(prompt.utf8), timeout: 300)
-        if output.timedOut { throw QuodError("Codex didn't answer within five minutes.") }
+        if output.timedOut { throw QuodError("Codex did not answer within five minutes.") }
         guard let answer = try? String(contentsOf: box.appending(path: "answer.json"), encoding: .utf8) else {
             if let problem = await ModelProvider.codexSignInProblem(tool, environment: Subprocess.environment(keeping: ["CODEX_HOME"])) { throw QuodError(problem) }
             throw QuodError("Codex stopped without an answer. " + String(decoding: output.err, as: UTF8.self).suffix(300))

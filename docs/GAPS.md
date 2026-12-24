@@ -1,6 +1,6 @@
 # Known Gaps
 
-What is missing or weak in Quod, and what has to be done about it before each step of making it public. Counts are from 2026-12-24 at commit `fad72d0`, unless an entry says otherwise. New features are in [FUTURE_PHASES.md](FUTURE_PHASES.md).
+What is missing or weak in Quod, and what has to be done about it before each step of making it public. Counts are from 2026-12-25, unless an entry says otherwise. New features are in [FUTURE_PHASES.md](FUTURE_PHASES.md).
 
 **How to use this list:** take the first open entry of the earliest milestone. Tick it only when its "Done when" is met, and add the commit. Add new gaps under the next free number and never reuse one.
 
@@ -15,13 +15,13 @@ What is missing or weak in Quod, and what has to be done about it before each st
 | Area | Public repository | Next | Later |
 |---|---|---|---|
 | Setup | | S7 | |
-| Checking | | C1, C2, C3, C4 | C5, C6, C7 |
+| Checking | | C3, C4 | C5, C6, C7 |
 | Reading | | P1, P2, P3, P4, P5 | |
 | Distribution | D1 | D6 | D8 |
 | App | | A4 | A5 |
 | Documentation | | T2 | |
 
-Quod is meant to be built from source. A signed download and tests on other Macs are not planned, so S2, S5, D2 and D5 were dropped. C1 and C2 can follow the public repository because the README calls SymPy experimental and gives the figures.
+Quod is meant to be built from source. A signed download and tests on other Macs are not planned, so S2, S5, D2 and D5 were dropped.
 
 ## Setup
 
@@ -39,26 +39,24 @@ Recorded answers for 21 equations from papers, checked again without a model. A 
 
 | | Wolfram | SymPy |
 |---|---|---|
-| True steps that passed, of 48 | 34 | 10 |
-| Conditional | 4 | 5 |
-| Could Not Check | 10 | 32 |
-| True steps called wrong | 0 | 1 |
-| False steps called wrong, of 47 | 26 | 10 |
+| True steps that passed, of 48 | 34 | 32 |
+| Conditional | 4 | 3 |
+| Could Not Check | 10 | 13 |
+| True steps called wrong | 0 | 0 |
+| False steps called wrong, of 47 | 26 | 21 |
 | False steps that passed | 0 | 0 |
 
-- [ ] **C1. SymPy calls a true step wrong.** The step expands an anticommutator of fermion operators with complex coefficients. Wolfram proves it.
-  *Done when:* no true step in the replay is called wrong, and a test covers this one in a true and a false version.
-- [ ] **C2. SymPy leaves 32 of 48 true steps open.** Most new users will have SymPy. Wolfram passes many of these: operator expressions with time derivatives, averages with tensor products, integrals over densities, derivatives under an integral, state vectors, and vector calculus.
-  *Done when:* SymPy passes at least 24 of the 48, and still passes no false step.
+- [x] **C1. SymPy called a true step wrong.** It expands an anticommutator of fermion operators with complex coefficients. Fixed, and tested in a true and a false version.
+- [x] **C2. SymPy left 32 of 48 true steps open.** It now passes 32, leaves 13 open and 3 Conditional, and passes no false step. The checker was improved on these same equations, so other papers may do worse.
 - [ ] **C3. Kinds of step that both engines leave open.** From 77 statements written by hand, each in a true and a false version: series with a remainder and big O, derivatives by a matrix, least-squares gradients, eigenvalue equations, solutions of an ODE, total expectation, variance of a sample mean, maximum and argmax, and the discounted return.
   *Done when:* each kind is either checked, or left open with a finding that says it is not supported.
 - [ ] **C4. Kinds that only SymPy leaves open.** From the same statements: Pauli matrices and rotations, expectation in a state, rank-one updates, norms, principal values, consequences of an ODE, softmax and sigmoid derivatives, Bayes' rule, Jensen's inequality, named distributions, and the KL divergence of Gaussians.
   *Done when:* as for C3.
 - [ ] **C5. Wolfram leaves 10 of 48 true steps open.** They need the moments of Haar-random unitaries, exponentials of differential operators, matrix series with vector inequalities, and conditional probabilities over an index.
   *Done when:* at least half of them pass.
-- [ ] **C6. False steps are often left open.** Nothing false passed, but 21 of 47 on Wolfram and 37 of 47 on SymPy were not called wrong. The reader then learns only that Quod is not sure.
+- [ ] **C6. False steps are often left open.** Nothing false passed, but 21 of 47 on Wolfram and 26 of 47 on SymPy were not called wrong. The reader then learns only that Quod is not sure.
   *Done when:* Wolfram calls at least 35 of 47 wrong.
-- [ ] **C7. Some checks are slow.** One derivation takes 39 s on Wolfram and ends in Could Not Check.
+- [ ] **C7. Some checks are slow.** One equation takes about 40 s on Wolfram, and one takes 61 s on SymPy.
   *Done when:* no recorded equation takes more than 30 s.
 
 ## Reading the page

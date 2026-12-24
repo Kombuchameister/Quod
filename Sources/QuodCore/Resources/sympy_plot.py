@@ -409,7 +409,7 @@ def run_plot(payload: Dict[str, Any], fmt: str = "png") -> Dict[str, Any]:
     var_nodes = [ctx.normalize_subscript_key(n) for n, _, _ in var_asts]
     var_names = {n.name for n in var_nodes if isinstance(n, wl.Sym)}
     if len(var_names) != len(var_nodes):
-        return {"error": "A variable to plot over isn't a plain name."}
+        return {"error": "A variable to plot over is not a plain name."}
 
     # Never substitute a plot variable
     filtered_rules = [r for r in (norm_defs + norm_params) if not (isinstance(r.lhs, wl.Sym) and r.lhs.name in var_names)]
@@ -424,7 +424,7 @@ def run_plot(payload: Dict[str, Any], fmt: str = "png") -> Dict[str, Any]:
         lo = _eval_scalar_float(ctx.to_sympy(f_sub))
         hi = _eval_scalar_float(ctx.to_sympy(t_sub))
         if lo is None or hi is None or not (lo < hi):
-            return {"error": "A range to plot over isn't two numbers in order, once the values are put in."}
+            return {"error": "A range to plot over is not two numbers in order, once the values are put in."}
         bounds.append((lo, hi))
 
     if log_x and bounds[0][0] <= 0:
@@ -539,7 +539,7 @@ def run_plot(payload: Dict[str, Any], fmt: str = "png") -> Dict[str, Any]:
             plotted_texts = [f"Abs[{ctx.format_display(e)}]" for e in exprs]
             notes.append("The quantity is complex, so its absolute value is drawn.")
         else:
-            return {"error": "The quantity is complex, which this kind of plot can't show."}
+            return {"error": "The quantity is complex, which this kind of plot cannot show."}
     else:
         plotted_texts = [ctx.format_display(e) for e in exprs]
 

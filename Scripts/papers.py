@@ -20,7 +20,7 @@ HOME = os.path.join(ROOT, "PaperTests")
 TOOL = os.path.join(ROOT, ".build/debug/quodcheck")
 PASS = {"verified", "numeric", "approximate", "byDefinition"}
 TITLE = {"verified": "Verified", "numeric": "Numerically Consistent", "approximate": "Approximation", "byDefinition": "True by Definition", "definition": "Only a Definition",
-         "conditional": "Conditional", "needsContext": "Missing Context", "unchecked": "Couldn't Check", "wrong": "Does Not Hold"}
+         "conditional": "Conditional", "needsContext": "Missing Context", "unchecked": "Could Not Check", "wrong": "Does Not Hold"}
 
 def tape(name): return os.path.join(HOME, "recordings", name + ".json")
 def load(path, other=None): return json.load(open(path)) if os.path.exists(path) else other

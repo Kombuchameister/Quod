@@ -50,7 +50,7 @@ struct PagePreviewPopover: View {
                             .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.quaternary))
                     }
                 } else if loaded {
-                    Text("Couldn't render page \(page).")
+                    Text("Could not render page \(page).")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)

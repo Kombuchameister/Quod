@@ -99,9 +99,9 @@ run[code_String, assumptions_List: {}, limitOverride_: Automatic] := Module[{con
               "makes a pattern, not a variable, so nothing was worked out. Write it as Subscript[k, \"E\"] and run it again.",
               "messages" -> {}|>,
           MatchQ[result, $unevaluated | ConditionalExpression[$unevaluated, _]],
-            <|"ok" -> False, "error" -> "Wolfram couldn't work this out: it came back unchanged as " <>
+            <|"ok" -> False, "error" -> "Wolfram could not work this out: it came back unchanged as " <>
               clip[ToString[result, InputForm], 300] <> ". Check the code, or give assumptions, and run it again; " <>
-              "don't present this as a result.",
+              "do not present this as a result.",
               "messages" -> (clip[StringTrim@StringReplace[#, Whitespace -> " "], 500] & /@ data["MessagesText"])|>,
           StringQ[result],
             <|"ok" -> True, "text" -> result, "seconds" -> Round[AbsoluteTime[] - start, 0.01], "version" -> $Version,

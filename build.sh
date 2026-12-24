@@ -14,7 +14,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <plist version="1.0"><dict>
 <key>CFBundleName</key><string>Quod</string>
 <key>CFBundleExecutable</key><string>Quod</string>
-<key>CFBundleIdentifier</key><string>local.quod</string>
+<key>CFBundleIdentifier</key><string>io.github.kombuchameister.quod</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1</string>

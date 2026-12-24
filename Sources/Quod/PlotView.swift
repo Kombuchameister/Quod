@@ -95,7 +95,7 @@ struct PlotView: View {
                 Button("Cancel") { model.cancel() }
             }
         case .failed:
-            StatusBanner(tint: Theme.red, title: "Couldn't Plot", titleColor: Theme.red) {
+            StatusBanner(tint: Theme.red, title: "Could Not Plot", titleColor: Theme.red) {
                 BannerSymbol(name: "exclamationmark.circle", color: Theme.red)
             } trailing: {
                 Button("Try Again") { model.again() }
@@ -151,7 +151,7 @@ struct PlotToolbar: View {
             if model.report != nil {
                 Button { model.again() } label: { TitleBarIcon(name: "arrow.clockwise") }
                     .disabled(!model.canReadAgain || model.isWorking)
-                    .help(model.canReadAgain ? "Read Again: ask the model to read the selection again" : "The original selection isn't kept from earlier sessions")
+                    .help(model.canReadAgain ? "Read Again: ask the model to read the selection again" : "The original selection is not kept from earlier sessions")
                     .accessibilityLabel("Read Again")
                 if let onPin {
                     Button(action: onPin) { TitleBarIcon(name: "pin") }

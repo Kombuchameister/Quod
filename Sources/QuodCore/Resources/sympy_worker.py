@@ -129,7 +129,7 @@ def _execute_file(req_path: str, res_path: str, time_limit: int) -> None:
         else:
             answer = _handle_request(body, time_limit)
     except Exception as exc:
-        answer = {"ok": False, "error": f"Couldn't read request: {exc}"}
+        answer = {"ok": False, "error": f"Could not read the request: {exc}"}
     with open(res_path, "w", encoding="utf-8") as fh:
         json.dump(answer, fh, separators=(",", ":"))
 

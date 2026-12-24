@@ -189,6 +189,9 @@ final class SymPyPaperTests: XCTestCase {
             XCTAssertTrue(result.finding.contains("could not tell whether") && result.finding.contains(shown), result.finding)
         }
         try await expect([(moment[0].0, moment[0].1, .wrong)], given: haar + ["RandomQuantity[U]"])
+        // The distribution limits the values in a step without an average too.
+        try await expect([("Floor[x/2]", "0", .unchecked), ("(x + 1)^2", "x^2 + 2 x + 1", .verified)],
+                         given: ["RandomQuantity[x] && Distributed[x, UniformDistribution[{0, 1}]]"])
     }
 
     func testProbabilitiesAndVariances() async throws {

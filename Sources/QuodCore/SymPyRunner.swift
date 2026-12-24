@@ -331,7 +331,7 @@ print(json.dumps(out))
     public func run(request: JSONValue, requirePlot: Bool = false) async throws -> Answer {
         guard let resolved = await Self.resolvePython(requirePlot: requirePlot) else {
             let need = requirePlot ? "SymPy, NumPy, and Matplotlib" : "SymPy"
-            throw QuodError("\(need) isn't set up yet. Open Settings → Math Engine to install SymPy automatically or choose a Python path.")
+            throw QuodError("\(need) is not set up yet. Open Settings → Math Engine to install SymPy automatically or choose a Python path.")
         }
         do { return try await run(request: request, on: resolved.path) } catch let error as QuodError {
             // The environment may be what is broken, so it is looked at again next time.
@@ -360,7 +360,7 @@ print(json.dumps(out))
         try files.createDirectory(at: made, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? files.removeItem(at: made) }
         guard let real = realpath(made.path, nil) else {
-            throw QuodError("Couldn't make a folder for SymPy.")
+            throw QuodError("Could not make a folder for SymPy.")
         }
         let work = String(cString: real)
         free(real)
@@ -803,7 +803,7 @@ public actor WarmSymPyPool {
         try files.createDirectory(at: made, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard let real = realpath(made.path, nil) else {
             try? files.removeItem(at: made)
-            throw QuodError("Couldn't make a folder for SymPy.")
+            throw QuodError("Could not make a folder for SymPy.")
         }
         let work = String(cString: real)
         free(real)
@@ -870,7 +870,7 @@ public actor WarmSymPyPool {
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
             stderrPipe.fileHandleForReading.readabilityHandler = nil
             try? files.removeItem(atPath: work)
-            throw QuodError("SymPy couldn't start: \(error.localizedDescription)")
+            throw QuodError("SymPy could not start: \(error.localizedDescription)")
         }
 
         let created = WorkerSession(
