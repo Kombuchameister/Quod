@@ -1493,6 +1493,9 @@ def _check_matrix_step(
                 return m
         return m
 
+    # Quantities of which the context does not say that they are real or positive, drawn so all the same.
+    meant: Dict[str, Set[str]] = {"real": set(), "positive": set(), "entries": set()}
+
     def draw_values(dmap: Dict[Any, int], trial_idx: int, field_override: Optional[str] = None, extra_prop: Optional[str] = None, force_commute: bool = False, int_mode: bool = False) -> Dict[str, Any]:
         vals: Dict[str, Any] = {}
         for dk, dv in dmap.items():
@@ -1509,6 +1512,10 @@ def _check_matrix_step(
             elif p.get("negative"):
                 vals[sv.name] = -rng.uniform(0.4, 2.5)
             elif p.get("real"):
+                vals[sv.name] = rng.uniform(0.4, 2.5) * rng.choice([-1.0, 1.0])
+            elif sv.name in meant["positive"]:
+                vals[sv.name] = rng.uniform(0.4, 2.5)
+            elif sv.name in meant["real"]:
                 vals[sv.name] = rng.uniform(0.4, 2.5) * rng.choice([-1.0, 1.0])
             else:
                 th = rng.uniform(-math.pi, math.pi)
@@ -1558,7 +1565,7 @@ def _check_matrix_step(
         for s in sorted(mat_syms):
             r = int(dim_of(mat_dims[s][0]))
             c = int(dim_of(mat_dims[s][1]))
-            fld = field_override if field_override is not None else mat_field.get(s, "untyped")
+            fld = field_override if field_override is not None else "real" if s in meant["entries"] else mat_field.get(s, "untyped")
             ps = set(mat_props.get(s, set()))
             if extra_prop:
                 ps.add(extra_prop)
@@ -1580,7 +1587,7 @@ def _check_matrix_step(
                     vals[s] = m + (wanted - now) / m.shape[0] * np.eye(m.shape[0], dtype=np.complex128)
         for v in sorted(vec_syms):
             r = int(dim_of(mat_dims[v][0]))
-            fld = field_override if field_override is not None else mat_field.get(v, "untyped")
+            fld = field_override if field_override is not None else "real" if v in meant["entries"] else mat_field.get(v, "untyped")
             vals[v] = draw_raw(r, 1, "real" if fld == "real" else "complex", int_mode)
         return vals
 
@@ -1898,7 +1905,8 @@ def _check_matrix_step(
             ok += more
         return ok, None, used
 
-    ok, bad, used_sizes = run_all(None, None, bool(comm_pairs), 7, False)
+    # Random numbers meet a false inequality now and then, so seven tests would let one pass by luck. Two sides are never equal by luck.
+    ok, bad, used_sizes = run_all(None, None, bool(comm_pairs), 7 if is_equation else 40, False)
     if bad is not None and isinstance(bad[0], str) and bad[0] == "shapes":
         return make_answer("SHAPES")
     if bad is not None and isinstance(bad[0], str):
@@ -1913,12 +1921,6 @@ def _check_matrix_step(
             sizes_label = "mixed rectangular"
         return make_answer("NUMERIC_OK", {"points": ok, "domainKind": "matrices", "sizes": sizes_label, "only": ""}) if ok > 0 else make_answer("INCONCLUSIVE")
 
-    # Try small integer 2x2 counterexample when polynomial/rational
-    if is_equation and not has_rect and not any(_ast_has_head(a, {"MatrixExp", "MatrixLog"}) for a in all_asts):
-        _, bad_int, _ = run_trials(None, None, bool(comm_pairs), 6, True)
-        if bad_int is not None and not isinstance(bad_int[0], str):
-            bad = bad_int
-
     def fmt_val(v: Any) -> str:
         if isinstance(v, np.ndarray):
             arr = np.round(v.real, 5).tolist() if np.max(np.abs(v.imag)) < 1e-9 else np.round(v, 5).tolist()
@@ -1926,6 +1928,43 @@ def _check_matrix_step(
         if isinstance(v, complex):
             return f"{v.real:.5g}" if abs(v.imag) < 1e-9 else f"{v.real:.5g} + {v.imag:.5g}*I"
         return str(v)
+
+    # Where the context does not say that a number is positive, or whether a matrix is real, a paper may well mean it: Sqrt[c^2] == c, or
+    # |x|^2 == x . x. So a difference counts only if it is there for positive numbers and real entries as well.
+    unsaid = [v.name for v in scalar_vars if v.is_real is not True and not any(assump_map.get(v.name, {}).get(k) for k in ("real", "positive", "negative", "integer"))]
+    loose = [m for m in sorted(mat_syms | vec_syms) if mat_field.get(m, "untyped") == "untyped" and not mat_props.get(m, set()) & {"unitary", "hermitian", "antihermitian", "normal"}]
+    if unsaid or loose:
+        def again(real: Sequence[str], positive: Sequence[str], entries: Sequence[str]) -> Tuple[int, Any]:
+            meant.update(real=set(real), positive=set(positive), entries=set(entries))
+            try:
+                return run_all(None, None, bool(comm_pairs), 5, False)[:2]
+            finally:
+                meant.update(real=set(), positive=set(), entries=set())
+
+        if again([], unsaid, loose)[1] is None:
+            tries: List[Tuple[List[str], List[str], List[str]]] = [([], [], loose)] if loose else []
+            tries += [([v], [], []) for v in unsaid[:4]] + [([], [v], []) for v in unsaid[:4]]
+            if unsaid:
+                tries += [(unsaid, [], []), ([], unsaid, [])] + ([(unsaid, [], loose), ([], unsaid, loose)] if loose else [])
+            hit = next((t for t in tries for got in [again(*t)] if got[0] >= 3 and got[1] is None), None)
+            if hit is None:
+                return make_answer("INCONCLUSIVE")
+            texts = [(f"Element[{_ident_display_name(v)}, Reals]", rf"{_ident_latex_name(v)} \in \mathbb{{R}}") for v in hit[0]]
+            texts += [(f"{_ident_display_name(v)} > 0", f"{_ident_latex_name(v)} > 0") for v in hit[1]]
+            for m in (m for m in hit[2] if any(wl._ast_contains_sym(q, m) for q in (lhs_ast, rhs_ast, claim_ast) if q is not None)):
+                rows, cols = (_ident_display_name(str(find_r(d))) for d in mat_dims[m])
+                texts.append((f"Element[{_ident_display_name(m)}, Vectors[{rows}, Reals]]", rf"{_ident_latex_name(m)} \in \mathbb{{R}}^{{{rows}}}") if m in vec_syms else
+                             (f"Element[{_ident_display_name(m)}, Matrices[{{{rows}, {cols}}}, Reals]]", rf"{_ident_latex_name(m)} \in \mathbb{{R}}^{{{rows}\times {cols}}}"))
+            return make_answer("CONDITIONAL", {
+                "at": "" if hit[2] else ", ".join(f"{_ident_display_name(v)} = {fmt_val(bad[0][v])}" for v in unsaid[:3] if v in bad[0]),
+                "leftValue": fmt_val(bad[1]), "rightValue": fmt_val(bad[2]),
+                "condition": " && ".join(t for t, _ in texts), "conditionTeX": r" \text{ and } ".join(t for _, t in texts), "conditionProved": False})
+
+    # Try small integer 2x2 counterexample when polynomial/rational
+    if is_equation and not has_rect and not any(_ast_has_head(a, {"MatrixExp", "MatrixLog"}) for a in all_asts):
+        _, bad_int, _ = run_trials(None, None, bool(comm_pairs), 6, True)
+        if bad_int is not None and not isinstance(bad_int[0], str):
+            bad = bad_int
 
     extra: Dict[str, Any] = {
         "at": ", ".join(f"{_ident_display_name(k)} = {fmt_val(bad[0][k])}" for k in sorted(mat_syms | vec_syms)[:3] if k in bad[0]),
@@ -5050,7 +5089,9 @@ class _Small:
     numbers and matrices for the rest, as `quodSmall` in check.wl. It works on the code itself, with the definitions put in. A test counts
     only where everything that is said is seen to hold."""
 
+    signed, drawn, turn = False, 0, 0
     LISTS = {"Sum", "Product", "Table"}
+    signed, drawn, turn = False, 0, 0
     PLAIN: Dict[str, Any] = {
         "Abs": abs, "Exp": cmath.exp, "Sin": cmath.sin, "Cos": cmath.cos, "Tan": cmath.tan, "Sinh": cmath.sinh, "Cosh": cmath.cosh, "Tanh": cmath.tanh,
         "Conjugate": lambda x: x.conjugate(), "Re": lambda x: complex(x).real, "Im": lambda x: complex(x).imag, "Sqrt": cmath.sqrt,
@@ -5184,7 +5225,10 @@ class _Small:
         size = self.rng.randint(1, 400) / 100
         if kind == "positive":
             return size
-        size *= self.rng.choice((1, -1))
+        # Signs drawn at random might leave out the ones that matter, as two negative numbers in a logarithm of a product. So first all are
+        # negative, then every other one, then the rest, and after that they are random.
+        self.signed, self.drawn = True, self.drawn + 1
+        size *= {1: -1, 2: (-1) ** self.drawn, 3: -(-1) ** self.drawn}.get(self.turn) or self.rng.choice((1, -1))
         return size if kind == "real" else complex(size, self.rng.randint(1, 400) / 100 * self.rng.choice((1, -1)))
 
     def kind_of(self, name: str) -> str:
@@ -5411,9 +5455,13 @@ class _Small:
         for kind in ("positive", "stated") + (("complex", "real") if self.open else ()):
             if kind == "real" and not only:
                 break
+            self.signed = False
             for size in self.tuples:
-                for _ in range(2):
-                    for _ in range(40):
+                for turn in range(1, 6):
+                    if turn > 2 and not self.signed:
+                        break
+                    for attempt in range(40):
+                        self.turn, self.drawn = turn if attempt < 8 else 0, 0
                         self.start(dict(zip(self.sizes, size)), kind)
                         self.draw()
                         try:
@@ -9208,6 +9256,204 @@ def _run_pass(p: Dict[str, Any], deadline: float) -> List[Dict[str, Any]]:
     return results
 
 
+_CASE_PASSED = {"VERIFIED", "NUMERIC_OK", "BY_DEFINITION", "BY_ASSUMPTION", "SAME_TEXT"}
+_CASE_FAILED = {"COUNTEREXAMPLE", "FALSE", "NOT_FOR_ALL", "CONDITIONAL", "HOLDS_IF", "FAILS_AT", "SAMPLE"}
+
+
+def _equations_in(sides: Sequence[Any]) -> List[Tuple[Any, Any]]:
+    """The equations on which a case in the step depends, as c == 3 in If[c == 3, 2, 1], or i == j in a Kronecker delta."""
+    found: List[Tuple[Any, Any]] = []
+
+    def equal(cond: Any) -> None:
+        for n in _ast_walk(cond):
+            if _head_name(n) in ("Equal", "Unequal", "SameQ", "UnsameQ") and len(n.args) == 2 and (n.args[0], n.args[1]) not in found:
+                found.append((n.args[0], n.args[1]))
+
+    for side in sides:
+        for n in _ast_walk(side):
+            h = _head_name(n)
+            if h in ("If", "Boole") and n.args:
+                equal(n.args[0])
+            elif h == "Piecewise" and n.args and isinstance(n.args[0], wl.Lst):
+                for row in n.args[0].items:
+                    if isinstance(row, wl.Lst) and len(row.items) == 2:
+                        equal(row.items[1])
+            elif h == "Which":
+                for cond in n.args[::2]:
+                    equal(cond)
+            elif h in ("KroneckerDelta", "DiscreteDelta"):
+                pairs = [(n.args[0], b) for b in n.args[1:]] if h == "KroneckerDelta" and len(n.args) > 1 else [(a, _ZERO) for a in n.args]
+                found += [q for q in pairs if q not in found]
+    return found
+
+
+def _case_values(a: Any, b: Any, sides: Sequence[Any], facts: Sequence[Any], random_ones: Set[str]) -> Optional[List[Tuple[str, Any, bool]]]:
+    """Values of one letter with which a == b holds: its name, the value, and whether something else is said of the letter that could not
+    be seen to hold with it. An empty list where the context rules them all out, or a == b holds at single points of an integral only,
+    which does not change it. None where no value was found."""
+    ends: Dict[str, List[Any]] = {}
+    smooth: Set[str] = set()
+    inner: Set[str] = set()
+    for side in sides:
+        for n in _ast_walk(side):
+            h = _head_name(n)
+            if h in ("Sum", "Product", "Table"):
+                for r in n.args[1:]:
+                    if isinstance(r, wl.Lst) and len(r.items) in (2, 3) and isinstance(r.items[0], wl.Sym):
+                        ends[r.items[0].name] = [_ONE, r.items[1]] if len(r.items) == 2 else [r.items[1], r.items[2]]
+            elif h in ("Integrate", "NIntegrate"):
+                smooth |= {r.items[0].name for r in n.args[1:] if isinstance(r, wl.Lst) and isinstance(r.items[0], wl.Sym)}
+            elif h == "D":
+                inner |= set().union(*(_names_of(v.items[0] if isinstance(v, wl.Lst) and v.items else v) for v in n.args[1:]))
+            elif h == "Limit":
+                inner |= wl._bound_here(n)
+    letters = _names_of(a) | _names_of(b)
+    if letters & smooth:
+        return []
+    if letters & (random_ones | inner):
+        return None
+    pairs = [(a, b)]
+    if letters & set(ends):
+        pairs = []
+        for which in (0, 1):
+            x, y = a, b
+            for _ in range(4):
+                put = {v: e[which] for v, e in ends.items()}
+                if any(wl._ast_contains_sym(e, "Infinity") for v, e in put.items() if v in _names_of(x) | _names_of(y)):
+                    put = {v: _call("Plus", e[0], _ONE) for v, e in ends.items()}
+                x, y = wl._replace_ast(x, put), wl._replace_ast(y, put)
+            pairs.append((x, y))
+    out: List[Tuple[str, Any, bool]] = []
+    any_value = False
+    for x, y in pairs:
+        names = sorted(_names_of(x) | _names_of(y), key=lambda v: (sum(v in _names_of(f) for f in facts), v))
+        heads = {n.head.name for q in (x, y) for n in _ast_walk(q) if isinstance(n, wl.Call) and isinstance(n.head, wl.Sym)}
+        names = [v for v in names if v not in heads]
+        if not names and not heads:
+            any_value = True  # Two numbers: every test has it.
+            continue
+        for v in names:
+            values: List[Any] = []
+            if x == wl.Sym(v) and v not in _names_of(y):
+                values = [y]
+            elif y == wl.Sym(v) and v not in _names_of(x):
+                values = [x]
+            elif not heads & {"Subscript"}:
+                values = _solved_for(x, y, v)
+            for value in values:
+                tied = False
+                out_of_reach = False
+                for f in facts:
+                    if v in _names_of(f):
+                        held = _holds_with(f, v, value)
+                        out_of_reach = out_of_reach or held is False
+                        tied = tied or held is None
+                any_value = True
+                if not out_of_reach and all((v, value) != q[:2] for q in out):
+                    out.append((v, value, tied))
+            if values:
+                break
+    return out if any_value else None
+
+
+def _holds_with(fact: Any, name: str, value: Any) -> Optional[bool]:
+    """Whether what is said of a letter holds with this value put in, or None where that is not seen."""
+    parts = _and_parts(fact)
+    if len(parts) > 1:
+        seen = [_holds_with(q, name, value) for q in parts if name in _names_of(q)]
+        return False if False in seen else None if None in seen else True
+    if _head_name(fact) == "Element" and len(fact.args) == 2 and isinstance(fact.args[1], wl.Sym):
+        said = fact.args[0].args if _head_name(fact.args[0]) == "Alternatives" else fact.args[0].items if isinstance(fact.args[0], wl.Lst) else (fact.args[0],)
+        if wl.Sym(name) in said:
+            try:
+                got = wl.WLContext().to_sympy(value, evaluate=True)
+            except Exception:
+                return None
+            if fact.args[1].name == "Complexes":
+                return True
+            if not got.is_number:
+                return True if isinstance(value, wl.Sym) else None
+            return {"Integers": got.is_integer, "PositiveIntegers": got.is_integer and got.is_positive, "NonNegativeIntegers": got.is_integer and got.is_nonnegative,
+                    "Reals": got.is_real, "PositiveReals": got.is_positive, "NonNegativeReals": got.is_nonnegative, "Rationals": got.is_rational}.get(fact.args[1].name)
+        return True
+    try:
+        got = wl.WLContext().to_sympy(wl._replace_ast(fact, {name: value}), evaluate=True)
+        got = sp.simplify(got) if got not in (sp.true, sp.false) else got
+    except Exception:
+        return None
+    return True if got == sp.true else False if got == sp.false else None
+
+
+def _solved_for(a: Any, b: Any, name: str) -> List[Any]:
+    """Up to three values of a letter with which a == b holds, solved for or found among small whole numbers."""
+    ctx = wl.WLContext()
+    try:
+        gap = ctx.to_sympy(a, evaluate=True) - ctx.to_sympy(b, evaluate=True)
+        x = ctx.to_sympy(wl.Sym(name), evaluate=True)
+        if not isinstance(x, sp.Symbol) or gap.has(sp.core.function.AppliedUndef):
+            return []
+        if gap.free_symbols == {x} and gap.has(sp.Mod, sp.floor, sp.ceiling, sp.cos, sp.sin):
+            whole = [wl.Num(str(k)) for k in range(0, 13) if sp.simplify(gap.subs(x, k)) == 0][:3]
+            if whole:
+                return whole
+        found = _with_timeout(2.0, lambda: sp.solve(gap, x), [])
+        stand = {v: sp.Symbol(f"zq{i}") for i, v in enumerate(sorted(gap.free_symbols, key=str))}
+        letters = {ctx.to_sympy(wl.Sym(v), evaluate=True): wl.Sym(v) for v in _names_of(a) | _names_of(b)}
+        back = {f"zq{i}": letters[v] for i, v in enumerate(sorted(gap.free_symbols, key=str))}
+        return [wl._replace_ast(wl.parse_wl(sp.mathematica_code(f.subs(stand))), back) for f in found[:3] if isinstance(f, sp.Expr) and not f.has(sp.Piecewise, x)]
+    except Exception:
+        return []
+
+
+def _try_cases(answer: Dict[str, Any], sides: Sequence[Any], facts: Sequence[Any], p: Dict[str, Any], tolerance: Any, deadline: float) -> None:
+    """Random numbers never meet a condition such as c == 3. So a step that has one and only passed with random numbers is checked again
+    with values that meet it, each of its equations in turn."""
+    pairs = _equations_in(sides)
+    if not pairs or answer.get("tag") != "NUMERIC_OK":
+        return
+    random_ones = {n for f in facts for w in _ast_walk(f) if _head_name(w) in ("RandomQuantity", "Independent", "Distributed") for n in _names_of(w)}
+    left_open = False
+    counted = {r.items[0].name for s in sides for n in _ast_walk(s) if _head_name(n) in ("Sum", "Product", "Table") for r in n.args[1:]
+               if isinstance(r, wl.Lst) and len(r.items) > 1 and isinstance(r.items[0], wl.Sym)}
+    whole = {n for f in facts for w in _ast_walk(f) if _head_name(w) == "Element" and w.args[1] in (wl.Sym("Integers"), wl.Sym("PositiveIntegers"), wl.Sym("NonNegativeIntegers"))
+             for n in _names_of(w.args[0])}
+    for a, b in pairs[:8]:
+        letters = _names_of(a) | _names_of(b)
+        # Where the sizes were tried one by one, a counter took every value in its range, and in examples places are made to coincide in
+        # some rounds. A letter that a counter is compared with is one of its values there. A number such as 50 may be past what was tried.
+        met = ((answer.get("domainKind") in ("sizes", "terms") and bool(letters & counted) or answer.get("domainKind") == "examples") and (letters <= counted | whole or bool(letters & counted) and isinstance(a, wl.Sym) and isinstance(b, wl.Sym))
+               and not any(isinstance(n, wl.Num) and n.raw not in ("0", "1", "2") for q in (a, b) for n in _ast_walk(q)))
+        values = _case_values(a, b, sides, facts, random_ones)
+        if values is None:
+            left_open = left_open or not met
+            continue
+        for name, value, tied in values:
+            if time.monotonic() > deadline - 1:
+                left_open = True
+                break
+            mine = [wl._replace_ast(s, {name: value}) for s in sides]
+            step = {**({"claim": mine[0]} if len(mine) == 1 else {"left": mine[0], "right": mine[1]}), "tolerance": tolerance}
+            got = _run_group({**p, "steps": [step]}, min(deadline, time.monotonic() + 8))[0]
+            if got.get("tag") in _CASE_PASSED:
+                continue
+            if got.get("tag") not in _CASE_FAILED or tied:
+                left_open = left_open or not met
+                continue
+            ctx = wl.WLContext()
+            apart = (wl.Sym(name), value) if letters & counted else (a, b)
+            texts, latex = zip(*((ctx.format_display(q), ctx.format_latex(q)) for q in (ctx.to_sympy(side, evaluate=True) for side in apart)))
+            for k in ("domainKind", "points", "only", "sizes", "sizesTeX", "relation", "factor", "factorTeX"):
+                answer.pop(k, None)
+            answer.update({"tag": "CONDITIONAL", "condition": " != ".join(texts), "conditionTeX": r" \neq ".join(latex), "conditionProved": False,
+                           "at": ", ".join(t for t in (f"{_ident_display_name(name)} = {ctx.format_display(ctx.to_sympy(value, evaluate=True))}", got.get("at", "")) if t),
+                           "leftValue": got.get("leftValue", ""), "rightValue": got.get("rightValue", "")})
+            return
+    if left_open or len(pairs) > 8:
+        for k in ("domainKind", "points", "only", "sizes", "sizesTeX"):
+            answer.pop(k, None)
+        answer.update({"tag": "INCONCLUSIVE", "reason": "The two sides agree at random values, but a case in this step applies only where an equation holds, and Quod could not test it there."})
+
+
 def _run_group(p: Dict[str, Any], deadline: float) -> List[Dict[str, Any]]:
     definitions, assumptions, steps = p.get("definitions", []), p.get("assumptions", []), p.get("steps", [])
     early = deadline - 0.2 * max(0.0, deadline - time.monotonic())
@@ -9297,6 +9543,13 @@ def _run_group(p: Dict[str, Any], deadline: float) -> List[Dict[str, Any]]:
             answer.update(said)
         elif answer["tag"] == "INCONCLUSIVE" and not answer.get("at"):
             answer["reason"] = examples.unsupported(whole)
+    for answer, sides, st in zip(results, asked, steps):
+        if answer.get("tag") == "NUMERIC_OK":
+            if sides is None:
+                sides = [read(st["claim"])] if st.get("claim") else [read(st.get("left") or ""), read(st.get("right") or "")]
+            if None not in sides:
+                _try_cases(answer, [wl.substitute_ast(s, rules) for s in sides] if not wl.rules_are_circular(rules) else sides,
+                           [f for f in facts if f is not None], {"definitions": definitions, "assumptions": assumptions}, st.get("tolerance"), deadline)
     return results
 
 
