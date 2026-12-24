@@ -14,6 +14,52 @@ final class PaperFindingsTests: XCTestCase {
     private let square = ["Element[n, Integers] && n > 0", "Element[A | B, Matrices[{n, n}, Reals]]"]
     private let trace: [(String, String?)] = [("Tr[A . B]", "Tr[B . A]"), ("Tr[A . B]", "2 Tr[B . A]")]
 
+    // MARK: Vectors of a length given as a letter
+
+    private let vectors = ["Element[n, Integers] && n > 0", "Element[x, Vectors[n, Reals]]", "Element[y, Vectors[n, Reals]]"]
+    private let passes: Set<Verdict> = [.verified, .numeric, .byDefinition, .approximate]
+
+    /// Cauchy-Schwarz the wrong way round is an equality for length 1, which is all that was tried.
+    private func checkVectorLengths(sympy: Bool) async throws {
+        let claims: [(String, String?)] = [("(x . y)^2 >= (x . x) (y . y)", nil), ("(x . y)^2 <= (x . x) (y . y)", nil)]
+        for context in [vectors, vectors + ["n > 1"], ["Element[x, Vectors[3, Reals]]", "Element[y, Vectors[3, Reals]]"]] {
+            let results = try await check(claims, given: context, sympy: sympy)
+            XCTAssertEqual(results[0].verdict, .wrong, "\(context): \(results[0].finding)")
+            XCTAssertEqual(results[1].verdict, .numeric, "\(context): \(results[1].finding)")
+        }
+        // A vector before a matrix, and the outer product beside the inner one.
+        let steps: [(String, String?)] = [("x . A . y", "y . Transpose[A] . x"), ("x . A . y", "x . Transpose[A] . y"),
+                                          ("Tr[x . Transpose[y]]", "y . x"), ("Tr[x . Transpose[y]]", "2 y . x"),
+                                          ("(x . y) x", "(x . Transpose[x]) . y"), ("(x . y) x", "(y . Transpose[y]) . x")]
+        let results = try await check(steps, given: vectors + ["Element[A, Matrices[{n, n}, Reals]]"], sympy: sympy)
+        for (index, result) in results.enumerated() {
+            if index % 2 == 0 { XCTAssertTrue(passes.contains(result.verdict), "\(steps[index]): \(result.finding)") }
+            else { XCTAssertFalse(passes.contains(result.verdict), "\(steps[index]): \(result.finding)") }
+        }
+    }
+
+    func testVectorsAreNotTestedWithLengthOne() async throws {
+        try await checkVectorLengths(sympy: false)
+        // The KroneckerProduct of two vectors added to a matrix is their outer product.
+        let lemma = "Det[A] (1 + y . Inverse[A] . x)"
+        let results = try await check([("Det[A + KroneckerProduct[x, y]]", lemma), ("Det[A + 2 KroneckerProduct[x, y]]", lemma)],
+                                      given: vectors + ["Element[A, Matrices[{n, n}, Reals]] && Det[A] != 0"])
+        XCTAssertTrue(passes.contains(results[0].verdict), results[0].finding)
+        XCTAssertEqual(results[1].verdict, .wrong, results[1].finding)
+    }
+    func testSymPyDoesNotTestVectorsWithLengthOne() async throws { try await checkVectorLengths(sympy: true) }
+
+    // MARK: Delta functions, which are zero wherever they are sampled
+
+    func testAgreementBetweenDeltaFunctionsAtTestPointsIsNoEvidence() async throws {
+        let results = try await check([("DiracDelta[a x]", "DiracDelta[x]"), ("D[HeavisideTheta[x], x]", "2 DiracDelta[x]"),
+                                       ("D[HeavisideTheta[x], x]", "DiracDelta[x]"),
+                                       ("Integrate[DiracDelta[x - a] Cos[x], {x, -Infinity, Infinity}]", "Cos[a]")],
+                                      given: ["a > 0"])
+        for result in results.prefix(2) { XCTAssertFalse(passes.contains(result.verdict), result.finding) }
+        for result in results.suffix(2) { XCTAssertTrue(passes.contains(result.verdict), result.finding) }
+    }
+
     // MARK: Assumptions about what is random that Quod can't use (Mele 2024, eq. 50)
 
     func testNoCounterexampleFromADistributionThatIsOnlyNamed() async throws {

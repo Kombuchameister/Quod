@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import cmath
+import itertools
 import math
 import random
 import re
@@ -928,6 +929,9 @@ def _check_matrix_step(
             return True
         if isinstance(ra, int) and isinstance(rb, int):
             return False
+        # A length given as a letter is never taken to be 1, or much that is false of longer vectors would pass.
+        if ra == 1 or rb == 1:
+            return False
         if isinstance(ra, int):
             dsu[rb] = ra
         elif isinstance(rb, int):
@@ -1140,9 +1144,17 @@ def _check_matrix_step(
                     if cur is None:
                         cur = nxt
                     elif nxt is not None:
-                        if not unify(cur[1], nxt[0]):
-                            shape_ok = False
-                        cur = (cur[0], nxt[1])
+                        if find_r(cur[0]) == 1 and find_r(cur[1]) == 1 and find_r(nxt[0]) != 1:
+                            cur = nxt  # A number, as from x . y, times what follows.
+                        elif find_r(cur[1]) == 1 and find_r(cur[0]) != 1 and find_r(nxt[0]) != 1:
+                            # A vector on the left stands as a row, and what comes out is a vector again.
+                            if not unify(cur[0], nxt[0]):
+                                shape_ok = False
+                            cur = (nxt[1], cur[1])
+                        else:
+                            if not unify(cur[1], nxt[0]):
+                                shape_ok = False
+                            cur = (cur[0], nxt[1])
                 return cur
             if h == "Plus":
                 cur = None
@@ -1543,7 +1555,12 @@ def _check_matrix_step(
                     if acc is None or nxt is None:
                         return None
                     if isinstance(acc, np.ndarray) and isinstance(nxt, np.ndarray):
-                        acc = acc @ nxt
+                        if acc.shape == (1, 1) and nxt.shape[0] > 1:
+                            acc = acc[0, 0] * nxt
+                        elif acc.ndim == 2 and acc.shape[0] > 1 and acc.shape[1] == 1 and nxt.shape[0] > 1:
+                            acc = (acc.T @ nxt).T
+                        else:
+                            acc = acc @ nxt
                     else:
                         acc = squeeze1(acc) * squeeze1(nxt)
                 return acc
@@ -1769,6 +1786,223 @@ def _with_timeout(seconds: float, fn: Any, default: Any = None) -> Any:
         # There is one timer, so a limit that was already running is set going again with what it has left.
         if outer > 0:
             signal.setitimer(signal.ITIMER_REAL, max(0.01, outer - (time.monotonic() - begun)))
+
+
+_CALCULUS = ("D", "Integrate", "NIntegrate", "Sum", "NSum", "Product", "Limit", "Series")
+
+
+def _ties_variables(step_asts: Sequence[Any], eq_asts: Sequence[Any], ctx: wl.WLContext) -> bool:
+    """Whether a derivative or integral is taken of a symbol that an equation ties to its variable, as D[y, x] with y == x^2.
+    Worked out, it treats the two as free of each other."""
+    # Only an equation that differentiates nothing says how one symbol depends on another.
+    names = [wl._collect_ast_symbols(e, ctx, set()) for e in eq_asts
+             if not _ast_has_head(e, {"Derivative", "Dt", *_CALCULUS})]
+
+    def linked(start: Set[str]) -> Set[str]:
+        known = set(start)
+        while True:
+            grown = known.union(*[n for n in names if n & known])
+            if grown == known:
+                return known
+            known = grown
+
+    def visit(node: Any) -> bool:
+        if isinstance(node, wl.Lst):
+            return any(visit(x) for x in node.items)
+        if not isinstance(node, wl.Call):
+            return False
+        head = node.head.name if isinstance(node.head, wl.Sym) else ""
+        if head == "Dt":
+            return True
+        if head in _CALCULUS and len(node.args) > 1:
+            by: Set[str] = set()
+            for spec in node.args[1:]:
+                if isinstance(spec, wl.Lst) and spec.items:
+                    spec = spec.items[0]
+                elif isinstance(spec, wl.Call) and isinstance(spec.head, wl.Sym) and spec.head.name == "Rule":
+                    spec = spec.args[0]
+                if isinstance(spec, wl.Sym):
+                    by.add(spec.name)
+            of = wl._collect_ast_symbols(node.args[0], ctx, set())
+            if (of - by) & linked(by):
+                return True
+        return visit(node.head) or any(visit(a) for a in node.args)
+
+    return any(visit(a) for a in list(step_asts) + list(eq_asts))
+
+
+def _under_equations(
+    equations: Sequence[sp.Equality],
+    assum_parts: Sequence[Any],
+    lhs: Any,
+    rhs: Any,
+    assump_map: Dict[str, Dict[str, Any]],
+    tol: Optional[float],
+    ctx: wl.WLContext,
+    rng: random.Random,
+    deadline: float,
+) -> Tuple[str, Dict[str, Any]]:
+    """A step checked with equations, whose left side isn't a name to solve for. It is proved from them, or compared at values that
+    meet every one of them and every assumption: some are drawn, and the rest follow from the equations. Where no such values are
+    found it stays open. As underEquations in check.wl."""
+    if not all(isinstance(x, sp.Expr) for x in (lhs, rhs)):
+        return "INCONCLUSIVE", {}
+    conditions = [c for c in list(equations) + list(assum_parts) if c is not sp.true and c is not True]
+    if any(c is sp.false or c is False or not isinstance(c, sp.Basic) for c in conditions):
+        return "INCONCLUSIVE", {}
+
+    # A function's value or a derivative is one more quantity.
+    def calls_in(exprs: Sequence[Any]) -> Set[Any]:
+        return {n for x in exprs for n in x.atoms(sp.core.function.AppliedUndef, sp.Derivative)}
+
+    def function_of(node: Any) -> Any:
+        return (node.expr if isinstance(node, sp.Derivative) else node).func
+
+    given_calls, side_calls = calls_in(conditions), calls_in([lhs, rhs])
+    # What the equations say of f at x they may say of f elsewhere too, and a value of it that they don't name can't be drawn.
+    named = {function_of(n) for n in given_calls if not function_of(n).__name__.startswith("__rsub_")}
+    if any(function_of(n) in named for n in side_calls - given_calls):
+        return "INCONCLUSIVE", {}
+    stands = {n: sp.Dummy(f"q{k}") for k, n in enumerate(sorted(given_calls | side_calls, key=str))}
+    back = {v: k for k, v in stands.items()}
+    conditions = [c.xreplace(stands) for c in conditions]
+    l, r = lhs.xreplace(stands), rhs.xreplace(stands)
+    equal = [c for c in conditions if isinstance(c, sp.Equality)]
+    other = [c for c in conditions if not isinstance(c, sp.Equality)]
+    atoms = _free_vars(conditions + [l, r])
+    eq_vars = _free_vars(equal)
+
+    # Which quantities the equations give: every choice that can be solved, so that no case of them is missed by one choice.
+    solutions: List[Tuple[Tuple[Any, ...], List[Dict[Any, Any]]]] = []
+    complete = True
+    proof_from: Optional[List[Dict[Any, Any]]] = None
+    choices = [c for k in range(min(len(equal), len(eq_vars)), 0, -1) for c in itertools.combinations(eq_vars, k)] if equal else [()]
+    for choice in choices[:30]:
+        if len(solutions) >= 6 or time.monotonic() > deadline:
+            break
+        if not choice:
+            solutions.append(((), [{}]))
+            continue
+        try:
+            found = _with_timeout(min(4.0, max(0.5, deadline - time.monotonic())), lambda: sp.solve(equal, list(choice), dict=True))
+        except Exception:
+            continue
+        if not found or not all(set(s) == set(choice) and not any(v.free_symbols & set(choice) for v in s.values()) for s in found):
+            continue
+        solutions.append((choice, found))
+        polynomial = all((q.lhs - q.rhs).is_polynomial(*choice) for q in equal)
+        complete = complete and polynomial
+        # A proof needs every solution for every value of the rest: no coefficient that could vanish.
+        if polynomial and proof_from is None:
+            try:
+                if len(choice) == 1 and len(equal) == 1:
+                    lead = sp.Poly(equal[0].lhs - equal[0].rhs, choice[0]).LC()
+                    sound = bool(lead.is_number and lead != 0)
+                else:
+                    matrix, _ = sp.linear_eq_to_matrix([q.lhs - q.rhs for q in equal], list(choice))
+                    minors = (matrix.extract(list(rows), list(range(len(choice)))).det()
+                              for rows in itertools.combinations(range(matrix.rows), len(choice)))
+                    sound = any(bool(d.is_number and d != 0) for d in itertools.islice(minors, 20))
+            except Exception:
+                sound = False
+            if sound:
+                proof_from = found
+
+    def zero(diff: Any) -> bool:
+        return _simplify_zero(diff, timeout_s=min(4.0, max(0.5, deadline - time.monotonic()))) is True
+
+    if tol is None and (zero(l - r) or (proof_from is not None and all(zero((l - r).xreplace(s)) for s in proof_from))):
+        return "VERIFIED", {}
+    if not solutions:
+        return "UNSOLVED", {}
+
+    real_only = not any(x.has(sp.I) for x in conditions + [l, r])
+
+    def fits(symbol: Any, value: Any) -> bool:
+        """Whether a value has what is declared of a symbol."""
+        props = assump_map.get(symbol.name, {})
+        re, im = value.as_real_imag()
+        real = abs(im) < sp.Float("1e-20")
+        if any(props.get(k) for k in ("positive", "negative", "nonnegative", "nonpositive", "real", "integer")) and not real:
+            return False
+        if props.get("integer") and abs(re - sp.Integer(int(round(float(re))))) > sp.Float("1e-20"):
+            return False
+        return not (props.get("positive") and not re > 0 or props.get("negative") and not re < 0
+                    or props.get("nonnegative") and re < 0 or props.get("nonpositive") and re > 0 or props.get("nonzero") and value == 0)
+
+    def attempt(choice: Tuple[Any, ...], branch: Dict[Any, Any], flipped: Set[Any]) -> Optional[Tuple[bool, Dict[Any, Any], Any, Any]]:
+        """One point: whether the sides agree there, or None where it doesn't meet the equations or has no value."""
+        drawn = _draw_point([v for v in atoms if v not in choice], assump_map, rng, flipped=frozenset(flipped))
+        point = {k: v if v.is_Integer else sp.Rational(int(round(float(v) * 100)) or 1, 100) for k, v in drawn.items()}
+        for symbol in choice:
+            value = branch[symbol].xreplace(point)
+            number = value.evalf(40)
+            if not number.is_number or number.has(sp.nan, sp.zoo, sp.oo, -sp.oo):
+                return None
+            if real_only and abs(number.as_real_imag()[1]) > sp.Float("1e-20") or not fits(symbol, number):
+                return None
+            point[symbol] = value
+        for q in equal:
+            a, b = _eval_numeric(q.lhs, point, dps=50), _eval_numeric(q.rhs, point, dps=50)
+            if a is None or b is None or isinstance(a, list) or isinstance(b, list):
+                return None
+            if not abs(a - b) <= mpmath.mpf("1e-20") * (1 + max(abs(a), abs(b))):
+                return None
+        if not all(_claim_truth(c, point) is True for c in other):
+            return None
+        lv, rv = _eval_numeric(l, point), _eval_numeric(r, point)
+        ok = _compare_numeric(lv, rv, tolerance=tol)
+        return None if ok is None else (ok, point, lv, rv)
+
+    def stage(flips: List[Any]) -> Tuple[int, Optional[Tuple[Dict[Any, Any], Any, Any, List[Any]]]]:
+        agreed = 0
+        until = min(deadline, time.monotonic() + 6.0)
+        for tries in range(40 * len(solutions)):
+            if agreed >= 8 or time.monotonic() > until:
+                break
+            flipped = [] if not flips else [flips[tries]] if tries < len(flips) else rng.sample(flips, rng.randint(1, len(flips)))
+            choice, branches = solutions[tries % len(solutions)]
+            for branch in branches:
+                try:
+                    got = _with_timeout(2.0, lambda: attempt(choice, branch, set(flipped)))
+                except Exception:
+                    got = None
+                if got is None:
+                    continue
+                if got[0]:
+                    agreed += 1
+                else:
+                    # Only what was drawn can be blamed: the rest follows from it.
+                    return agreed, (got[1], got[2], got[3], [v for v in flipped if v not in choice])
+        return agreed, None
+
+    def undeclared(v: Any) -> bool:
+        props = assump_map.get(v.name, {})
+        return not any(props.get(k) for k in ("positive", "negative", "nonnegative", "nonpositive", "integer"))
+
+    # Positive values first, then either sign for what may have either.
+    turnable = [v for v in atoms if undeclared(v)]
+    count, failed = stage([])
+    turned = 0
+    if failed is None and turnable:
+        turned, failed = stage(turnable)
+    if failed is not None:
+        point, lv, rv, flipped = failed
+        shown = {back.get(k, k): v for k, v in point.items()}
+        sides = lhs.free_symbols | rhs.free_symbols
+        at = ", ".join(f"{ctx.format_display(k)} = {_format_mp(_eval_numeric(v, {}))}" for k, v in shown.items()
+                       if (k in side_calls) or (k in sides and k not in stands))
+        info: Dict[str, Any] = {"at": at, **_format_pair(lv, rv)}
+        blamed = [v for v in flipped if not assump_map.get(v.name, {}).get("real")]
+        if blamed and count:
+            cond = sp.And(*[sp.Ge(back.get(v, v), 0, evaluate=False) for v in blamed])
+            info.update({"condition": ctx.format_display(cond), "conditionTeX": ctx.format_latex(cond), "conditionProved": False})
+            return "CONDITIONAL", info
+        return "COUNTEREXAMPLE", info
+    # Where solving may have left solutions out, agreement shows nothing.
+    if complete and count + turned:
+        return "NUMERIC_OK", {"points": count + turned, "only": "positive" if turnable and not turned else ""}
+    return "INCONCLUSIVE", {}
 
 
 def _is_plain_symbol(expr: Any) -> bool:
@@ -3099,7 +3333,16 @@ def _run_single_pass(
         # Final check expression
         tol = st.get("tolerance")
         if eq_asts_local:
-            if "left" in st and "right" in st:
+            if "left" in st and "right" in st and not _is_plain_symbol(ctx.to_sympy(wl.substitute_ast(st["left"], all_rules), evaluate=False)):
+                eq_py = ", ".join(builder.emit_expr(ea, 0, tvm) for ea in eq_asts_local)
+                left_py = builder.emit_expr(st["left"], 0, tvm)
+                right_py = builder.emit_expr(st["right"], 0, tvm)
+                lines.append("")
+                lines.append(f"eqs = [{eq_py}]")
+                check_line = (f"all({builder.use_sympy('simplify')}((({left_py}) - ({right_py})).subs(s)) == 0 "
+                              f"for s in {builder.use_sympy('solve')}(eqs, dict=True))")
+                lines.append(f"print({check_line})" if print_expr else check_line)
+            elif "left" in st and "right" in st:
                 eq_py = ", ".join(builder.emit_expr(ea, 0, tvm) for ea in eq_asts_local)
                 left_py = builder.emit_expr(st["left"], 0, tvm)
                 right_py = builder.emit_expr(st["right"], 0, tvm)
@@ -3426,8 +3669,27 @@ def _run_single_pass(
                     return make_answer("SAME_TEXT")
                 lhs_raw = ctx.to_sympy(wl.substitute_ast(st["left"], all_rules), evaluate=True)
                 rhs_expr = ctx.to_sympy(wl.substitute_ast(st["right"], all_rules), evaluate=True)
-                if not _is_plain_symbol(lhs_raw):
-                    return make_answer("UNSOLVED")
+                tied = _ties_variables([wl.substitute_ast(st["left"], all_rules), wl.substitute_ast(st["right"], all_rules)],
+                                       sub_eq_asts, ctx)
+                # The left side as written: an integral that comes to a bare symbol is no name to solve for.
+                if not _is_plain_symbol(lhs_raw) or not _is_plain_symbol(ctx.to_sympy(wl.substitute_ast(st["left"], all_rules), evaluate=False)):
+                    # Nothing to solve for: the sides are compared where the equations hold.
+                    side_asts = [wl.substitute_ast(st["left"], all_rules), wl.substitute_ast(st["right"], all_rules)]
+                    # A matrix known by name is not a number.
+                    if any(wl._collect_ast_symbols(a, ctx, set()) & declared_mat_vec for a in side_asts + sub_eq_asts):
+                        return make_answer("INCONCLUSIVE")
+                    if tied:
+                        return make_answer("INCONCLUSIVE")
+                    tag, extra = _under_equations(worked_eqs + [sp.Eq(1, 0, evaluate=False)] if auto_false else worked_eqs,
+                                                  assum_parts, lhs_raw, rhs_expr, assump_map, tol, ctx, rng, deadline)
+                    if tag == "VERIFIED":
+                        statement, _ = _build_pure_sympy_block(st)
+                        asked, decided = True, "True"
+                        if assum_state != "fine":
+                            tag = "UNSURE_ASSUMPTIONS"
+                    elif tag in ("COUNTEREXAMPLE", "CONDITIONAL") and assum_state != "fine":
+                        return make_answer("INCONCLUSIVE")
+                    return make_answer(tag, extra)
                 name = lhs_raw
 
                 # Choose auxiliary unknowns to eliminate alongside `name`
@@ -3436,6 +3698,7 @@ def _run_single_pass(
                 import itertools
                 need_aux = max(0, len(worked_eqs) - 1)
                 best_sol = None
+                best_all: List[Dict[Any, Any]] = []
                 best_score = None
                 best_aux: Tuple[sp.Symbol, ...] = ()
                 for k in range(need_aux, -1, -1):
@@ -3454,6 +3717,7 @@ def _run_single_pass(
                                     best_score = score
                                     best_sol = cand
                                     best_aux = combo
+                                    best_all = [s for s in sol if name in s and not (s[name].free_symbols & set(unknowns))]
                                 if extra_count == 0:
                                     break
                     if best_score is not None and best_score[0] == 0:
@@ -3469,9 +3733,20 @@ def _run_single_pass(
                 # Check whether a free parameter can vanish and break uniqueness
                 vanishing = _check_equations_non_vanishing(name, worked_eqs, best_sol, best_aux, assum_parts, assump_map)
 
-                diff = sp.simplify(best_sol - rhs_expr)
-                agrees = _simplify_zero(diff, timeout_s=min(5.0, max(0.5, deadline - time.monotonic())))
-                if agrees is True:
+                # A solution that an assumption rules out, as a = -2 where a > 0, is not one.
+                def excluded(solution: Dict[Any, Any]) -> bool:
+                    return any(c.xreplace(solution) is sp.false for c in assum_parts if isinstance(c, sp.core.relational.Relational))
+                allowed = [s for s in best_all if not excluded(s)]
+                if not allowed:
+                    return make_answer("INCONCLUSIVE")
+                agreeing = [_simplify_zero(sp.simplify(s[name] - rhs_expr), timeout_s=min(5.0, max(0.5, deadline - time.monotonic()))) is True
+                            for s in allowed]
+                agrees = all(agreeing)
+                # Where only some solutions give the formula, the equations don't fix the quantity: neither proved nor wrong.
+                if any(agreeing) and not agrees:
+                    return make_answer("INCONCLUSIVE")
+                best_sol = allowed[0][name]
+                if agrees:
                     if vanishing is not None:
                         decided = "False"
                         cond_tex = rf"{ctx.format_latex(vanishing)} \neq 0"
@@ -3491,9 +3766,13 @@ def _run_single_pass(
                 used_right = ctx.format_display(rhs_expr)
                 vars_list = _free_vars([lhs_expr, rhs_expr] + assum_parts)
                 own = _free_vars([lhs_expr, rhs_expr])
-                for _ in range(10 if own else 1):
+                # What was worked out as if two symbols were free of each other says nothing at any values.
+                for _ in range(0 if tied else 10 if own else 1):
                     pt = _draw_point(vars_list, assump_map, rng)
-                    if all(_eval_pred(p, pt) is not False for p in assum_parts):
+                    # What was solved for has the value the equations give it, not one drawn for it.
+                    solved_at = {k: v.xreplace({q: _as_fractions(w) for q, w in pt.items() if q not in allowed[0]}) for k, v in allowed[0].items()}
+                    checked_at = {**pt, **solved_at}
+                    if all(_eval_pred(p, checked_at) is not False for p in assum_parts):
                         lv = _eval_numeric(lhs_expr, pt)
                         rv = _eval_numeric(rhs_expr, pt)
                         ok = _compare_numeric(lv, rv, tolerance=tol)
@@ -3507,7 +3786,9 @@ def _run_single_pass(
                             }
                             extra.update(diag)
                             return make_answer("COUNTEREXAMPLE", extra)
-                return make_answer("FALSE", {"_aux_vars": best_aux})
+                # Wrong only at values that meet the equations and the assumptions, and none were found.
+                decided = ""
+                return make_answer("INCONCLUSIVE", {"_aux_vars": best_aux})
 
         # Claim step (inequality or boolean statement)
         if is_claim:
@@ -3914,11 +4195,189 @@ def _run_single_pass(
     return results
 
 
+def _stands_apart(definitions: Sequence[str], facts: Sequence[str], claim: str, premise: str, deadline: float) -> bool:
+    """Whether a premise stands apart from a claim: there are values at which the definitions and facts hold, the claim is true and
+    the premise is not. A premise that follows from the claim is the claim in another form, or part of it, and would prove it by
+    assuming it. True only when such values are found. Each unknown function may be taken to be a constant, which is one function it
+    could be, if the claim then holds whatever the other values are. Matrices and the like are not searched, so a premise about
+    them never stands apart. As quodApart in check.wl.
+
+    Values count only where every part of the claim, the premise and the facts is real and finite: a side with no value, or a
+    complex one, is not a false side. A premise that takes a root or an inverse function of the quantities never stands apart,
+    since it may differ from the claim in nothing but which branch is taken."""
+    ctx = wl.WLContext()
+    rules = [r for r in (wl.parse_rule_ast(c) for c in definitions) if r is not None]
+    fact_asts = [wl.parse_wl(c) for c in facts]
+    claim_ast, premise_ast = wl.parse_wl(claim), wl.parse_wl(premise)
+    ctx.register_running_subscripts([r.lhs for r in rules] + [r.rhs for r in rules] + fact_asts + [claim_ast, premise_ast])
+    rules = [wl.Rule(lhs=ctx.normalize_subscript_key(r.lhs), params=r.params, rhs=ctx.normalize_subscript_key(r.rhs)) for r in rules]
+    fact_asts = [ctx.normalize_subscript_key(a) for a in fact_asts]
+    claim_ast, premise_ast = ctx.normalize_subscript_key(claim_ast), ctx.normalize_subscript_key(premise_ast)
+    for a in fact_asts:
+        if isinstance(a, wl.Call) and isinstance(a.head, wl.Sym) and a.head.name == "Equal" and len(a.args) == 2:
+            lhs, rhs = a.args
+            if isinstance(lhs, wl.Sym) and lhs.name not in wl.DOMAIN_NAMES and not wl._ast_contains_sym(rhs, lhs.name):
+                rules.append(wl.Rule(lhs=lhs, params=(), rhs=rhs))
+    if wl.rules_are_circular(rules):
+        return False
+    declared = _ast_declared_mat_vec_syms(fact_asts)
+    asts = [wl.substitute_ast(a, rules) for a in [claim_ast, premise_ast] + fact_asts]
+    if any(_ast_is_mat_or_op(a, declared) for a in asts[:2]):
+        return False
+    c, e = (ctx.to_sympy(a, evaluate=True) for a in asts[:2])
+    # As written, before anything cancels: a b/b^2 has no value at b = 0.
+    written = [ctx.to_sympy(a, evaluate=False) for a in asts[:2]]
+
+    def branched(expr: Any) -> bool:
+        if not isinstance(expr, sp.Basic):
+            return False
+        for node in sp.preorder_traversal(expr):
+            if isinstance(node, sp.Pow) and node.base.free_symbols and node.exp.is_number and node.exp.doit().is_integer is not True:
+                return True
+            if isinstance(node, (sp.asin, sp.acos, sp.atan, sp.atan2, sp.acot, sp.asec, sp.acsc, sp.acosh, sp.asech, sp.LambertW, sp.arg)) and node.free_symbols:
+                return True
+        return False
+
+    if branched(written[1]) or branched(e):
+        return False
+    given: List[Any] = []
+    for a, raw in zip(asts[2:], fact_asts):
+        # What can't be read may rule any value out, unless it is about other quantities.
+        try:
+            read = _flatten_and(ctx.to_sympy(a, evaluate=True))
+        except Exception:
+            names = {s.name for s in (c.free_symbols | e.free_symbols) if isinstance(s, sp.Symbol)}
+            if any(wl._ast_contains_sym(raw, n) for n in names):
+                return False
+            continue
+        given.extend(g for g in read if g is not sp.true and g is not True)
+        written.append(ctx.to_sympy(a, evaluate=False))
+    if c is sp.false or c is False or e is sp.true or e is True:
+        return False
+
+    def constants(expr: Any, table: Dict[Any, Any]) -> Any:
+        if not isinstance(expr, sp.Basic):
+            return expr
+        return expr.replace(lambda n: _is_unknown_applied_func(n), lambda n: table[n.func]).doit()
+
+    variants = [(c, e, given, written)]
+    unknown = sorted({n.func for x in [c, e] + given if isinstance(x, sp.Basic) for n in x.atoms(sp.core.function.AppliedUndef) if _is_unknown_applied_func(n)}, key=str)
+    if unknown:
+        table = {f: sp.Rational(10 * k + 17, 10) for k, f in enumerate(unknown)}
+        fixed = constants(c, table)
+        # With a function fixed, the claim is about all values of its arguments, so none may be chosen to make it true.
+        if isinstance(fixed, sp.Equality):
+            fixed = sp.true if _with_timeout(2.0, lambda: sp.simplify(fixed.lhs - fixed.rhs)) == 0 else sp.false
+        if fixed is sp.true or fixed is True:
+            variants.append((sp.true, constants(e, table), [constants(g, table) for g in given], [constants(w, table) for w in written]))
+
+    rng = random.Random(7)
+    values = [sp.Integer(v) for v in (-3, -2, -1, 0, 1, 2, 3, 5)] + [sp.Rational(-7, 3), sp.Rational(-1, 2), sp.Rational(1, 2), sp.Rational(5, 4)]
+
+    def real(expr: Any) -> Optional[Any]:
+        """The number an expression is, where that is one real and finite number."""
+        number = sp.N(expr.doit(), 40)
+        if not number.is_number or number.has(sp.nan, sp.zoo, sp.oo, -sp.oo):
+            return None
+        re_part, im_part = number.as_real_imag()
+        return re_part if abs(im_part) < sp.Float("1e-20") else None
+
+    def defined(written: List[Any], point: Dict[sp.Symbol, Any]) -> bool:
+        for whole in written:
+            if not isinstance(whole, sp.Basic):
+                continue
+            for node in sp.preorder_traversal(whole):
+                if isinstance(node, sp.Expr) and node.free_symbols and node.free_symbols <= set(point):
+                    if real(node.xreplace(point)) is None:
+                        return False
+        return True
+
+    def differ(e: Any, point: Dict[sp.Symbol, Any]) -> bool:
+        if not isinstance(e, sp.Equality):
+            return True
+        one, two = real(e.lhs.subs(point)), real(e.rhs.subs(point))
+        return one is not None and two is not None and abs(one - two) > sp.Float("1e-20") * (1 + abs(one) + abs(two))
+
+    def witness(c: Any, e: Any, given: List[Any], written: List[Any]) -> bool:
+        if not isinstance(c, (sp.Basic, bool)) or not isinstance(e, (sp.Basic, bool)):
+            return False
+        if any(isinstance(x, sp.Basic) and x.has(sp.Derivative, sp.Integral, sp.Sum, sp.Product, sp.Limit, sp.MatrixBase, sp.MatrixExpr) for x in (c, e)):
+            return False
+        wanted = _free_vars([c, e])
+        # A fact about other quantities holds whatever these are.
+        relevant: List[Any] = []
+        while True:
+            more = [g for g in given if g not in relevant and set(_free_vars([g])) & set(wanted)]
+            if not more:
+                break
+            relevant.extend(more)
+            wanted = _free_vars([c, e] + relevant)
+
+        def holds(point: Dict[sp.Symbol, Any], claim_known: bool) -> bool:
+            if any(v.is_real is not True for v in point.values()):
+                return False
+            if any(_eval_pred(g, point) is not True for g in relevant):
+                return False
+            if not claim_known and _claim_truth(c.subs(point) if isinstance(c, sp.Basic) else c, {}, exactly=True) is not True:
+                return False
+            # The claim and the premise are written first, then the facts, of which the relevant ones count.
+            if not defined(written[:2] + [w for w in written[2:] if set(_free_vars([w])) & set(wanted)], point):
+                return False
+            return _claim_truth(e.subs(point) if isinstance(e, sp.Basic) else e, {}, exactly=True) is False and differ(e, point)
+
+        # An inequality, or a claim that always holds, is met at plain points.
+        for _ in range(60):
+            if time.monotonic() > deadline:
+                return False
+            if holds({v: rng.choice(values) for v in wanted}, claim_known=False):
+                return True
+        # An equation is met by solving it for one of its symbols.
+        if not isinstance(c, sp.Equality):
+            return False
+        for name in _free_vars([c]):
+            try:
+                solutions = _with_timeout(2.0, lambda: sp.solve(c.lhs - c.rhs, name, dict=False), default=[]) or []
+            except NotImplementedError:
+                continue
+            others = [v for v in wanted if v != name]
+            for solution in solutions[:4]:
+                if not isinstance(solution, sp.Expr) or solution.has(sp.Piecewise):
+                    continue
+                for _ in range(12):
+                    if time.monotonic() > deadline:
+                        return False
+                    point = {v: rng.choice(values) for v in others}
+                    value = solution.subs(point)
+                    if not value.is_number or value.is_real is not True:
+                        continue
+                    point[name] = value
+                    off = _with_timeout(1.0, lambda: sp.simplify(c.lhs.subs(point) - c.rhs.subs(point)))
+                    if off == 0 and holds(point, claim_known=True):
+                        return True
+        return False
+
+    for variant in variants:
+        if _with_timeout(min(5.0, max(0.0, deadline - time.monotonic())), lambda v=variant: witness(*v), default=False):
+            return True
+    return False
+
+
 def run_check(payload: Dict[str, Any], time_limit: int = 90) -> Any:
     deadline = time.monotonic() + max(5.0, float(time_limit) - 5.0)
     if "passes" in payload:
         out = []
         for p in payload["passes"]:
+            # A premise that only the selection states is tried only where it stands apart from the claim.
+            apart = p.get("apart")
+            if apart:
+                try:
+                    apart_from_claim = time.monotonic() < deadline - 5 and _stands_apart(
+                        apart["definitions"], apart["facts"], apart["claim"], apart["premise"], deadline - 3)
+                except Exception:
+                    apart_from_claim = False
+                if not apart_from_claim:
+                    out.append([{"tag": "NOT_APART"}])
+                    continue
             out.append(_run_single_pass(
                 p.get("definitions", []),
                 p.get("assumptions", []),

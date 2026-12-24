@@ -239,7 +239,9 @@ public enum Checker {
         let checkable = steps.filter { $0.claim != nil || (!$0.left.isEmpty && !$0.right.isEmpty) || !$0.equations.isEmpty }
         guard !checkable.isEmpty else { return (steps.map { StepResult(step: $0, verdict: .unchecked, finding: $0.note) }, nil, [:], "") }
         let enabled = context.filter(\.isEnabled)
-        let grounded = enabled.filter(\.grounding.isGrounded)
+        let routine = Routine.items(in: enabled, for: checkable)
+        let grounded = enabled.filter { $0.grounding.isGrounded || routine[$0.id] != nil }
+        let apart = Premise.apart(checkable, grounded)
         let ran: String
         let answer: WolframRunner.Answer
         let all: [JSONValue]
@@ -247,17 +249,31 @@ public enum Checker {
         // What rests on something that isn't in the paper is only conditional, unless it holds without that too.
         // Both together have to end before the script is stopped at 90 seconds, or nothing at all would be known.
         // Run both passes inside a single Wolfram kernel invocation to avoid cold-starting two kernels in parallel.
-        if grounded.count < enabled.count {
-            ran = try script(asking: "(* With everything listed, and again with only what the paper states. *)\n\"[\" <> " + call(steps: checkable, context: enabled, seconds: 50)
-                             + " <> \",\" <> " + call(steps: checkable, context: grounded, seconds: 28) + " <> \"]\"")
+        if grounded.count < enabled.count || !apart.premises.isEmpty {
+            var asked = [call(steps: checkable, context: enabled, seconds: 50), call(steps: apart.steps, context: apart.context, seconds: 28)]
+            // Each equation that only the selection states is tried by itself, if it is not the claim again and there is still time.
+            for premise in apart.premises {
+                let (step, context) = premise.trial(checkable, apart.steps, apart.context)
+                asked.append("""
+                TimeConstrained[If[quodApart[
+                  Hold[\(apart.context.filter { $0.kind == .definition }.map(\.code).joined(separator: ", "))],
+                  Hold[\(apart.context.filter { $0.kind != .definition }.map(\.code).joined(separator: ", "))],
+                  Hold[\(Premise.claim(of: step) ?? "")],
+                  Hold[\(premise.says)]],
+                  \(call(steps: [step], context: context, seconds: 8)),
+                  "[null]"], Max[0.1, quodEnd - AbsoluteTime[]], "[null]"]
+                """)
+            }
+            ran = try script(asking: "(* With everything listed, and again with only what the paper states or is routine. *)\n"
+                             + "With[{quodEnd = AbsoluteTime[] + 80},\n\"[\" <> " + asked.joined(separator: " <> \",\" <> ") + " <> \"]\"]")
             answer = try await runner.run(ran)
-            guard let pair = try? JSONValue.parse(Data(answer.text.utf8)).arrayValue, pair.count == 2,
-                  let fullList = pair[0].arrayValue, fullList.count == checkable.count,
-                  let groundedList = pair[1].arrayValue, groundedList.count == checkable.count else {
+            guard let parts = try? JSONValue.parse(Data(answer.text.utf8)).arrayValue, parts.count == asked.count,
+                  let fullList = parts[0].arrayValue, fullList.count == checkable.count,
+                  let groundedList = parts[1].arrayValue, groundedList.count == checkable.count else {
                 throw QuodError("Wolfram's answer couldn't be read.")
             }
             all = fullList
-            without = groundedList
+            without = Premise.best(groundedList, apart.premises, parts.dropFirst(2).map { $0.arrayValue?.first })
         } else {
             ran = try script(steps: checkable, context: enabled)
             answer = try await runner.run(ran)
@@ -274,7 +290,7 @@ public enum Checker {
             for (id, tex) in zip(step.equations, all[index]["givenTeX"]?.arrayValue ?? []) {
                 if let equation = enabled.first(where: { $0.id == id }), let read = tex.text { shown[equation.code] = tidy(read) }
             }
-            results[step.id] = judge(step, all[index], without: without?[index], context: enabled, missing: missing, shown: shown)
+            results[step.id] = judge(step, all[index], without: without?[index], context: enabled, missing: missing, shown: shown, routine: routine, held: apart.held)
         }
         return (steps.map { results[$0.id] ?? StepResult(step: $0, verdict: .unchecked, finding: $0.note.isEmpty ? "There is nothing here Wolfram can check." : $0.note) }, answer, shown, ran)
     }
@@ -289,12 +305,14 @@ public enum Checker {
         let checkable = steps.filter { ($0.claim != nil || (!$0.left.isEmpty && !$0.right.isEmpty) || !$0.equations.isEmpty) && !hasAverage($0) }
         guard !checkable.isEmpty else { return (steps.map(unchecked), nil, [:], "") }
         let enabled = context.filter { $0.isEnabled && !speaksOfAverages($0.code) }
-        let grounded = enabled.filter(\.grounding.isGrounded)
+        let routine = Routine.items(in: enabled, for: checkable)
+        let grounded = enabled.filter { $0.grounding.isGrounded || routine[$0.id] != nil }
 
-        func passJSON(_ ctx: [ContextItem]) -> JSONValue {
+        let apart = Premise.apart(checkable, grounded)
+        func passJSON(_ ctx: [ContextItem], _ checked: [PlannedStep]) -> JSONValue {
             let defs = ctx.filter { $0.kind == .definition }.map { JSONValue.string($0.code) }
-            let assums = assumed(checkable, ctx).map { JSONValue.string($0.code) }
-            let stepVals = checkable.map { step -> JSONValue in
+            let assums = assumed(checked, ctx).map { JSONValue.string($0.code) }
+            let stepVals = checked.map { step -> JSONValue in
                 var fields: [String: JSONValue] = [:]
                 if !step.equations.isEmpty {
                     let used = step.equations.compactMap { id in ctx.first { $0.id == id && $0.isEnabled }?.code }
@@ -328,21 +346,29 @@ public enum Checker {
         let answer: SymPyRunner.Answer
         let all: [JSONValue]
         let without: [JSONValue]?
-        if grounded.count < enabled.count {
-            let request: JSONValue = .object([
-                "mode": .string("check"),
-                "passes": .array([passJSON(enabled), passJSON(grounded)]),
-            ])
-            answer = try await runner.run(request: request, requirePlot: false)
-            guard let pair = try? JSONValue.parse(Data(answer.text.utf8)).arrayValue, pair.count == 2,
-                  let fullList = pair[0].arrayValue, fullList.count == checkable.count,
-                  let groundedList = pair[1].arrayValue, groundedList.count == checkable.count else {
+        if grounded.count < enabled.count || !apart.premises.isEmpty {
+            var passes = [passJSON(enabled, checkable), passJSON(apart.context, apart.steps)]
+            for premise in apart.premises {
+                let (step, context) = premise.trial(checkable, apart.steps, apart.context)
+                guard case .object(var pass) = passJSON(context, [step]) else { continue }
+                pass["apart"] = .object([
+                    "definitions": .array(apart.context.filter { $0.kind == .definition }.map { .string($0.code) }),
+                    "facts": .array(apart.context.filter { $0.kind != .definition }.map { .string($0.code) }),
+                    "claim": .string(Premise.claim(of: step) ?? ""),
+                    "premise": .string(premise.says),
+                ])
+                passes.append(.object(pass))
+            }
+            answer = try await runner.run(request: .object(["mode": .string("check"), "passes": .array(passes)]), requirePlot: false)
+            guard let parts = try? JSONValue.parse(Data(answer.text.utf8)).arrayValue, parts.count == passes.count,
+                  let fullList = parts[0].arrayValue, fullList.count == checkable.count,
+                  let groundedList = parts[1].arrayValue, groundedList.count == checkable.count else {
                 throw QuodError("SymPy's answer couldn't be read.")
             }
             all = fullList
-            without = groundedList
+            without = Premise.best(groundedList, apart.premises, parts.dropFirst(2).map { $0.arrayValue?.first })
         } else {
-            var base = passJSON(enabled)
+            var base = passJSON(enabled, checkable)
             if case .object(var dict) = base {
                 dict["mode"] = .string("check")
                 base = .object(dict)
@@ -364,7 +390,7 @@ public enum Checker {
             for (id, tex) in zip(step.equations, all[index]["givenTeX"]?.arrayValue ?? []) {
                 if let equation = enabled.first(where: { $0.id == id }), let read = tex.text { shown[equation.code] = tidy(read) }
             }
-            results[step.id] = judge(step, all[index], without: without?[index], context: enabled, missing: missing, shown: shown, backendName: "SymPy")
+            results[step.id] = judge(step, all[index], without: without?[index], context: enabled, missing: missing, shown: shown, routine: routine, held: apart.held, backendName: "SymPy")
         }
         let standalone = all[0]["standaloneScript"]?.stringValue ?? ""
         return (steps.map { results[$0.id] ?? unchecked($0) }, answer, shown, standalone)
@@ -385,7 +411,8 @@ public enum Checker {
     static let passing: Set<String> = ["VERIFIED", "NUMERIC_OK", "BY_DEFINITION", "BY_ASSUMPTION"]
 
     static func judge(_ step: PlannedStep, _ answer: JSONValue, without: JSONValue?, context: [ContextItem], missing: [MissingContext],
-                      shown: [String: String] = [:], backendName: String = "Wolfram") -> StepResult {
+                      shown: [String: String] = [:], routine: [String: Routine]? = nil, held: Set<String> = [], backendName: String = "Wolfram") -> StepResult {
+        let routine = routine ?? Routine.items(in: context, for: [step])
         func text(_ key: String) -> String { answer[key]?.stringValue ?? "" }
         var tag = text("tag")
         var result = StepResult(step: step, verdict: .unchecked, finding: "", readLeft: tidy(text("readLeft")), readRight: tidy(text("readRight")),
@@ -407,7 +434,7 @@ public enum Checker {
         var rests: [ContextItem] = []
         if passing.contains(tag), let other = without?["tag"]?.stringValue {
             if passing.contains(other) { tag = other } else {
-                let used = context.filter { !$0.grounding.isGrounded }
+                let used = context.filter { (!$0.grounding.isGrounded && routine[$0.id] == nil) || held.contains($0.id) }
                 let named = used.filter { step.uses.contains($0.id) || step.equations.contains($0.id) }
                 rests = named.isEmpty ? used : named
             }
@@ -514,6 +541,8 @@ public enum Checker {
             result.finding = "\(backendName) couldn't evaluate the two sides in time."
         case "UNDEFINED":
             result.finding = "One side has no finite value in \(backendName), for example because an integral diverges."
+        case "DELTA":
+            result.finding = "A delta function is zero at every test point, so agreement there shows nothing, and \(backendName) could not prove the step."
         case "SHAPES":
             result.finding = "The two sides have different dimensions."
         case "UNSOLVED":
@@ -550,9 +579,18 @@ let densities = (answer["densityTeX"]?.arrayValue ?? []).compactMap(\.text).map(
                 Evidence(label: "Without what Quod did not find in the paper: both sides at test values", code: $0.code, returned: $0.returned)
             }
             result.verdict = .conditional
-            result.finding += step.equations.isEmpty
-                ? " It relies on " + rests.map { "$\(shown[$0.code] ?? $0.latex)$" }.joined(separator: ", ") + ", which Quod didn't find in the paper."
-                : " It relies on what is marked Not in Paper."
+            func named(_ items: [ContextItem]) -> String { items.map { "$\(shown[$0.code] ?? $0.latex)$" }.joined(separator: ", ") }
+            let missed = rests.filter { !$0.grounding.isGrounded }, stated = rests.filter(\.grounding.isGrounded)
+            if !missed.isEmpty { result.finding += " It relies on \(named(missed)), which Quod didn't find in the paper." }
+            if !stated.isEmpty {
+                result.finding += " It relies on \(named(stated)), which only your selection states. Quod could not rule out that this is the claim in another form."
+            }
+        }
+        // What was added as routine is part of the result, so that it can be seen without looking through the context.
+        if [.verified, .numeric, .approximate, .conditional].contains(result.verdict) {
+            let taken = context.compactMap { item in routine[item.id].flatMap { $0.concerns(step, context) || step.uses.contains(item.id) ? $0 : nil } }
+            let sentence = Routine.sentence(taken)
+            if !sentence.isEmpty { result.finding += " " + sentence }
         }
         if !evidence.isEmpty { result.evidence = evidence }
         if !step.equations.isEmpty {

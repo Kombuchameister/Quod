@@ -170,9 +170,11 @@ enum Planner {
                 return nil
             }
             let quote = item["quote"]?.text ?? ""
-            let found = item["source"]?.stringValue == "inferred" ? .notFound
+            let source = item["source"]?.stringValue
+            // What the selection says is read from the same picture as the steps, so it needs no quote to be found there.
+            let found = source == "inferred" ? .notFound : source == "selection" && quote.isEmpty ? .screen
                 : grounding(of: quote, hint: item["page"]?.intValue ?? page, paper: paper, screen: screen)
-            if item["source"]?.stringValue == "selection" { selected.insert(item["id"]?.text ?? "c\(offset + 1)") }
+            if source == "selection" { selected.insert(item["id"]?.text ?? "c\(offset + 1)") }
             return ContextItem(id: item["id"]?.text ?? "c\(offset + 1)", kind: kind, latex: bare(item["latex"]?.text ?? wolfram), symbol: symbol,
                                parameters: item["parameters"]?.arrayValue?.compactMap(\.text) ?? [], wolfram: wolfram, quote: quote, grounding: found)
         }
