@@ -18,7 +18,7 @@ What is missing or weak in Quod, and what has to be done about it before each st
 | Checking | | | |
 | Reading | | P1, P2, P3, P4, P5 | |
 | Distribution | D1 | D6 | |
-| App | | A4, A17 | A5 |
+| App | | A4 | A5 |
 | Documentation | | | |
 
 Quod is meant to be built from source. A signed download and tests on other Macs are not planned, so S2, S5, D2 and D5 were dropped.
@@ -113,8 +113,7 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 - [x] **A14. A clipboard check could take an unrelated paper.** The document in the frontmost window is now sent without asking only if the copied text, of at least 20 letters and digits, stands in it. Otherwise, as for a short formula, LaTeX or a picture, Quod names the document and asks. Return leaves it out. The same goes for plots. (`31c3ae4`)
 - [x] **A15. A PDF attached to a clipboard result could be tied to an unrelated window.** It is now used for that result only, and **Remove and Check Again** goes back to what the result had before. The same goes for a result opened from History. For a selection on the screen, the PDF is still remembered for its window. (`aba8ce3`)
 - [x] **A16. Quod found no paper in Firefox.** Firefox shows other apps its page only while one of them asks for it. Quod now asks while it looks for the paper, and then takes this back, unless VoiceOver or another app had asked before. Local PDFs, a paper on arXiv and an ordinary web page were found, with several tabs and two windows, and right after Firefox started. Other browsers with Firefox's engine, such as Zen, are treated the same way but were not tried. (`e3b12b9`)
-- [ ] **A17. A picture of the screen that macOS never delivers would hold up a check.** This was seen once, when two programs took pictures of a window at the same moment. Quod sets no time limit there.
-  *Done when:* a check ends with a message if macOS gives no picture within a few seconds.
+- [x] **A17. A picture of the screen that macOS never delivers held up a check forever.** This happens when two programs take pictures at the same moment, and lasts until one of them quits. A check or plot now ends after 8 seconds and says to quit Quod and open it again. If only the picture of the window is missing, Quod goes on without it. Tried with two programs that blocked each other. (`0576e4b`)
 
 ## Documentation
 
