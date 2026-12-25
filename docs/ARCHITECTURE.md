@@ -70,7 +70,7 @@ Everything is in `~/Library/Application Support/Quod`: the history (`History`), 
 
 - `swift test` runs everything and asks no model. Tests for an engine that is not installed are skipped. The free Wolfram Engine allows two kernels at a time, so do not run several Wolfram test groups at once.
 - GitHub runs the tests on every push, without Wolfram, with SymPy on Python 3.9 and 3.13 (`.github/workflows/tests.yml`).
-- `Scripts/papers.py replay` checks recorded readings of real papers again, together with a false version of every step. The recordings are not in the repository. A run on all equations puts its counts into `docs/benchmark.json`.
+- `Scripts/papers.py replay` checks recorded readings of real papers again, together with false versions of every step: a wrong factor, sign or limit, or the other branch of a root. It also runs the textbook identities in `Scripts/textbook.json`. The recordings are not in the repository. A run on all equations puts its counts into `docs/benchmark.json`.
 - `Scripts/papers.py record` and `Scripts/evaluate.py` ask a model and use your plan or API key.
 
 `Scripts/make_icon.swift` draws the app icon. `Scripts/demo/make.sh` makes the README's demo from recorded answers, with Quod's own panels on a drawn desktop.

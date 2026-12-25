@@ -15,10 +15,10 @@ What is missing or weak in Quod, and what has to be done about it before each st
 | Area | Public repository | Next | Later |
 |---|---|---|---|
 | Setup | | | |
-| Checking | | | C17 |
+| Checking | | | |
 | Reading | | P1, P2, P3, P4, P5 | |
 | Distribution | D1 | D6 | |
-| App | | A4 | A5 |
+| App | | A4, A17 | A5 |
 | Documentation | | | |
 
 Quod is meant to be built from source. A signed download and tests on other Macs are not planned, so S2, S5, D2 and D5 were dropped.
@@ -61,8 +61,7 @@ Recorded answers for 21 equations from papers, checked again without a model. A 
 - [x] **C14. The script exported for SymPy could disagree with the check.** It kept some assumptions only as comments and took the first of several solutions, so it could print `True` where the check found several cases. Each step is now a short script of its own, made from the answer that decided it, and Quod runs it before showing it. Where it prints something else than the check found, as for a condition or one of several solutions, the step is only listed as a comment. Quod's result stands above each step. (`99be196`)
 - [x] **C15. The figures could hide a missing trial.** `Scripts/papers.py` counted the false steps it planned, not those that were tried, and a side that is zero in disguise did not change. Every step is now followed by its number. Steps that were not run, came back without a verdict, did not change or have no false version are counted on their own, and the totals must add up. The counts of a full run are in [benchmark.json](benchmark.json), with the revision, the engine and the instructions the model had. (`3a778d3`)
 - [x] **C16. Text in a formula was run as Python code with SymPy.** SymPy evaluates text that its functions are given, so text that a paper got the model to write into a formula ran in the sandbox, and also in the exported script, which has no sandbox. Text that is no plain name is now refused before SymPy gets it. An older way to write scripts, which copied the model's code, is gone. (`99be196`)
-- [ ] **C17. The false steps are of few kinds.** Most are off by a constant factor. Wrong signs, wrong limits of a sum or an integral, and wrong branches of a root are harder to catch and are not counted.
-  *Done when:* the benchmark has false steps of these kinds, with a figure for each.
+- [x] **C17. The false steps were of one kind.** They were all off by a constant factor or had a comparison turned round. `Scripts/papers.py` now also gives each recorded step a wrong sign, wrong limits or the other branch of a root, where it has one. Wolfram calls 26 of 40 wrong signs and 4 of 8 wrong limits wrong, and SymPy 16 and 1. The rest is left open, and none passes. The papers have only one step with a root, and both engines catch the wrong branch there. So there are also 36 textbook identities, 12 for each of these three kinds, in `Scripts/textbook.json`. They were written before either engine saw them. Wolfram calls 35 of the false versions wrong and SymPy 33, and none passes. No true one is called wrong. (`654d5b0`)
 
 ## Reading the page
 
@@ -99,7 +98,7 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 - [x] **A1. There was no app icon.** Fixed: `Scripts/make_icon.swift` draws one, a Q whose tail is the square that ends a proof, and `build.sh` puts it in the bundle. The menu bar shows the same mark in one colour.
 - [x] **A2. Nothing in the app said what is sent before the first check.** It now says so once for each provider, names who receives it, and sends nothing if the answer is no.
 - [x] **A3. There was no About window.** The menu now has one, with the version, the license and where to report a problem.
-- [ ] **A4. The live app has not been tested as a whole since the latest changes to the checker.** The list is in [LIVE_TESTS.md](LIVE_TESTS.md). Done so far: Quod finds and reads the sample page in Preview, Safari and Chrome. Open: Firefox, where the one try found no paper, Zotero, Skim, two displays, light mode, and everything that needs a model request.
+- [ ] **A4. The live app has not been tested as a whole since the latest changes to the checker.** The list is in [LIVE_TESTS.md](LIVE_TESTS.md). Done so far: Quod finds and reads a paper in Preview, Safari, Chrome, Firefox and Zotero, and the setup guide, a result and a plot look right in light mode. Open: Skim, two displays, Settings and History in light mode, and everything that needs a model request.
   *Done when:* the whole list has been gone through.
 - [ ] **A5. Use with VoiceOver has not been tried by ear.** Low priority: take it after the other entries under Later. The selection can now be made with the keyboard, results are announced, and a test checks that every control in the result window and the setup guide has a name.
   *Done when:* a check has been made, read and corrected with VoiceOver on (step 8 of [LIVE_TESTS.md](LIVE_TESTS.md)).
@@ -113,6 +112,9 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 - [x] **A13. History could pair a result with the wrong paper, and clearing it could leave files behind.** A result and its selection are now saved together, and only once the new result is there. So an entry opened again has the paper it was made with, also after a PDF was attached or removed, or after that failed. Clearing removes every file of the history by its name, even if the index can not be read, and says so if some are still there. (`31c3ae4`)
 - [x] **A14. A clipboard check could take an unrelated paper.** The document in the frontmost window is now sent without asking only if the copied text, of at least 20 letters and digits, stands in it. Otherwise, as for a short formula, LaTeX or a picture, Quod names the document and asks. Return leaves it out. The same goes for plots. (`31c3ae4`)
 - [x] **A15. A PDF attached to a clipboard result could be tied to an unrelated window.** It is now used for that result only, and **Remove and Check Again** goes back to what the result had before. The same goes for a result opened from History. For a selection on the screen, the PDF is still remembered for its window. (`aba8ce3`)
+- [x] **A16. Quod found no paper in Firefox.** Firefox shows other apps its page only while one of them asks for it. Quod now asks while it looks for the paper, and then takes this back, unless VoiceOver or another app had asked before. Local PDFs, a paper on arXiv and an ordinary web page were found, with several tabs and two windows, and right after Firefox started. Other browsers with Firefox's engine, such as Zen, are treated the same way but were not tried. (`e3b12b9`)
+- [ ] **A17. A picture of the screen that macOS never delivers would hold up a check.** This was seen once, when two programs took pictures of a window at the same moment. Quod sets no time limit there.
+  *Done when:* a check ends with a message if macOS gives no picture within a few seconds.
 
 ## Documentation
 

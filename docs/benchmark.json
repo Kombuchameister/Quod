@@ -1,7 +1,7 @@
 {
  "sympy": {
   "date": "2026-12-25",
-  "revision": "99be196",
+  "revision": "654d5b0",
   "engines": [
    "SymPy 1.14.0"
   ],
@@ -29,11 +29,67 @@
    "unchecked": 14,
    "needsContext": 10,
    "no false version": 1
+  },
+  "falseStepsOfOtherKinds": {
+   "sign": {
+    "all": 42,
+    "wrong": 16,
+    "unchecked": 12,
+    "needsContext": 12,
+    "unchanged": 2
+   },
+   "limits": {
+    "all": 8,
+    "unchecked": 4,
+    "needsContext": 3,
+    "wrong": 1
+   },
+   "root": {
+    "all": 1,
+    "wrong": 1
+   }
+  },
+  "textbookTrue": {
+   "sign": {
+    "all": 12,
+    "verified": 7,
+    "numeric": 2,
+    "conditional": 2,
+    "unchecked": 1
+   },
+   "limits": {
+    "all": 12,
+    "verified": 10,
+    "conditional": 2
+   },
+   "root": {
+    "all": 12,
+    "numeric": 4,
+    "conditional": 4,
+    "verified": 3,
+    "unchecked": 1
+   }
+  },
+  "textbookFalse": {
+   "sign": {
+    "all": 12,
+    "wrong": 10,
+    "unchecked": 2
+   },
+   "limits": {
+    "all": 12,
+    "wrong": 12
+   },
+   "root": {
+    "all": 12,
+    "wrong": 11,
+    "unchecked": 1
+   }
   }
  },
  "wolfram": {
   "date": "2026-12-25",
-  "revision": "99be196",
+  "revision": "654d5b0",
   "engines": [
    "Mathematica 13.2.1"
   ],
@@ -61,6 +117,59 @@
    "needsContext": 7,
    "unchecked": 3,
    "no false version": 1
+  },
+  "falseStepsOfOtherKinds": {
+   "sign": {
+    "all": 42,
+    "wrong": 26,
+    "needsContext": 7,
+    "unchecked": 7,
+    "unchanged": 2
+   },
+   "limits": {
+    "all": 8,
+    "wrong": 4,
+    "needsContext": 2,
+    "unchecked": 2
+   },
+   "root": {
+    "all": 1,
+    "wrong": 1
+   }
+  },
+  "textbookTrue": {
+   "sign": {
+    "all": 12,
+    "verified": 10,
+    "numeric": 1,
+    "conditional": 1
+   },
+   "limits": {
+    "all": 12,
+    "verified": 10,
+    "conditional": 2
+   },
+   "root": {
+    "all": 12,
+    "verified": 6,
+    "conditional": 5,
+    "numeric": 1
+   }
+  },
+  "textbookFalse": {
+   "sign": {
+    "all": 12,
+    "wrong": 11,
+    "needsContext": 1
+   },
+   "limits": {
+    "all": 12,
+    "wrong": 12
+   },
+   "root": {
+    "all": 12,
+    "wrong": 12
+   }
   }
  }
 }

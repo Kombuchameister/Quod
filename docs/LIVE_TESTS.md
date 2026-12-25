@@ -30,3 +30,7 @@ Each of these makes one to three requests on your plan or API key.
 |---|---|---|---|
 | 2026-12-25 | after `c09449b` | Step 1, sample page in Preview, Safari and Chrome | Found, 1 page, with pictures |
 | 2026-12-25 | after `c09449b` | Step 1, sample page in Firefox 162 | No paper, just after Firefox started. Could not be repeated, as its window opened on another Space |
+| 2026-12-25 | `9988685` | Step 1, a paper in Zotero | Found, 40 pages, with pictures |
+| 2026-12-25 | `9988685` | Step 1, a local PDF in Firefox | No paper in three tries. Firefox does not say which document it shows unless it is asked to (A16) |
+| 2026-12-25 | `9988685` | Step 4, setup guide, result and plot in light mode, drawn by the tests and not in the running app | Nothing wrong |
+| 2026-12-25 | `e3b12b9` | Step 1 in Firefox: two local PDFs, an arXiv page and an arXiv PDF in several tabs, a second window, right after the start | Found each time, with all pages and pictures |
