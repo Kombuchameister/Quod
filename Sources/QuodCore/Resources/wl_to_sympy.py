@@ -1,6 +1,6 @@
 """Pure-Python Wolfram Language lexer, parser, AST transformer, and SymPy builder.
 
-No eval() or exec() is ever used.
+Nothing that is read here is run as code: no eval() or exec() is used, and text goes no further than plain_text().
 """
 from __future__ import annotations
 
@@ -1737,7 +1737,7 @@ class WLContext:
         if isinstance(node, Num):
             return self._parse_number(node)
         if isinstance(node, Str):
-            return node.value
+            return plain_text(node.value)
         if isinstance(node, Lst):
             items = [self.to_sympy(x, evaluate=evaluate) for x in node.items]
             # Rectangular 2D list of non-lists -> Matrix
@@ -2389,6 +2389,14 @@ def _collect_ast_symbols(node: Any, ctx: WLContext, defined_funcs: Set[str]) -> 
     return out
 
 
+def plain_text(value: str) -> str:
+    """Text that stands in a formula, if it is a plain name. SymPy runs text that one of its functions is given as Python code, so no other
+    text may reach it, neither here nor in a script that someone runs."""
+    if not re.fullmatch(r"[\w ]*", value):
+        raise WLParseError("This formula has text in it that is no plain name.")
+    return value
+
+
 class PyCodeBuilder:
     """Emits clean, standalone pure-SymPy Python code from normalized WL ASTs."""
 
@@ -2515,7 +2523,7 @@ class PyCodeBuilder:
         if isinstance(node, Num):
             return self._emit_num(node.raw)
         if isinstance(node, Str):
-            return repr(node.value), _OP_PREC["Primary"]
+            return repr(plain_text(node.value)), _OP_PREC["Primary"]
         if isinstance(node, Lst):
             items = ", ".join(self.emit_expr(x, 0, tvm) for x in node.items)
             return f"[{items}]", _OP_PREC["Primary"]
@@ -2595,6 +2603,9 @@ class PyCodeBuilder:
                 return "-" + "*".join(parts[1:]), _OP_PREC["Unary"]
             return "*".join(parts), _OP_PREC["Times"]
 
+        if h == "Divide" and len(args) == 2 and all(isinstance(a, Num) and re.fullmatch(r"-?\d+", a.raw) for a in args):
+            # Python makes a rounded number of 1/3.
+            return f"{self.use_sympy('Rational')}({args[0].raw}, {args[1].raw})", _OP_PREC["Primary"]
         if h == "Divide" and len(args) == 2:
             num = self.emit_expr(args[0], _OP_PREC["Divide"], tvm)
             den = self.emit_expr(args[1], _OP_PREC["Divide"] + 1, tvm)

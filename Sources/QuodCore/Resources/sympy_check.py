@@ -1,6 +1,7 @@
 """SymPy-based mathematical verification engine mirroring check.wl's JSON contract."""
 from __future__ import annotations
 
+import ast as python_ast
 import cmath
 import functools
 import itertools
@@ -7450,6 +7451,24 @@ def _with_averages(definitions: Sequence[str], assumptions: Sequence[str], steps
     return out
 
 
+def _what_it_prints(script: str) -> str:
+    """The last word that a script written here prints, or nothing if it fails. It is run as whoever opens it would run it, but only if it
+    uses nothing besides SymPy: it is made from a formula that a model read."""
+    tree = python_ast.parse(script)
+    for node in python_ast.walk(tree):
+        name = node.id if isinstance(node, python_ast.Name) else node.attr if isinstance(node, python_ast.Attribute) else ""
+        if name.startswith("__") or isinstance(node, (python_ast.Import, python_ast.FunctionDef, python_ast.ClassDef)) or isinstance(node, python_ast.ImportFrom) and node.module != "sympy" \
+                or isinstance(node, python_ast.Constant) and isinstance(node.value, str) and not re.fullmatch(r"[\w .+-]*", node.value):
+            return ""
+    printed: List[str] = []
+    known = {"__import__": __import__, "print": lambda *said: printed.extend(map(str, said)), "abs": abs, "all": all, "bool": bool, "max": max}
+    try:
+        exec(compile(tree, "script", "exec"), {"__builtins__": known})
+    except Exception:
+        return ""
+    return printed[-1] if printed else ""
+
+
 def _blank_answer() -> Dict[str, Any]:
     blank = {k: "" for k in ("statement", "decided", "evaluated", "evaluatedResult", "readLeft", "readRight", "usedLeft", "usedRight", "solvedTeX", "workedTeX")}
     return {"asWritten": False, "givenTeX": [], "seconds": 0, **blank}
@@ -7465,8 +7484,9 @@ def _run_single_pass(
     deadline: float,
     settled: Optional[Dict[int, Dict[str, Any]]] = None,
     replaced: Optional[Dict[int, Any]] = None,
+    scripted: bool = False,
 ) -> List[Dict[str, Any]]:
-    """One answer for each step. The facts and the sides may be ASTs. Steps that are settled already are only written as maths here.
+    """One answer for each step, with a script of it if `scripted`. The facts and the sides may be ASTs. Steps that are settled already are only written as maths here.
     `replaced` has what some of the facts come to, such as those that name a distribution. They are shown as they were."""
     ctx = wl.WLContext()
     rng = random.Random(1)
@@ -7687,8 +7707,9 @@ def _run_single_pass(
         include_imports: bool = False,
         aux_vars: Sequence[sp.Symbol] = (),
         print_expr: bool = False,
+        point: Optional[Dict[sp.Symbol, sp.Rational]] = None,
     ) -> Tuple[str, Optional[wl.PyCodeBuilder]]:
-        """Build a compact, unexpanded, pure-SymPy verification block (Option A)."""
+        """Build a compact, unexpanded, pure-SymPy verification block (Option A). With a `point`, the step is tested at its values."""
         defined_consts = {r.lhs.name for r in rules if not r.params and isinstance(r.lhs, wl.Sym)}
         defined_funcs = {r.lhs.name for r in rules if r.params and isinstance(r.lhs, wl.Sym)}
 
@@ -7743,8 +7764,8 @@ def _run_single_pass(
             if ts_name not in free_raw_names:
                 free_raw_names.append(ts_name)
 
-        for ast in step_raw + [r.rhs for r in used_rules]:
-            free_raw_names += sorted(_iterator_names(ast) - set(free_raw_names) - needed_rule_names - defined_consts)
+        bound_names = set().union(*(_iterator_names(ast) for ast in step_raw + [r.rhs for r in used_rules]))
+        free_raw_names += sorted(bound_names - set(free_raw_names) - needed_rule_names - defined_consts)
 
         # Keep declaration order natural: domain-constrained first, then others
         free_raw_names.sort(key=lambda n: (0 if assump_map.get(n) else 1, wl._to_safe_py_name(n, ctx)))
@@ -7802,24 +7823,39 @@ def _run_single_pass(
         for (kind_t, h_t, _, _), tsym in ctx.transform_symbols.items():
             tvm[(kind_t, h_t)] = wl._to_safe_py_name(tsym.name, ctx)
 
-        # Emit extra non-symbol assumptions as comments so all premises are visible
+        # A name that is given a value has it. All else that is assumed is a comment, so that every premise can be seen.
         for ea in extra_assums:
-            lines.append(f"# Given: {builder.emit_expr(ea, 0, tvm)}")
+            put = next(((a, b) for a, b in (ea.args, ea.args[::-1]) if isinstance(a, wl.Sym) and a.name in free_raw_names and a.name not in bound_names
+                        and a.name not in _names_of(b)), None) if _head_name(ea) == "Equal" and len(ea.args) == 2 else None
+            if put:
+                lines.append(f"{builder.emit_expr(put[0], 0, tvm)} = {builder.use_sympy('S')}({builder.emit_expr(put[1], 0, tvm)})  # Given")
+            else:
+                lines.append(f"# Given: {builder.emit_expr(ea, 0, tvm)}")
 
         # Emit unexpanded definitions in topological order
         lines.extend(wl.emit_rule_definitions(used_rules, ctx, builder, tvm=tvm))
 
         # Final check expression
         tol = st.get("tolerance")
-        if eq_asts_local:
+        if point is not None:
+            rational = builder.use_sympy("Rational")
+            at = ", ".join(f"{wl._to_safe_py_name(v.name, ctx)}: {value if value.is_Integer else f'{rational}({value.p}, {value.q})'}" for v, value in point.items())
+            lines += ["", f"point = {{{at}}}"]
+            if "left" in st:
+                n_fn, s_fn = builder.use_sympy("N"), builder.use_sympy("S")
+                sides = ", ".join(f"{n_fn}({s_fn}({builder.emit_expr(st[k], 0, tvm)}).subs(point))" for k in ("left", "right"))
+                lines += [f"left, right = {sides}", "print(left, right, abs(left - right) <= 1e-9*max(abs(left), abs(right)))"]
+            else:
+                lines.append(f"print({builder.use_sympy('S')}({builder.emit_expr(st['claim'], 0, tvm)}).subs(point))")
+        elif eq_asts_local:
             if "left" in st and "right" in st and not _is_plain_symbol(ctx.to_sympy(wl.substitute_ast(st["left"], all_rules), evaluate=False)):
                 eq_py = ", ".join(builder.emit_expr(ea, 0, tvm) for ea in eq_asts_local)
                 left_py = builder.emit_expr(st["left"], 0, tvm)
                 right_py = builder.emit_expr(st["right"], 0, tvm)
                 lines.append("")
                 lines.append(f"eqs = [{eq_py}]")
-                check_line = (f"all({builder.use_sympy('simplify')}((({left_py}) - ({right_py})).subs(s)) == 0 "
-                              f"for s in {builder.use_sympy('solve')}(eqs, dict=True))")
+                lines.append(f"sol = {builder.use_sympy('solve')}(eqs, dict=True)")
+                check_line = f"bool(sol) and all({builder.use_sympy('simplify')}((({left_py}) - ({right_py})).subs(s)) == 0 for s in sol)"
                 lines.append(f"print({check_line})" if print_expr else check_line)
             elif "left" in st and "right" in st:
                 eq_py = ", ".join(builder.emit_expr(ea, 0, tvm) for ea in eq_asts_local)
@@ -7829,7 +7865,7 @@ def _run_single_pass(
                 lines.append("")
                 lines.append(f"eqs = [{eq_py}]")
                 lines.append(f"sol = {builder.use_sympy('solve')}(eqs, [{', '.join(unknowns_py)}], dict=True)")
-                check_line = f"{builder.use_sympy('simplify')}({builder.use_sympy('Eq')}(sol[0][{left_py}], {right_py}))"
+                check_line = f"bool(sol) and all({builder.use_sympy('simplify')}(s[{left_py}] - ({right_py})) == 0 for s in sol)"
                 lines.append(f"print({check_line})" if print_expr else check_line)
             else:
                 lines.append("")
@@ -7860,121 +7896,47 @@ def _run_single_pass(
             return (header + "\n\n" + body) if header else body, builder
         return body, builder
 
-    def _build_standalone_check_script(results_list: Sequence[Dict[str, Any]]) -> str:
-        """Build one self-contained runnable Python/SymPy script covering all steps."""
-        defined_consts = {r.lhs.name for r in rules if not r.params and isinstance(r.lhs, wl.Sym)}
-        defined_funcs = {r.lhs.name for r in rules if r.params and isinstance(r.lhs, wl.Sym)}
-        all_raw: List[Any] = []
-        for st in step_asts:
-            all_raw.extend(st.get("equations") or [])
-            if "claim" in st and "left" not in st:
-                all_raw.append(st["claim"])
-            if "left" in st:
-                all_raw.append(st["left"])
-            if "right" in st:
-                all_raw.append(st["right"])
-        sym_names_set: Set[str] = set()
-        for ast in all_raw:
-            sym_names_set.update(wl._collect_ast_symbols(ast, ctx, defined_funcs))
-        for r in rules:
-            r_syms = wl._collect_ast_symbols(r.rhs, ctx, defined_funcs)
-            r_syms -= set(r.params)
-            sym_names_set.update(r_syms)
-        # Integration and summation variables have to be declared too, or the script does not run.
-        for ast in all_raw + [r.rhs for r in rules]:
-            sym_names_set.update(_iterator_names(ast))
-        free_raw_names = [n for n in sorted(sym_names_set) if n not in defined_consts]
-        for ts_name in sorted(s.name for s in ctx.transform_symbols.values()):
-            if ts_name not in free_raw_names:
-                free_raw_names.append(ts_name)
-        free_raw_names.sort(key=lambda n: (0 if assump_map.get(n) else 1, wl._to_safe_py_name(n, ctx)))
+    def script_of(st: Dict[str, Any], answer: Dict[str, Any]) -> Dict[str, str]:
+        """A step as a short script of its own, and what that prints here. Whoever shows it can then tell whether it says what the check found."""
+        out = {"script": "", "scriptPrints": ""}
+        if "error" in st:
+            return out
+        whole = [st[k] for k in ("left", "right", "claim") if k in st] + list(st.get("equations") or [])
 
-        builder = wl.PyCodeBuilder(ctx)
-        for raw_n in free_raw_names:
-            builder.register_user_name(raw_n)
-        for r in rules:
-            if isinstance(r.lhs, wl.Sym):
-                builder.register_user_name(r.lhs.name, is_function=bool(r.params))
+        def written(point: Optional[Dict[sp.Symbol, sp.Rational]] = None) -> str:
+            return _build_pure_sympy_block(st, include_imports=True, aux_vars=answer.get("_aux_vars", ()), print_expr=True, point=point)[0]
 
-        tvm: Dict[Tuple[str, str], str] = {}
-        for (kind_t, h_t, _, _), tsym in ctx.transform_symbols.items():
-            tvm[(kind_t, h_t)] = wl._to_safe_py_name(tsym.name, ctx)
-
-        extra_assums = [a for a in norm_assums if not _is_simple_domain_assum(a)]
-        undef_funcs: Set[str] = set()
-        def _find_uf(n: Any) -> None:
-            if isinstance(n, wl.Call):
-                if isinstance(n.head, wl.Sym):
-                    h = n.head.name
-                    if h not in wl.BUILTIN_FUNCS and h not in defined_funcs and h not in defined_consts and h not in ("FourierTransform", "LaplaceTransform", "Element"):
-                        undef_funcs.add(h)
-                _find_uf(n.head)
-                for a in n.args:
-                    _find_uf(a)
-            elif isinstance(n, wl.Lst):
-                for item in n.items:
-                    _find_uf(item)
-        for ast in all_raw + extra_assums:
-            _find_uf(ast)
-
-        body_lines: List[str] = []
-        body_lines.extend(wl.emit_symbol_declarations(free_raw_names, assump_map, ctx, builder))
-        if undef_funcs:
-            fn_fn = builder.use_sympy("Function")
-            for uf in sorted(undef_funcs):
-                uf_py = builder.register_user_name(uf, is_function=True)
-                body_lines.append(f"{uf_py} = {fn_fn}('{uf_py}')")
-        for ea in extra_assums:
-            body_lines.append(f"# Given: {builder.emit_expr(ea, 0, tvm)}")
-        body_lines.extend(wl.emit_rule_definitions(rules, ctx, builder, tvm=tvm))
-
-        multi = len(step_asts) > 1
-        for idx, (st, res) in enumerate(zip(step_asts, results_list)):
-            body_lines.append("")
-            if multi:
-                body_lines.append(f"# Step {idx + 1}")
-            eq_asts_local = st.get("equations") or []
-            tol = st.get("tolerance")
-            if eq_asts_local:
-                if "left" in st and "right" in st:
-                    eq_py = ", ".join(builder.emit_expr(ea, 0, tvm) for ea in eq_asts_local)
-                    left_py = builder.emit_expr(st["left"], 0, tvm)
-                    right_py = builder.emit_expr(st["right"], 0, tvm)
-                    aux_list = res.get("_aux_vars", ())
-                    unknowns_py = [left_py] + [wl._to_safe_py_name(a.name, ctx) for a in aux_list]
-                    suffix = f"_{idx + 1}" if multi else ""
-                    body_lines.append(f"eqs{suffix} = [{eq_py}]")
-                    body_lines.append(f"sol{suffix} = {builder.use_sympy('solve')}(eqs{suffix}, [{', '.join(unknowns_py)}], dict=True)")
-                    expr_line = f"{builder.use_sympy('simplify')}({builder.use_sympy('Eq')}(sol{suffix}[0][{left_py}], {right_py}))"
-                    body_lines.append(f"print({expr_line})")
-                else:
-                    if len(eq_asts_local) == 1:
-                        expr_line = f"{builder.use_sympy('simplify')}({builder.emit_expr(eq_asts_local[0], 0, tvm)})"
-                    else:
-                        eq_list = ", ".join(f"{builder.use_sympy('simplify')}({builder.emit_expr(ea, 0, tvm)})" for ea in eq_asts_local)
-                        expr_line = f"all(r == True for r in [{eq_list}])"
-                    body_lines.append(f"print({expr_line})")
-            elif "claim" in st and "left" not in st:
-                body_lines.append(f"print({builder.use_sympy('simplify')}({builder.emit_expr(st['claim'], 0, tvm)}))")
-            elif "left" in st and "right" in st:
-                left_py = builder.emit_expr(st["left"], 0, tvm)
-                right_py = builder.emit_expr(st["right"], 0, tvm)
-                if tol is not None:
-                    n_fn = builder.use_sympy("N")
-                    expr_line = f"abs({n_fn}(({left_py}) - ({right_py}))) <= {float(tol):.12g}*max(abs({n_fn}({left_py})), abs({n_fn}({right_py})))"
-                else:
-                    expr_line = f"{builder.use_sympy('simplify')}({builder.use_sympy('Eq')}({left_py}, {right_py}))"
-                body_lines.append(f"print({expr_line})")
-
-        header = builder.emit_imports()
-        script = (header + "\n\n" + "\n".join(body_lines).strip()) if header else "\n".join(body_lines).strip()
-        # Matrices and operators are tested in ways a short script cannot repeat, and the plain symbols
-        # above do not stand for them. The expressions are listed, not run.
-        if any(_uses_matrices_or_operators(a) for a in all_raw + list(norm_assums) + [r.rhs for r in rules]):
-            note = ["# Quod checked this with matrix and operator tests of its own, which a short SymPy",
-                    "# script cannot repeat. The expressions are listed here and are not run.", ""]
-            return "\n".join(note + [f"# {line}" if line else "#" for line in script.splitlines()])
-        return script
+        def tried() -> None:
+            out["script"] = written()
+            # Matrices and operators are tested in ways a short script cannot repeat, and plain symbols do not stand for them.
+            if any(_uses_matrices_or_operators(a) for a in whole + list(norm_assums) + [r.rhs for r in rules]):
+                return
+            out["scriptPrints"] = _what_it_prints(out["script"])
+            wanted = {"NUMERIC_OK": "True", "COUNTEREXAMPLE": "False"}.get(answer.get("tag", ""))
+            if wanted is None or out["scriptPrints"] == wanted or st.get("equations") or st.get("tolerance") is not None or circular:
+                return
+            # What was seen at numbers is shown at numbers.
+            free = _free_vars([ctx.to_sympy(wl.substitute_ast(a, all_rules), evaluate=False) for a in whole] + assum_parts)
+            if {"point", "left", "right"} & {wl._to_safe_py_name(v.name, ctx) for v in free}:
+                return
+            draw = random.Random(4)
+            open_signs = [v for v in free if not any(assump_map.get(v.name, {}).get(k) for k in ("positive", "nonnegative"))]
+            for k in range(60):
+                point = _draw_point(free, assump_map, draw, flipped=frozenset(v for v in open_signs if k % 3 and draw.random() < 0.5))
+                point = {v: sp.Rational(round(float(x) * 10) or 1, 10) for v, x in point.items()}
+                if any(_eval_pred(p, point) is not True for p in assum_parts):
+                    continue
+                code = written(point)
+                if _what_it_prints(code) == wanted:
+                    out.update({"script": code, "scriptPrints": wanted})
+                    return
+        try:
+            _with_timeout(max(0.5, min(4.0, deadline - time.monotonic())), tried)
+        except wl.WLBlockedError:
+            raise
+        except Exception:
+            pass
+        return out
 
     def check_one(st: Dict[str, Any]) -> Dict[str, Any]:
         start = time.monotonic()
@@ -9039,18 +9001,16 @@ def _run_single_pass(
 
     results = [checked(st, len(step_asts) - 1 - i) for i, st in enumerate(step_asts)]
     if results:
-        try:
-            standalone = _with_timeout(5.0, lambda: _build_standalone_check_script(results), "")
-        except wl.WLBlockedError:
-            raise
-        except Exception:
-            standalone = ""
+        for st, r in zip(step_asts, results) if scripted else ():
+            r.update(script_of(st, r))
+            # The statement that is shown with the answer leaves out what the script does. It is not shown where it would say something else.
+            if r.get("statement") and r.get("decided") in ("True", "False") and r["scriptPrints"] not in ("", r["decided"]):
+                r.update({"statement": "", "decided": "", "asWritten": False})
         for r in results:
             r.pop("_aux_vars", None)
             r.pop("_held", None)
         results[0]["defsTeX"] = defs_tex
         results[0]["assumTeX"] = assum_tex
-        results[0]["standaloneScript"] = standalone
     return results
 
 
@@ -9685,7 +9645,7 @@ def _run_group(p: Dict[str, Any], deadline: float) -> List[Dict[str, Any]]:
                 found = examples.outcomes([wl.substitute_ast(s, rules) for s in sides], put_in, rng, 5.0)
                 if found is not None:
                     settled[i] = {**settled[i], "error": "", "reason": "", **_outcome_answer(found)}
-    results = _run_single_pass(definitions, assumptions, anew, deadline - min(8.0, 0.2 * max(0.0, deadline - time.monotonic())), settled, replaced)
+    results = _run_single_pass(definitions, assumptions, anew, deadline - min(8.0, 0.2 * max(0.0, deadline - time.monotonic())), settled, replaced, p.get("scripted", False))
     for i, (answer, sides) in enumerate(zip(results, asked)):
         if anew[i] is not steps[i]:
             _as_written(answer, steps[i])
@@ -9744,6 +9704,6 @@ def run_check(payload: Dict[str, Any], time_limit: int = 90) -> Any:
             # The passes after this one get their time too.
             left = max(0.0, deadline - time.monotonic())
             share = 1.0 if n == len(payload["passes"]) - 1 else 0.6
-            out.append(_run_pass(p, time.monotonic() + left * share))
+            out.append(_run_pass({**p, "scripted": True}, time.monotonic() + left * share))
         return out
-    return _run_pass(payload, deadline)
+    return _run_pass({**payload, "scripted": True}, deadline)

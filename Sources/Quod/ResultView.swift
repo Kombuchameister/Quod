@@ -251,7 +251,7 @@ private struct ReportView: View {
                 }
                 .controlSize(.small)
                 if active == .sympy {
-                    Text("A shorter script to try the check yourself. It does not repeat all of Quod's tests. What Quod evaluated is under each step's Exact Expressions.")
+                    Text("A shorter script to try the check yourself. It does not repeat all of Quod's tests. A step for which it would show something else is only listed.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Text(active == .sympy ? report.script : Checker.shownCall(report.script)).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)

@@ -67,33 +67,6 @@ final class SymPyUnitTests: XCTestCase {
         let plot = try JSONDecoder().decode(PlotReport.self, from: Data(legacyPlotJSON.utf8))
         XCTAssertNil(plot.backend)
     }
-
-    func testStandaloneSymPyScriptsAreGeneratedCleanly() {
-        let step = PlannedStep(id: 1, left: "(a+b)^2", right: "a^2+2 a b+b^2")
-        let dom = ContextItem(id: "d1", kind: .domain, latex: "a>0", wolfram: "a > 0", grounding: .paper(page: 1))
-        let checkScript = SymPyRunner.standaloneCheckScript(steps: [step], context: [dom])
-        XCTAssertTrue(checkScript.contains("from sympy import"))
-        XCTAssertTrue(checkScript.contains("simplify(Eq("))
-        XCTAssertFalse(checkScript.contains("sympy_check"))
-        XCTAssertFalse(checkScript.contains("wl_to_sympy"))
-
-        let plan = PlotPlan(
-            latex: ["\\sin(x)"],
-            kind: .line,
-            reason: "Wave",
-            curves: [PlotCurve(id: 1, wolfram: "Sin[k x]", label: "y")],
-            variables: [PlotVariable(id: 1, name: "x", latex: "x", from: "0", to: "2 Pi")],
-            parameters: [PlotParameter(id: 1, name: "k", latex: "k", value: "1", why: "", quote: "", grounding: .notFound)],
-            context: [dom],
-            logX: false,
-            logY: false,
-            model: "m"
-        )
-        let plotScript = SymPyRunner.standalonePlotScript(plan)
-        XCTAssertTrue(plotScript.contains("matplotlib.pyplot"))
-        XCTAssertTrue(plotScript.contains("sin(k x)") || plotScript.contains("expr_1"))
-        XCTAssertFalse(plotScript.contains("sympy_plot"))
-    }
 }
 
 /// Live sandboxed SymPy kernel tests. Skipped cleanly when SymPy is not installed locally.

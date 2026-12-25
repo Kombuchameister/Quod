@@ -510,16 +510,14 @@ extension Engine {
                 if backendPreference == .automatic, let _ = await SymPyRunner.resolvePython(requirePlot: true) {
                     progress(.plottingBackend(.sympy))
                     let drawn = try await Plotter.run(plan, with: sympyRunner)
-                    let script = drawn.standaloneScript.isEmpty ? SymPyRunner.standalonePlotScript(plan) : drawn.standaloneScript
-                    return (drawn.image, drawn.tex, drawn.plotted, drawn.notes, drawn.seriesData, script, Self.sympyKernelName(drawn.answer, fallback: true), .sympy)
+                    return (drawn.image, drawn.tex, drawn.plotted, drawn.notes, drawn.seriesData, drawn.standaloneScript, Self.sympyKernelName(drawn.answer, fallback: true), .sympy)
                 }
                 throw error
             }
         case .sympy:
             progress(.plottingBackend(.sympy))
             let drawn = try await Plotter.run(plan, with: sympyRunner)
-            let script = drawn.standaloneScript.isEmpty ? SymPyRunner.standalonePlotScript(plan) : drawn.standaloneScript
-            return (drawn.image, drawn.tex, drawn.plotted, drawn.notes, drawn.seriesData, script, Self.sympyKernelName(drawn.answer), .sympy)
+            return (drawn.image, drawn.tex, drawn.plotted, drawn.notes, drawn.seriesData, drawn.standaloneScript, Self.sympyKernelName(drawn.answer), .sympy)
         }
     }
 

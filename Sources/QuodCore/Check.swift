@@ -466,8 +466,40 @@ public enum Checker {
             }
             results[step.id] = judge(step, all[index], without: without?[index], context: enabled, missing: missing, shown: shown, routine: routine, held: apart.held, backendName: "SymPy")
         }
-        let standalone = all[0]["standaloneScript"]?.stringValue ?? ""
-        return (steps.map { results[$0.id] ?? unchecked($0) }, answer, shown, standalone)
+        let script = checkable.enumerated().compactMap { index, step in
+            results[step.id].map { pythonBlock($0, deciding(all[index], without: without?[index]), number: checkable.count > 1 ? index + 1 : nil) }
+        }.joined(separator: "\n\n\n")
+        return (steps.map { results[$0.id] ?? unchecked($0) }, answer, shown, script)
+    }
+
+    /// One step of the SymPy script: what Quod found, and code that shows the same when it is run. Where a short script shows something else,
+    /// as for a condition or one of several solutions, the code is only listed. `answer` is the one that decided the step.
+    static func pythonBlock(_ result: StepResult, _ answer: JSONValue, number: Int?) -> String {
+        func comment(_ text: String) -> [String] {
+            text.components(separatedBy: .newlines).map { $0.isEmpty ? "#" : "# " + $0 }
+        }
+        let code = answer["script"]?.stringValue ?? "", prints = answer["scriptPrints"]?.stringValue ?? ""
+        let agrees: Bool = switch result.verdict {
+        case .verified, .numeric, .approximate, .byDefinition: prints == "True"
+        case .wrong, .needsContext: prints == "False"
+        // It holds with everything that is listed, and what it rests on is named. A condition that was found is not in the code.
+        case .conditional: prints == "True" && passing.contains(answer["tag"]?.stringValue ?? "")
+        case .unchecked, .definition: false
+        }
+        let heading = (number.map { "Step \($0). " } ?? "") + "Quod's result: \(result.verdict.title). \(result.finding)"
+        if agrees { return (comment(heading) + ["", code]).joined(separator: "\n") }
+        let step = result.step
+        let listed = !code.isEmpty ? code : step.claim ?? (step.left.isEmpty ? step.equations.joined(separator: "\n") : "\(step.left) == \(step.right)")
+        return (comment(heading) + comment("A short script does not show this by itself, so the step is only listed here and not run.") + ["#"] + comment(listed)).joined(separator: "\n")
+    }
+
+    /// The answer that decides a step: the one without what was not found, if that passes by itself.
+    static func deciding(_ all: JSONValue, without: JSONValue?) -> JSONValue {
+        func passes(_ answer: JSONValue) -> Bool { passing.contains(answer["tag"]?.stringValue ?? "") }
+        // A step that passes without what was not found is told by that answer alone: how it passed, and at how many points.
+        // One that passes without it, and with it was only left open, passes too: more that is known takes nothing away.
+        let leftOpen = ["INCONCLUSIVE", "TIMEOUT", "OUT_OF_TIME", "UNSURE_ASSUMPTIONS"].contains(all["tag"]?.stringValue ?? "")
+        return without.flatMap { (passes(all) || leftOpen) && passes($0) ? $0 : nil } ?? all
     }
 
     static func parse(_ text: String, count: Int) throws -> [JSONValue] {
@@ -483,10 +515,7 @@ public enum Checker {
                       shown: [String: String] = [:], routine: [String: Routine]? = nil, held: Set<String> = [], backendName: String = "Wolfram") -> StepResult {
         let routine = routine ?? Routine.items(in: context, for: [step])
         func passes(_ answer: JSONValue?) -> Bool { passing.contains(answer?["tag"]?.stringValue ?? "") }
-        // A step that passes without what was not found is told by that answer alone: how it passed, and at how many points.
-        // One that passes without it, and with it was only left open, passes too: more that is known takes nothing away.
-        let leftOpen = ["INCONCLUSIVE", "TIMEOUT", "OUT_OF_TIME", "UNSURE_ASSUMPTIONS"].contains(all["tag"]?.stringValue ?? "")
-        let answer = without.flatMap { (passes(all) || leftOpen) && passes($0) ? $0 : nil } ?? all
+        let answer = deciding(all, without: without)
         func text(_ key: String) -> String { answer[key]?.stringValue ?? "" }
         let tag = text("tag")
         var result = StepResult(step: step, verdict: .unchecked, finding: "", readLeft: tidy(text("readLeft")), readRight: tidy(text("readRight")),

@@ -129,10 +129,7 @@ public struct Engine: Sendable {
                 if backendPreference == .automatic, await SymPyRunner.resolvePython(requirePlot: false) != nil {
                     progress(.checkingBackend(.sympy))
                     let checked = try await Checker.run(steps: steps, context: context, missing: missing, with: sympyRunner)
-                    let script = checked.standaloneScript.isEmpty
-                        ? SymPyRunner.standaloneCheckScript(steps: steps, context: context, results: checked.results)
-                        : checked.standaloneScript
-                    return (checked.results, Self.sympyKernelName(checked.answer, fallback: true), checked.shown, script, .sympy)
+                    return (checked.results, Self.sympyKernelName(checked.answer, fallback: true), checked.shown, checked.standaloneScript, .sympy)
                 }
                 if backendPreference == .automatic && WolframRunner.kernels.isEmpty { throw QuodError(MathBackendPreference.noEngine) }
                 throw error
@@ -140,10 +137,7 @@ public struct Engine: Sendable {
         case .sympy:
             progress(.checkingBackend(.sympy))
             let checked = try await Checker.run(steps: steps, context: context, missing: missing, with: sympyRunner)
-            let script = checked.standaloneScript.isEmpty
-                ? SymPyRunner.standaloneCheckScript(steps: steps, context: context, results: checked.results)
-                : checked.standaloneScript
-            return (checked.results, Self.sympyKernelName(checked.answer), checked.shown, script, .sympy)
+            return (checked.results, Self.sympyKernelName(checked.answer), checked.shown, checked.standaloneScript, .sympy)
         }
     }
 
