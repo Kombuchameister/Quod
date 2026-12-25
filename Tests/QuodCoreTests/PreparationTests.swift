@@ -3,6 +3,18 @@ import XCTest
 @testable import QuodCore
 
 final class PaperLookupTests: XCTestCase {
+    /// Only these are asked to describe their pages, since others may take it for a screen reader and change how they behave.
+    func testBrowsersMadeFromFirefoxAreTold() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "quod-browser-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let program = folder.appending(path: "zen")
+        XCTAssertFalse(Accessible.isMadeFromFirefox(program))
+        try Data().write(to: folder.appending(path: "XUL"))
+        XCTAssertTrue(Accessible.isMadeFromFirefox(program))
+        XCTAssertFalse(Accessible.isMadeFromFirefox(nil))
+    }
+
     /// The search as it reads: every stretch of the page, one by one.
     private func plainly(_ target: Set<String>, _ page: [String], _ length: Int) -> Bool {
         (0...max(0, page.count - length)).contains { start in

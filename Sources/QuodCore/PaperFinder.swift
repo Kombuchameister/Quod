@@ -137,6 +137,8 @@ public actor PaperFinder {
     private var attachedOrder: [String] = []
     private let attachedStore: AttachedPDFStore
     private let zotero = ZoteroLibrary()
+    /// How many readings each app describes its pages for at the moment.
+    private var describing: [pid_t: Int] = [:]
 
     public init(attachedStore: AttachedPDFStore = AttachedPDFStore()) {
         self.attachedStore = attachedStore
@@ -197,6 +199,34 @@ public actor PaperFinder {
         guard let window else {
             return Found(status: .selectionOnly(reason: "No window was found under the selection, so there is no paper."))
         }
+        let asked = await askForPages(of: window)
+        let found = await document(in: window)
+        if asked { stopAsking(window.pid) }
+        return found
+    }
+
+    /// Firefox, and browsers made from it, describe their pages only while an app says that it reads them. This is said for as long as
+    /// the paper is looked for. Where it holds already, as with VoiceOver, it is left alone. Returns whether it has to be taken back.
+    private func askForPages(of window: WindowInfo) async -> Bool {
+        guard !window.app.hasPrefix("Zotero"), Accessible.isMadeFromFirefox(NSRunningApplication(processIdentifier: window.pid)?.executableURL) else { return false }
+        let app = Accessible(element: AXUIElementCreateApplication(window.pid))
+        if describing[window.pid] == nil {
+            guard !app.describesPages else { return false }
+            app.describePages(true)
+        }
+        describing[window.pid, default: 0] += 1
+        // It takes a moment the first time.
+        for _ in 0..<20 where Accessible.window(window)?.anyWebURL == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        return true
+    }
+
+    private func stopAsking(_ pid: pid_t) {
+        guard let count = describing[pid] else { return }
+        describing[pid] = count > 1 ? count - 1 : nil
+        if count == 1 { Accessible(element: AXUIElementCreateApplication(pid)).describePages(false) }
+    }
+
+    private func document(in window: WindowInfo) async -> Found {
         let element = Accessible.window(window)
         let windowTitle = element?.title
         let safariPDF = element?.safariPDF
@@ -498,6 +528,16 @@ public actor PaperFinder {
 /// A thin cover over the accessibility calls Quod needs.
 struct Accessible {
     let element: AXUIElement
+
+    private static let describes = "AXEnhancedUserInterface"
+    var describesPages: Bool { value(Self.describes) as? Bool == true }
+    /// Firefox does this but answers that it can not, so the answer is not looked at.
+    func describePages(_ wanted: Bool) { AXUIElementSetAttributeValue(element, Self.describes as CFString, wanted as CFBoolean) }
+
+    /// Whether the app contains Firefox's engine, as Firefox itself, Zen and LibreWolf do.
+    static func isMadeFromFirefox(_ program: URL?) -> Bool {
+        program.map { FileManager.default.fileExists(atPath: $0.deletingLastPathComponent().appending(path: "XUL").path) } ?? false
+    }
 
     static func window(_ info: WindowInfo) -> Accessible? {
         let app = AXUIElementCreateApplication(info.pid)
