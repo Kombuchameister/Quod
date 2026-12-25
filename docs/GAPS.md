@@ -18,7 +18,7 @@ What is missing or weak in Quod, and what has to be done about it before each st
 | Checking | | C14 | C15 |
 | Reading | | P1, P2, P3, P4, P5 | |
 | Distribution | D1 | D6 | |
-| App | | A4, A13, A14 | A5 |
+| App | | A4 | A5 |
 | Documentation | | | |
 
 Quod is meant to be built from source. A signed download and tests on other Macs are not planned, so S2, S5, D2 and D5 were dropped.
@@ -108,10 +108,8 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 - [x] **A10. A math engine that fell silent held up the check past its time limit.** The limit itself now ends the wait, and the next check gets a new worker. (`f79ca4e`)
 - [x] **A11. The panel said that only the selection was read, though a picture of the window was sent too.** It now says what was sent. Results saved earlier keep the old text. (`023ea7a`)
 - [x] **A12. An edited plan could be copied or saved with the old results.** Copy Markdown and the plot's exports are now off until it has been checked or drawn again. (`4e217e3`)
-- [ ] **A13. History can pair a result with the wrong paper, and clearing it can leave files behind.** After a PDF was attached or removed, an entry opened again in the same session still has the earlier paper, so Read Again uses that one. If the history's index can not be read, clearing it leaves the saved results in `~/Library/Application Support/Quod`.
-  *Done when:* a result and its selection are saved together, and clearing removes every file of the history, both with tests.
-- [ ] **A14. A clipboard check may take an unrelated paper.** It uses the document in the frontmost window, even if the formula was copied from another one, and sends that document's text to the model.
-  *Done when:* the user sees which paper would be sent and can leave it out, or it is sent only if the formula is found in it.
+- [x] **A13. History could pair a result with the wrong paper, and clearing it could leave files behind.** A result and its selection are now saved together, and only once the new result is there. So an entry opened again has the paper it was made with, also after a PDF was attached or removed, or after that failed. Clearing removes every file of the history by its name, even if the index can not be read, and says so if some are still there. (`31c3ae4`)
+- [x] **A14. A clipboard check could take an unrelated paper.** The document in the frontmost window is now sent without asking only if the copied text, of at least 20 letters and digits, stands in it. Otherwise, as for a short formula, LaTeX or a picture, Quod names the document and asks. Return leaves it out. The same goes for plots. (`31c3ae4`)
 
 ## Documentation
 
