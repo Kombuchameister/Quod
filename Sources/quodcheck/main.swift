@@ -36,19 +36,25 @@ if [4, 5].contains(arguments.count), arguments[1] == "--replay" {
     // Never "automatic": a replay that changed engines halfway would compare nothing.
     guard let engine: MathBackendPreference = ["wolfram": .wolfram, "sympy": .sympy][arguments.count > 4 ? arguments[4] : "wolfram"] else { print("The engine is wolfram or sympy."); exit(2) }
     struct Job: Codable { var name: String, paper: String, page: Int, box: [Double], recording: Recording }
-    struct Outcome: Codable { var name: String, report: Report?, error: String?, seconds: Double }
+    /// `answers`: how many of the recorded answers were used. The last of these is the one that was checked.
+    struct Outcome: Codable { var name: String, report: Report?, error: String?, seconds: Double, answers: Int }
+    final class Count: @unchecked Sendable {
+        private let lock = NSLock()
+        private var number = 0
+        var value: Int { get { lock.withLock { number } } set { lock.withLock { number = newValue } } }
+    }
     var (papers, outcomes): ([String: Paper], [Outcome]) = ([:], [])
     for job in try JSONDecoder().decode([Job].self, from: Data(contentsOf: URL(fileURLWithPath: arguments[2]))) {
-        let start = Date()
+        let start = Date(), used = Count()
         do {
             guard let paper = papers[job.paper] ?? Paper(file: URL(fileURLWithPath: job.paper)), let image = selection(in: paper, page: job.page, box: job.box) else {
                 throw QuodError("The paper could not be opened: \(job.paper)")
             }
             papers[job.paper] = paper
-            let report = try await Engine(provider: .codex, backend: engine).replaying(job.recording).check(Selection(image: image.part, window: image.whole, paper: paper))
-            outcomes.append(Outcome(name: job.name, report: report, error: nil, seconds: Date().timeIntervalSince(start)))
+            let report = try await Engine(provider: .codex, backend: engine).replaying(job.recording) { used.value = $0 }.check(Selection(image: image.part, window: image.whole, paper: paper))
+            outcomes.append(Outcome(name: job.name, report: report, error: nil, seconds: Date().timeIntervalSince(start), answers: used.value))
         } catch {
-            outcomes.append(Outcome(name: job.name, report: nil, error: error.localizedDescription, seconds: Date().timeIntervalSince(start)))
+            outcomes.append(Outcome(name: job.name, report: nil, error: error.localizedDescription, seconds: Date().timeIntervalSince(start), answers: used.value))
         }
         // Written each time, so that what is done is kept if a later one stops everything.
         try JSONEncoder().encode(outcomes).write(to: URL(fileURLWithPath: arguments[3]))

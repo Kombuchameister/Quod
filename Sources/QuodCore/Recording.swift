@@ -32,14 +32,15 @@ extension Engine {
         return engine
     }
 
-    /// An engine that gives the recorded answers in their order and never asks a model.
-    public func replaying(_ recording: Recording) -> Engine {
+    /// An engine that gives the recorded answers in their order and never asks a model. `onAnswer` hears how many were given so far.
+    public func replaying(_ recording: Recording, onAnswer: @escaping @Sendable (Int) -> Void = { _ in }) -> Engine {
         let tape = Tape(recording)
         var engine = self
         engine.client.standIn = { question in
-            guard let answer = await tape.next() else {
+            guard let (number, answer) = await tape.next() else {
                 throw QuodError("The recording has no answer left, so the model would be asked again: \(question.ask.prefix(400))")
             }
+            onAnswer(number)
             return (answer, recording.model)
         }
         return engine
@@ -54,9 +55,10 @@ extension Engine {
             recording.answers.append(answer)
             return recording
         }
-        func next() -> JSONValue? {
-            defer { position += 1 }
-            return position < recording.answers.count ? recording.answers[position] : nil
+        func next() -> (number: Int, answer: JSONValue)? {
+            guard position < recording.answers.count else { return nil }
+            position += 1
+            return (position, recording.answers[position - 1])
         }
     }
 }
