@@ -3159,7 +3159,8 @@ quodCheck[defsIn_Hold, givenIn_Hold, stepsIn_List, timeShare_: 75, fields_: True
     facts = Join[Select[scalarAssumParts, IntersectingQ[varsOf[#], varsOf[term]] && FreeQ[#, e_ /; unknownQ[e]] &], Join @@ (If[MemberQ[vars, First[#]] || FreeQ[term, First[#]], {}, Last[#]] & /@ around)];
     held = If[facts === {}, True, And @@ facts];
     If[h === Sum,
-      raw = Quiet@within[And @@ (Function[flip, SumConvergence[term /. flip, If[Length[vars] == 1, First[vars], vars], Assumptions -> held]] /@
+      (* Wolfram tells it of 1/(n Log[n]), but not of -1/(n Log[n]) or x/(n Log[n]). *)
+      raw = Quiet@within[And @@ (Function[flip, SumConvergence[If[Head[term] === Times, DeleteCases[term, c_ /; FreeQ[c, Alternatives @@ vars]], term] /. flip, If[Length[vars] == 1, First[vars], vars], Assumptions -> held]] /@
         (Thread[vars -> #] & /@ Tuples[Function[one, Join[If[one[[3]] === Infinity, {First[one]}, {}], If[one[[2]] === -Infinity, {-First[one]}, {}]]] /@ ends])), 4, $Failed];
       If[raw === False, Return["all", Module]];
       If[FreeQ[raw, $Failed | SumConvergence] && raw =!= True,
@@ -3225,10 +3226,27 @@ quodGrows[body_, ranges__List, kind_ : Sum] := Module[{end = SelectFirst[{ranges
   others = Replace[#, {{v_, lo_, ___} :> (v -> If[FreeQ[lo, DirectedInfinity], lo + 1, 1])}] & /@ DeleteCases[{ranges}, end];
   size[k_] := With[{x = Quiet@N[body /. First[end] -> k /. others, 20]}, Which[! NumberQ[x] || x === Overflow[], $Failed, kind === Product, If[Abs[x] >= 1, Abs[x - 1], 0], True, Abs[x]]];
   far[n_] := Max @@ Table[size[If[Last[Take[end, UpTo[3]]] === Infinity, If[FreeQ[end[[2]], DirectedInfinity], end[[2]], 0] + If[Length[end] > 3, end[[4]], 1] (n + i), -n - i]], {i, 0, 3}];
+  If[kind === Sum && Quiet@TimeConstrained[quodSlow[body /. others, end], 1.5, False], Return[True, Module]];
   With[{seen = Quiet@TimeConstrained[far /@ {1000, 2000, 4000}, 1.5, $Failed]},
     If[MatchQ[seen, {__?NumberQ}], TrueQ[seen[[3]] >= 19/20 seen[[2]] && seen[[2]] >= 19/20 seen[[1]] && seen[[3]] > 10^-8],
       (* Such as x^(2^n), which is too large to be written out that far. *)
       With[{near = Quiet@TimeConstrained[far /@ {2, 6, 10}, 1.5, $Failed]}, MatchQ[near, {__?NumberQ}] && TrueQ[near[[3]] >= 100 near[[2]] && near[[2]] >= 100 near[[1]] && near[[3]] > 10^8]]]]];
+
+(* Whether the terms of an endless sum fall as slowly as those of 1/(n Log[n]), which has no value either. Terms f[n] that fall have a sum only
+   if 2^k f[2^k] has one, by Cauchy, and there these are 1/(k Log[2]). The way out is gone in steps, and given up where the terms fall much faster. *)
+quodSlow[body_, {n_, lo_, hi_, step_ : 1}] := Module[{from, f, near, sign, sizes, found},
+  from = If[hi === Infinity, If[FreeQ[lo, DirectedInfinity], lo, 0], If[FreeQ[hi, DirectedInfinity], hi, 0]];
+  f[k_] := N[body /. n -> from + If[hi === Infinity, 1, -1] step N[k, 30], 20];
+  near = f /@ Flatten[Table[m + i, {m, {1000, 2000, 4000}}, {i, 0, 3}]];
+  If[! MatchQ[near, {__?NumberQ}] || ! FreeQ[near, Complex], Return[False, Module]];
+  sign = Sign[First[near]];
+  sizes = sign near[[{1, 5, 9}]];
+  If[! AllTrue[sign near, Positive] || ! TrueQ[GreaterEqual @@ (sign near)] || ! AllTrue[Ratios[sizes], 2/5 <= # < 1/2 &], Return[False, Module]];
+  found = {4000 sizes[[3]]};
+  Do[With[{x = sign 2^k f[2^k]},
+    If[! NumberQ[x] || Head[x] === Complex || ! TrueQ[0 < x <= Last[found]] || k > 64 && x < 2/5 Last[found], Return[False, Module]];
+    AppendTo[found, x]], {k, 2^Range[6, 17]}];
+  With[{r = Ratios[Take[found, -3]]}, AllTrue[r, # >= 4999/10000 &] && Abs[r[[2]] - r[[1]]] < 1/100]];
 
 (* Whether Wolfram would answer before the question is complete. Inside a sum up to n it asks EvenQ[i] while i is still a name, and
    gets False. And it takes x[i] and x[j] for unrelated in a derivative by x[j], though i may be j. (A derivative of a whole sum is done right.) *)

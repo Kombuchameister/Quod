@@ -43,6 +43,19 @@ final class EndlessSumTests: XCTestCase {
     func testOtherEndlessSumsWolfram() async throws { try await checkOthers(sympy: false) }
     func testOtherEndlessSumsSymPy() async throws { try await checkOthers(sympy: true) }
 
+    /// The first 10^40 terms of 1/(n Log[n]) add up to about 5.
+    private func checkSlow(sympy: Bool) async throws {
+        let none = StepTable.open, pass = StepTable.passes
+        func sum(_ term: String) -> String { "Sum[\(term), {n, 3, Infinity}]" }
+        try await check([], ["1/(n Log[n])", "1/(n Log[n] Log[Log[n]])", "1/(n Sqrt[Log[n]])", "-1/(n Log[n])", "1/(n Log[n] + 1)", "3/(2 - 4 n Log[n])"].map { (sum($0), "2 \(sum($0))/2", none) }, sympy: sympy)
+        // These have a value, though the first and the second take as long to show it, and the last has it only since its signs alternate.
+        try await check([], ["1/(n Log[n]^2)", "1/n^(11/10)", "Log[n]/n^2", "(-1)^n/(n Log[n])"].map { (sum($0), "2 \(sum($0))/2", pass) }, sympy: sympy)
+        try await check(["a > 0"], [(sum("a/(n Log[n])"), "2 a \(sum("1/(n Log[n])"))/2", none), (sum("a/(n Log[n]^2)"), "2 \(sum("a/(n Log[n]^2)"))/2", pass)], sympy: sympy)
+        try await check([], [("Integrate[1/(x Log[x]), {x, 2, Infinity}]", "4", none), ("Integrate[1/(x Log[x]^2), {x, 2, Infinity}]", "1/Log[2]", pass)], sympy: sympy)
+    }
+    func testASumThatGrowsSlowlyHasNoValueWolfram() async throws { try await checkSlow(sympy: false) }
+    func testASumThatGrowsSlowlyHasNoValueSymPy() async throws { try await checkSlow(sympy: true) }
+
     private func checkIntegrals(sympy: Bool) async throws {
         let decay = "Integrate[Exp[x t], {t, 0, Infinity}]"
         try await check(["x < 0"], [(decay, "-1/x", StepTable.passes), (decay, "1/x", [.wrong])], sympy: sympy)

@@ -2905,7 +2905,26 @@ def _mp_eval(expr: Any) -> Any:
 
 def _runs_away(fast: Any, lo: Any, hi: Any, whole: bool) -> bool:
     """Whether the terms of an endless sum, or what stands under an integral to infinity, are seen not to become small far out, or only as
-    slowly as 1/n with one sign. Then there is no value, whatever the first terms are continued to."""
+    slowly as 1/n or 1/(n log n) with one sign. Then there is no value, whatever the first terms are continued to."""
+    def as_slow(sizes: Sequence[Any]) -> bool:
+        """Whether sizes at places twice as far each time shrink no faster than 1/n, which halves."""
+        return all(b >= a * mpmath.mpf("0.4999") for a, b in zip(sizes, sizes[1:])) and (sizes[2] >= sizes[1] * mpmath.mpf("0.95") or abs(sizes[2] / sizes[1] - sizes[1] / sizes[0]) < 0.01)
+
+    def condensed(term: Any, most: Any, depth: int = 2) -> bool:
+        """Terms f(n) that fall have a sum only if 2^k f(2^k) has one, by Cauchy. That of 1/(n log n) is 1/(k log 2), which is told at once
+        far out, where 1/(k - 5) is as good as 1/k. The way there is gone in steps and given up where these fall much faster: a power
+        farther out would be a number too large to be written. They can not grow either, or be above `most`, which is n f(n) nearer by.
+        Then the digits did not suffice."""
+        def twice(k: Any) -> Any:
+            return mpmath.mpf(2) ** k * term(mpmath.mpf(2) ** k)
+        found = [most]
+        for power in range(6, 18):
+            value = twice(mpmath.mpf(2 ** power))
+            if not mpmath.isfinite(value) or mpmath.im(value) != 0 or not 0 < mpmath.re(value) <= found[-1] or len(found) > 1 and value < found[-1] * mpmath.mpf("0.4"):
+                return False
+            found.append(mpmath.re(value))
+        return as_slow(found[-3:]) or depth > 1 and condensed(twice, 2 ** 17 * found[-1], depth - 1)
+
     for end, start, way in ((hi, lo, 1), (lo, hi, -1)):
         if not mpmath.isinf(end):
             continue
@@ -2920,9 +2939,16 @@ def _runs_away(fast: Any, lo: Any, hi: Any, whole: bool) -> bool:
             continue
         values = [v for part in seen for v in part]
         one_sign = all(abs(mpmath.im(v)) <= abs(v) * mpmath.mpf("1e-15") for v in values) and (all(mpmath.re(v) > 0 for v in values) or all(mpmath.re(v) < 0 for v in values))
-        # 1/n halves as n doubles.
-        if one_sign and all(b >= a * mpmath.mpf("0.4999") for a, b in zip(sizes, sizes[1:])) and (sizes[2] >= sizes[1] * mpmath.mpf("0.95") or abs(sizes[2] / sizes[1] - sizes[1] / sizes[0]) < 0.01):
+        if one_sign and as_slow(sizes):
             return True
+        near = [abs(v) for v in values]
+        if one_sign and all(b <= a for a, b in zip(near, near[1:])) and all(a * mpmath.mpf("0.4") <= b < a / 2 for a, b in zip(sizes, sizes[1:])):
+            sign = 1 if mpmath.re(values[0]) > 0 else -1
+            try:
+                if condensed(lambda n: sign * fast(start + way * n), 2000 * sizes[2]):
+                    return True
+            except Exception:
+                pass
         grows = all(b >= a * mpmath.mpf("0.95") for a, b in zip(sizes, sizes[1:])) and sizes[2] > mpmath.mpf("1e-8")
         # An integral over a wave that does not become smaller can still settle, as that of Cos[t^2] does. Not so under one that grows as 2^t.
         if grows and (whole or sizes[2] / sizes[1] > 100 * sizes[1] / sizes[0]):
