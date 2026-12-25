@@ -15,7 +15,7 @@ What is missing or weak in Quod, and what has to be done about it before each st
 | Area | Public repository | Next | Later |
 |---|---|---|---|
 | Setup | | | |
-| Checking | | C14 | C15 |
+| Checking | | | C17 |
 | Reading | | P1, P2, P3, P4, P5 | |
 | Distribution | D1 | D6 | |
 | App | | A4 | A5 |
@@ -57,11 +57,12 @@ Recorded answers for 21 equations from papers, checked again without a model. A 
 - [x] **C10. Two assumptions under one name passed for one.** If only one of them was in the paper, the other counted as found too. Each is now kept apart, and a step that relies on one that was not found is Conditional and names it. (`ba7b5ae`)
 - [x] **C11. A second reading could drop a step already found wrong.** When some steps can not be read, the model is asked again. Its second answer now counts only if every step that could be read is still there with the same claim and the same outcome. (`a97928a`)
 - [x] **C12. `Pi = 3` was True by Definition.** Wolfram's built-in constants are no longer taken as new names. Where the letter may be the paper's own, as in `E = m c^2`, the step is Missing Context and says that the letter was read as the constant. (`ba7b5ae`, `e80666b`)
-- [x] **C13. Sums without a value passed.** A geometric sum for `x > 1` was Verified by Wolfram and Numerically Consistent with SymPy, which also passed `1 - 1 + 1 - … = 1/2`. Both engines now look at the terms far out. A sum or integral to infinity that has no value is Could Not Check, and one that has a value only for some letters is Conditional, or Could Not Check where the condition was not found. SymPy may miss a sum that grows very slowly, such as that of `1/(n Log[n])`. (`a408ec9`)
-- [ ] **C14. The script exported for SymPy can disagree with the check.** It keeps some assumptions only as comments and takes the first of several solutions, so it can print `True` where the check found several cases. The app says that the script is shorter and does not repeat all tests.
-  *Done when:* the script gives the check's own conclusion for several solutions, for assumptions and for conditional steps, or is not offered there.
-- [ ] **C15. The figures above can hide a missing trial.** `Scripts/papers.py` counts the false steps it planned, not those that were tried, and changing a side that is zero in disguise changes nothing.
-  *Done when:* missing, failed and unchanged trials are counted on their own, and the totals must add up.
+- [x] **C13. Sums without a value passed.** A geometric sum for `x > 1` was Verified by Wolfram and Numerically Consistent with SymPy, which also passed `1 - 1 + 1 - … = 1/2`. Both engines now look at the terms far out. A sum or integral to infinity that has no value is Could Not Check, and one that has a value only for some letters is Conditional, or Could Not Check where the condition was not found. (`a408ec9`) Sums that grow very slowly, such as that of `1/(n Log[n])`, were still missed by SymPy, and by Wolfram with a minus sign or a letter in front. Both now find these too. (`42d7cc0`) A sum whose terms only settle down very far out may still be missed, and one that barely has a value, such as that of `1/n^1.001`, may be left open.
+- [x] **C14. The script exported for SymPy could disagree with the check.** It kept some assumptions only as comments and took the first of several solutions, so it could print `True` where the check found several cases. Each step is now a short script of its own, made from the answer that decided it, and Quod runs it before showing it. Where it prints something else than the check found, as for a condition or one of several solutions, the step is only listed as a comment. Quod's result stands above each step. (`99be196`)
+- [x] **C15. The figures could hide a missing trial.** `Scripts/papers.py` counted the false steps it planned, not those that were tried, and a side that is zero in disguise did not change. Every step is now followed by its number. Steps that were not run, came back without a verdict, did not change or have no false version are counted on their own, and the totals must add up. The counts of a full run are in [benchmark.json](benchmark.json), with the revision, the engine and the instructions the model had. (`3a778d3`)
+- [x] **C16. Text in a formula was run as Python code with SymPy.** SymPy evaluates text that its functions are given, so text that a paper got the model to write into a formula ran in the sandbox, and also in the exported script, which has no sandbox. Text that is no plain name is now refused before SymPy gets it. An older way to write scripts, which copied the model's code, is gone. (`99be196`)
+- [ ] **C17. The false steps are of few kinds.** Most are off by a constant factor. Wrong signs, wrong limits of a sum or an integral, and wrong branches of a root are harder to catch and are not counted.
+  *Done when:* the benchmark has false steps of these kinds, with a figure for each.
 
 ## Reading the page
 
@@ -91,6 +92,7 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 - [x] **D8. The engines' sandbox uses `sandbox-exec`,** which Apple has marked as deprecated. There is now a [tested plan](ARCHITECTURE.md#if-macos-drops-sandbox-exec) for replacing it. If the tool is missing, Quod says so and runs nothing.
 - [x] **D9. Every commit shows the author's email address.** Decided: it stays, and the history is not rewritten.
 - [x] **D10. Wolfram's sandbox was wider than the documents said.** The kernel could write to most of `~/Library`, including Quod's own folder, and functions such as `CopyDirectory` were not refused by name. It can now write only to its own temporary folder, to `/tmp/MathLink` and to one scratch folder of Wolfram, and many more functions are refused. Wolfram 15.0 and Mathematica 13.2 still start, find their license and draw. What stays open is listed in [ARCHITECTURE.md](ARCHITECTURE.md#what-the-sandboxes-allow). (`3ddce6c`)
+- [x] **D11. Wolfram can reach other programs on this Mac.** Decided: it stays. Wolfram draws plots through a second program, which it talks to over localhost, and the sandbox can not tell that program from others. The functions that open connections are refused by name, but that list may miss one. The README and [ARCHITECTURE.md](ARCHITECTURE.md#what-the-sandboxes-allow) say so. SymPy has no network at all.
 
 ## App
 
@@ -110,6 +112,7 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 - [x] **A12. An edited plan could be copied or saved with the old results.** Copy Markdown and the plot's exports are now off until it has been checked or drawn again. (`4e217e3`)
 - [x] **A13. History could pair a result with the wrong paper, and clearing it could leave files behind.** A result and its selection are now saved together, and only once the new result is there. So an entry opened again has the paper it was made with, also after a PDF was attached or removed, or after that failed. Clearing removes every file of the history by its name, even if the index can not be read, and says so if some are still there. (`31c3ae4`)
 - [x] **A14. A clipboard check could take an unrelated paper.** The document in the frontmost window is now sent without asking only if the copied text, of at least 20 letters and digits, stands in it. Otherwise, as for a short formula, LaTeX or a picture, Quod names the document and asks. Return leaves it out. The same goes for plots. (`31c3ae4`)
+- [x] **A15. A PDF attached to a clipboard result could be tied to an unrelated window.** It is now used for that result only, and **Remove and Check Again** goes back to what the result had before. The same goes for a result opened from History. For a selection on the screen, the PDF is still remembered for its window. (`aba8ce3`)
 
 ## Documentation
 

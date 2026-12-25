@@ -1,0 +1,66 @@
+{
+ "sympy": {
+  "date": "2026-12-25",
+  "revision": "99be196",
+  "engines": [
+   "SymPy 1.14.0"
+  ],
+  "models": [
+   "gpt-6.1-terra"
+  ],
+  "presentPrompt": "723cccf7b87e",
+  "equationsByPrompt": {
+   "490b967b29d3": 12,
+   "723cccf7b87e": 9
+  },
+  "equations": 21,
+  "equationsWithoutRecording": 13,
+  "trueSteps": {
+   "all": 48,
+   "verified": 20,
+   "unchecked": 12,
+   "numeric": 12,
+   "conditional": 3,
+   "byDefinition": 1
+  },
+  "falseSteps": {
+   "all": 48,
+   "wrong": 23,
+   "unchecked": 14,
+   "needsContext": 10,
+   "no false version": 1
+  }
+ },
+ "wolfram": {
+  "date": "2026-12-25",
+  "revision": "99be196",
+  "engines": [
+   "Mathematica 13.2.1"
+  ],
+  "models": [
+   "gpt-6.1-terra"
+  ],
+  "presentPrompt": "723cccf7b87e",
+  "equationsByPrompt": {
+   "490b967b29d3": 12,
+   "723cccf7b87e": 9
+  },
+  "equations": 21,
+  "equationsWithoutRecording": 13,
+  "trueSteps": {
+   "all": 48,
+   "verified": 24,
+   "numeric": 13,
+   "conditional": 6,
+   "unchecked": 3,
+   "byDefinition": 2
+  },
+  "falseSteps": {
+   "all": 48,
+   "wrong": 37,
+   "needsContext": 7,
+   "unchecked": 3,
+   "no false version": 1
+  }
+ }
+}

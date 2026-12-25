@@ -47,6 +47,8 @@ Wolfram's kernel draws pictures through a second program, its front end, and tal
 
 Before Wolfram code runs, `worker.wl` also refuses it by name if it uses functions that reach files, programs, connections or other kernels, or that run code held in text. That list is a second barrier and may miss something. The sandbox is what limits the damage.
 
+For SymPy, the formula is read by Quod's own parser and never run as code. SymPy itself evaluates text that its functions are given, so text that is no plain name is refused. The short script that Quod shows for each step is run once in the sandbox, to see that it says what the check found. It may use nothing besides SymPy.
+
 ### If macOS drops `sandbox-exec`
 
 Apple has marked the `sandbox-exec` command as deprecated. If it is missing, Quod says so, runs no engine and sends nothing to the model. It never runs an engine without a sandbox. These replacements were tried on macOS 27.3, in this order of preference:
@@ -68,7 +70,7 @@ Everything is in `~/Library/Application Support/Quod`: the history (`History`), 
 
 - `swift test` runs everything and asks no model. Tests for an engine that is not installed are skipped. The free Wolfram Engine allows two kernels at a time, so do not run several Wolfram test groups at once.
 - GitHub runs the tests on every push, without Wolfram, with SymPy on Python 3.9 and 3.13 (`.github/workflows/tests.yml`).
-- `Scripts/papers.py replay` checks recorded readings of real papers again, together with a false version of every step. The recordings are not in the repository.
+- `Scripts/papers.py replay` checks recorded readings of real papers again, together with a false version of every step. The recordings are not in the repository. A run on all equations puts its counts into `docs/benchmark.json`.
 - `Scripts/papers.py record` and `Scripts/evaluate.py` ask a model and use your plan or API key.
 
 `Scripts/make_icon.swift` draws the app icon. `Scripts/demo/make.sh` makes the README's demo from recorded answers, with Quod's own panels on a drawn desktop.

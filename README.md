@@ -28,7 +28,9 @@ The floating result panel displays:
 - The exact expressions and assumptions passed to the algebra engine, each linked to the page where it appeared. Click a page badge to inspect the highlighted quote in context.
 - Controls to edit any expression or assumption and re-verify without calling the AI, copy the CAS script or a Markdown summary, or pin the window for side-by-side comparison.
 
-You can also check an equation from your clipboard, from the menu bar menu.
+To change more than one expression, type an instruction into the field below the result, such as "assume T > 0". This asks the AI again and then checks its new reading.
+
+To check an equation you copied, as text, LaTeX, or an image, choose **Check Clipboard** in the menu bar menu. **Plot Clipboard** draws it. If a document is open in the frontmost window and Quod does not find the copied text in it, Quod asks whether to send that document too. It always asks for short formulas and images. Press Return to leave it out.
 
 Without a mouse, place the selection with the arrow keys, size it with `⇧` and the arrow keys (add `⌥` for small steps), and press Return. With VoiceOver on, Quod says how a check came out and reads formulas in words. Checking from the clipboard needs no selection at all.
 
@@ -64,7 +66,13 @@ Definitions and conventions are often pages away from the equation you are readi
 - Papers open in Zotero, matched against your local Zotero library.
 - Web pages backed by a PDF, including arXiv, ar5iv, alphaXiv, OpenReview, bioRxiv, medRxiv, ACL Anthology, PMLR, NeurIPS, and Hugging Face Papers.
 
-If Quod only finds part of the document, or none of it, the panel tells you. You can drag and drop the PDF onto the panel, and Quod remembers the link for next time.
+If Quod only finds part of the document, or none of it, the panel tells you. Drag and drop the PDF onto the panel to check again with it. This also works if Quod found the wrong paper. Quod remembers the PDF for that window or document until you choose **Remove and Check Again** (**Remove and Plot Again** for a plot). A PDF that you add to a result from the clipboard is used for that result only.
+
+## History
+
+Quod keeps your last 100 checks and plots. Open them from **History** in the menu bar menu, or choose **Show All History…** there to search and delete them. You can edit a reopened result and check it again without the AI.
+
+**Read Again**, in a result's title bar, asks the AI to read the same selection again with the same paper. For results reopened from History, it works only for the last 10 selections since you started Quod, because Quod does not save the paper with a result.
 
 ## Install
 
