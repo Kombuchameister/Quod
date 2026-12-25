@@ -125,7 +125,7 @@ final class PlotModel: ObservableObject {
         }
     }
 
-    /// Plots a formula image or LaTeX/text currently on the clipboard, still attempting silent paper lookup on the frontmost window.
+    /// Plots a formula image or LaTeX/text currently on the clipboard, with the paper in the frontmost window if it is the one copied from.
     func plotClipboard(with provider: ModelProvider, from pasteboard: NSPasteboard = .general) {
         let clipImage = NSImage(pasteboard: pasteboard)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
         let clipText = pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -148,17 +148,13 @@ final class PlotModel: ObservableObject {
         run { model in
             let frontWindow = WindowInfo.all.first { $0.pid != getpid() }
             model.window = frontWindow
-            let found = await model.outside.paper(model.finder, frontWindow)
-            try Task.checkCancellation()
+            let found = try await model.outside.paper(forCopied: clipImage == nil ? clipText : nil, model.finder, frontWindow)
             model.sourceKey = found.sourceKey
-            let status: ContextStatus = found.paper != nil
-                ? found.status
-                : .selectionOnly(reason: "Read from clipboard without a paper — attach or drop a PDF for paper context.")
             let sel: Selection
             if let clipImage {
-                sel = Selection(image: clipImage, window: nil, paper: found.paper, paperNote: found.paper != nil ? found.note : nil, contextStatus: status)
+                sel = Selection(image: clipImage, window: nil, paper: found.paper, paperNote: found.note, contextStatus: found.status)
             } else {
-                sel = Selection(clipboardText: clipText ?? "", paper: found.paper, paperNote: found.paper != nil ? found.note : nil, contextStatus: status)
+                sel = Selection(clipboardText: clipText ?? "", paper: found.paper, paperNote: found.note, contextStatus: found.status)
             }
             model.selection = sel
             let report = try await model.ask(sel, provider)
@@ -276,10 +272,10 @@ final class PlotModel: ObservableObject {
             do {
                 let updatedSelection = await reread()
                 try Task.checkCancellation()
-                selection = updatedSelection
                 let fresh = try await ask(updatedSelection, provider)
                 try Task.checkCancellation()
-                report = fresh
+                // Together, so that the old result keeps its own paper if this fails.
+                (selection, report) = (updatedSelection, fresh)
                 originalPlan = fresh.plan
                 recordGlossary(for: fresh)
                 save(fresh)
@@ -297,7 +293,7 @@ final class PlotModel: ObservableObject {
     /// Writes a result over the one in history that it came from, or records it as a new one.
     private func save(_ report: PlotReport) {
         if let id = activeHistoryID {
-            history?.update(id, plot: report)
+            history?.update(id, plot: report, selection: selection)
         } else {
             activeHistoryID = history?.record(report, thumbnail: thumbnail, selection: selection)
         }

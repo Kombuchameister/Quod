@@ -208,6 +208,14 @@ public final class Paper: @unchecked Sendable {
         return (order.first { quoted(onPage: $0).states(wanted) } ?? order.first { quoted(onPage: $0).nearlyStates(wanted) }).map { $0 + 1 }
     }
 
+    /// Whether text that was copied somewhere stands on one of these pages, letter by letter. A short formula stands in many papers,
+    /// so finding one says nothing.
+    public func holds(_ copied: String) -> Bool {
+        guard copied.utf8.count <= 20_000 else { return false }
+        let wanted = QuotedText(copied)
+        return wanted.plain.count >= 20 && pages.indices.contains { quoted(onPage: $0).states(wanted) }
+    }
+
     /// Whether some stretch of `length` words holds nearly all of `target`.
     static func stands(_ target: Set<String>, in page: [String], within length: Int) -> Bool { !spans(of: target, in: page, within: length).isEmpty }
 

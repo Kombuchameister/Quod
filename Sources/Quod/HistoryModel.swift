@@ -31,8 +31,10 @@ final class HistoryModel: ObservableObject {
         return id
     }
 
-    func update(_ id: UUID, report: Report) {
+    /// Replaces a result together with the selection it was made from, so that Read Again asks about the right paper.
+    func update(_ id: UUID, report: Report, selection: Selection?) {
         let entry = store.save(report: report, thumbnail: nil, id: id)
+        cacheSelection(selection, for: id)
         replaceOrInsert(entry)
     }
 
@@ -51,8 +53,9 @@ final class HistoryModel: ObservableObject {
         return id
     }
 
-    func update(_ id: UUID, plot: PlotReport) {
+    func update(_ id: UUID, plot: PlotReport, selection: Selection?) {
         let entry = store.save(plot: plot, thumbnail: nil, id: id)
+        cacheSelection(selection, for: id)
         replaceOrInsert(entry)
     }
 
@@ -77,11 +80,17 @@ final class HistoryModel: ObservableObject {
         selectionOrder.removeAll { $0 == id }
     }
 
-    func clear() {
-        store.clear()
-        entries = []
+    /// Whether there is anything to clear. Results can be there without entries, if the index could not be read.
+    var canClear: Bool { !entries.isEmpty || store.hasResults }
+
+    /// Removes everything, and returns what went wrong if some of it is still there.
+    func clear() -> String? {
+        var problem: String?
+        do { try store.clear() } catch { problem = error.localizedDescription }
+        entries = store.entries()
         selectionCache.removeAll()
         selectionOrder.removeAll()
+        return problem
     }
 
     private func replaceOrInsert(_ entry: HistoryEntry) {
@@ -93,9 +102,9 @@ final class HistoryModel: ObservableObject {
     }
 
     private func cacheSelection(_ selection: Selection?, for id: UUID) {
-        guard let selection else { return }
         selectionCache[id] = selection
         selectionOrder.removeAll { $0 == id }
+        guard selection != nil else { return }
         selectionOrder.insert(id, at: 0)
         while selectionOrder.count > maxCachedSelections {
             let evicted = selectionOrder.removeLast()

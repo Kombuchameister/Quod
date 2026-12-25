@@ -22,7 +22,7 @@ Each of these makes one to three requests on your plan or API key.
 
 6. **A check by shortcut** of equations (1) and (2) on the sample page, in each app from step 1. The first should be Verified and the second Does Not Hold.
 7. **A plot by shortcut** of a formula in one app.
-8. **VoiceOver.** With VoiceOver on, copy an equation as text, choose **Check Clipboard**, listen for the result, move to a step, open **Exact Expressions**, change one, and choose **Check Again**.
+8. **VoiceOver.** With VoiceOver on, copy an equation as text, choose **Check Clipboard**, answer the question about the document in front if there is one, listen for the result, move to a step, open **Exact Expressions**, change one, and choose **Check Again**.
 
 ## Results
 

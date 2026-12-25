@@ -16,6 +16,7 @@ struct HistoryView: View {
     @State private var filter: Filter = .all
     @State private var search = ""
     @State private var showingClearAlert = false
+    @State private var clearProblem: String?
 
     private var filtered: [HistoryEntry] {
         history.entries.filter { entry in
@@ -59,9 +60,14 @@ struct HistoryView: View {
         .frame(minWidth: 480, idealWidth: 580, minHeight: 340, idealHeight: 540)
         .alert("Clear all scan and plot history?", isPresented: $showingClearAlert) {
             Button("Cancel", role: .cancel) {}
-            Button("Clear History", role: .destructive) { history.clear() }
+            Button("Clear History", role: .destructive) { clearProblem = history.clear() }
         } message: {
             Text("This removes all saved checks, plots, and thumbnails from this Mac.")
+        }
+        .alert("The history was not fully cleared", isPresented: Binding { clearProblem != nil } set: { if !$0 { clearProblem = nil } }) {
+            Button("OK") {}
+        } message: {
+            Text(clearProblem ?? "")
         }
     }
 
@@ -78,7 +84,7 @@ struct HistoryView: View {
                 Spacer()
 
                 Button("Clear") { showingClearAlert = true }
-                    .disabled(history.entries.isEmpty)
+                    .disabled(!history.canClear)
                     .controlSize(.small)
             }
             TextField("Search paper, verdict, formula, or model…", text: $search)

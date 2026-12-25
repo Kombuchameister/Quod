@@ -334,7 +334,7 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         submenu.addItem(.separator())
         add("Show All History…", #selector(showHistoryWindow), to: submenu)
-        if !history.entries.isEmpty {
+        if history.canClear {
             add("Clear History…", #selector(confirmClearHistory), to: submenu)
         }
         return submenu
@@ -384,8 +384,10 @@ final class QuodApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Clear History")
         alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn {
-            history.clear()
+        if alert.runModal() == .alertFirstButtonReturn, let problem = history.clear() {
+            let failure = NSAlert()
+            (failure.messageText, failure.informativeText, failure.alertStyle) = ("The history was not fully cleared", problem, .warning)
+            failure.runModal()
         }
     }
 

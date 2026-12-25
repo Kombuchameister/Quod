@@ -203,13 +203,32 @@ public struct HistoryStore: Sendable {
         writeIndex(list)
     }
 
-    public func clear() {
-        let list = entries()
-        for entry in list {
-            removeFiles(for: entry)
+    /// Removes every file of the history, whether or not the index can be read or names it. Throws if some could not be removed;
+    /// what can still be opened then stays in the list.
+    public func clear() throws {
+        var left = 0
+        for file in try ownFiles() {
+            do { try FileManager.default.removeItem(at: file) } catch {
+                NSLog("Quod: failed to remove a history file: %@", error.localizedDescription)
+                left += 1
+            }
         }
-        ensureDirectory()
-        writeIndex([])
+        guard left > 0 else { return }
+        writeIndex(entries().filter { FileManager.default.fileExists(atPath: payloadURL(for: $0.id).path) })
+        throw QuodError("\(left) \(left == 1 ? "file" : "files") of the history could not be removed from \(directory.path).")
+    }
+
+    /// Whether there are saved results, even if the index does not name them.
+    public var hasResults: Bool { (try? ownFiles())?.contains { $0.lastPathComponent != indexURL.lastPathComponent } ?? false }
+
+    /// The files in the folder that the history wrote, told by their names. Anything else there is left alone.
+    private func ownFiles() throws -> [URL] {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).filter { file in
+            let name = file.lastPathComponent
+            return name == indexURL.lastPathComponent
+                || UUID(uuidString: String(name.prefix(36))) != nil && [".json", "-thumb.png", "-plot.png"].contains(String(name.dropFirst(36)))
+        }
     }
 
     // MARK: Internals

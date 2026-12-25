@@ -91,9 +91,54 @@ final class HistoryTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appending(path: "\(plotEntry.id.uuidString).json").path))
 
         // Clear removes all entries and files
-        store.clear()
+        try store.clear()
         XCTAssertTrue(store.entries().isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appending(path: "\(checkEntry.id.uuidString).json").path))
+    }
+
+    @MainActor
+    func testClearingRemovesEveryFileWhateverTheIndexSays() throws {
+        for index in [Data("not an index".utf8), Data("[]".utf8), nil] {
+            let dir = try tempDir()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let store = HistoryStore(directory: dir), png = samplePNG()
+            store.save(report: sampleReport(), thumbnail: png)
+            store.save(plot: samplePlot(image: png), thumbnail: png)
+            let foreign = dir.appending(path: "notes.json")
+            try Data("mine".utf8).write(to: foreign)
+            let indexFile = dir.appending(path: "index.json")
+            if let index { try index.write(to: indexFile) } else { try FileManager.default.removeItem(at: indexFile) }
+
+            let model = HistoryModel(store: store)
+            XCTAssertTrue(model.entries.isEmpty)
+            XCTAssertTrue(model.canClear, "What is left can be cleared although nothing is listed")
+            XCTAssertNil(model.clear())
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["notes.json"])
+            XCTAssertFalse(model.canClear)
+            // It goes on working, and clearing nothing is no problem.
+            XCTAssertNil(model.clear())
+            store.save(report: sampleReport(), thumbnail: nil)
+            XCTAssertEqual(store.entries().count, 1)
+        }
+        XCTAssertNoThrow(try HistoryStore(directory: FileManager.default.temporaryDirectory.appending(path: "quod-none-\(UUID().uuidString)")).clear())
+    }
+
+    @MainActor
+    func testClearingSaysWhatIsStillThere() throws {
+        let dir = try tempDir()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let store = HistoryStore(directory: dir)
+        store.save(report: sampleReport(), thumbnail: samplePNG())
+        let model = HistoryModel(store: store)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+        XCTAssertEqual(model.clear(), "3 files of the history could not be removed from \(dir.path).")
+        XCTAssertEqual(model.entries.count, 1)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        XCTAssertNil(model.clear())
+        XCTAssertTrue(model.entries.isEmpty)
     }
 
     func testPruningDropsOldEntriesAndFiles() throws {

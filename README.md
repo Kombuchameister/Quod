@@ -142,7 +142,7 @@ If you do not already have Mathematica installed, you can set up the free **Wolf
 
 Quod says what it sends, and to whom, before your first check with each provider.
 
-**Sent to your chosen AI provider on each check or plot:** your selection, the paper's text, and images of relevant pages. If no backing paper is found, a screenshot of the window is sent instead, and the result says so. A check of the clipboard sends no screenshot, but it does send the paper in the frontmost window if there is one. Do not use Quod on unpublished manuscripts or confidential documents you are not permitted to share with that provider.
+**Sent to your chosen AI provider on each check or plot:** your selection, the paper's text, and images of relevant pages. If no backing paper is found, a screenshot of the window is sent instead, and the result says so. A check of the clipboard sends no screenshot. It sends the paper in the frontmost window only if the copied text is found in it, or if you say so when Quod asks. Do not use Quod on unpublished manuscripts or confidential documents you are not permitted to share with that provider.
 
 **Stored locally on your Mac:**
 

@@ -181,6 +181,149 @@ final class SendingTests: XCTestCase {
         }
     }
 
+    // MARK: The clipboard
+
+    private let copied = "Throughout we assume that the coupling is positive, J > 0"
+
+    /// Stands in for the frontmost window's document, the user's answer about it and the model. A model that `fails` answers nothing.
+    private func outside(_ log: Log, paper: Paper, sends: Bool, fails: @escaping @Sendable () -> Bool = { false }) -> Outside {
+        var outside = Outside(agreed: { .gemini }, paper: { _, _ in .init(paper: paper, status: .textFile, sourceKey: "key") }, engine: { provider, effort, _ in
+            var engine = Engine(provider: provider, effort: effort)
+            engine.requireMathEngine = { _, _ in }
+            engine.client.standIn = { question in
+                log.add(question.document + question.supplemental + question.pictures.map(\.label).joined())
+                if fails() { throw QuodError("No answer.") }
+                return (.object(["defines": .string("It names a quantity."), "steps": .array([])]), "none")
+            }
+            return engine
+        })
+        outside.sendsPaper = { log.add("asked about \($0.title)"); return sends }
+        return outside
+    }
+
+    /// What is on the clipboard may come from another document than the one in front.
+    func testAnUnrelatedPaperIsNotSentWithTheClipboard() async throws {
+        let secret = "An unpublished remark about something else."
+        let unrelated = Paper(title: "other.pdf", pages: [secret, "Here J > 0 as well."], key: "other")
+        for text in ["J > 0", copied, "\\frac{\\partial^2 u}{\\partial t^2} = c^2 \\nabla^2 u"] {
+            for sends in [false, true] {
+                let log = Log(), outside = outside(log, paper: unrelated, sends: sends)
+                let check = CheckModel(outside: outside), plot = PlotModel(finder: PaperFinder(), outside: outside)
+                check.checkClipboard(with: .gemini, from: board(text))
+                try await until("the check") { !check.isWorking }
+                // The plot fails after its request, since the stand-in answers with no plot.
+                plot.plotClipboard(with: .gemini, from: board(text))
+                try await until("the plot") { !plot.isWorking }
+                let requests = log.all.filter { !$0.hasPrefix("asked") }
+                XCTAssertEqual(log.all.filter { $0.hasPrefix("asked") }, ["asked about other.pdf", "asked about other.pdf"], text)
+                XCTAssertEqual(requests.count, 2, text)
+                XCTAssertTrue(requests.allSatisfy { $0.contains(text) && $0.contains(secret) == sends && $0.contains("other.pdf") == sends }, "\(requests)")
+                XCTAssertEqual([check.selection?.paper?.title, plot.selection?.paper?.title], sends ? ["other.pdf", "other.pdf"] : [nil, nil])
+                XCTAssertEqual(check.report?.paperTitle, sends ? "other.pdf" : nil)
+                if !sends {
+                    XCTAssertEqual(check.report?.contextStatus, .selectionOnly(reason: "You left out other.pdf, which is open in the frontmost window. Attach or drop a PDF for paper context. Only the selection was sent."))
+                }
+            }
+        }
+    }
+
+    func testThePaperThatWasCopiedFromIsSentWithoutAsking() async throws {
+        let paper = Paper(title: "mine.pdf", pages: ["Introduction.", "2 Model. Throughout we assume that the\ncoupling is positive, J > 0. Then"], key: "mine")
+        let log = Log(), outside = outside(log, paper: paper, sends: false)
+        let check = CheckModel(outside: outside)
+        check.checkClipboard(with: .gemini, from: board(copied))
+        try await until("the check") { !check.isWorking }
+        XCTAssertEqual(log.all.count, 1)
+        XCTAssertTrue(log.all[0].contains("mine.pdf"))
+        XCTAssertEqual(check.report?.contextStatus, .textFile)
+        // The same words with another sign come from elsewhere, and a picture can not be looked up.
+        check.checkClipboard(with: .gemini, from: board(copied.replacingOccurrences(of: ">", with: "<")))
+        try await until("the second check") { !check.isWorking }
+        let image = NSPasteboard.withUniqueName()
+        image.clearContents()
+        image.setData(try XCTUnwrap(Pictures.png(picture)), forType: .png)
+        check.checkClipboard(with: .gemini, from: image)
+        try await until("the third check") { !check.isWorking }
+        XCTAssertEqual(log.all.filter { $0.hasPrefix("asked") }.count, 2)
+        XCTAssertNil(check.selection?.paper)
+    }
+
+    func testTheQuestionAboutADocumentNamesItAndLeavesItOutOnReturn() {
+        let alert = PaperNotice.alert(for: Paper(title: "other.pdf", pages: []))
+        XCTAssertTrue(alert.messageText.contains("other.pdf"))
+        XCTAssertEqual(alert.buttons.map(\.title), ["Leave Out", "Send Document"])
+        XCTAssertEqual(alert.buttons.map(\.keyEquivalent), ["\r", ""])
+    }
+
+    // MARK: History
+
+    /// A result and the paper it was made with stay together, also in history, whether a second reading comes back or fails.
+    func testAResultKeepsItsOwnPaper() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "quod-sending-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let log = Log(), failures = Log(), file = try paperFile(), other = try paperFile()
+        let paper = Paper(title: "mine.pdf", pages: [copied], key: "mine")
+        var outside = outside(log, paper: paper, sends: true, fails: { !failures.all.isEmpty })
+        let history = HistoryModel(store: HistoryStore(directory: folder.appending(path: "history")))
+        let finder = PaperFinder(attachedStore: AttachedPDFStore(fileURL: folder.appending(path: "attached.json")))
+        let check = CheckModel(history: history, finder: finder, outside: outside)
+        func saved() throws -> (report: String?, selection: String?) {
+            let loaded = try XCTUnwrap(history.load(try XCTUnwrap(history.entries.first)))
+            guard case .check(let report) = loaded.payload else { XCTFail("No check"); return (nil, nil) }
+            return (report.paperTitle, loaded.selection?.paper?.title)
+        }
+        check.checkClipboard(with: .gemini, from: board(copied))
+        try await until("the check") { !check.isWorking }
+        XCTAssertTrue(try saved() == ("mine.pdf", "mine.pdf"))
+
+        check.attachPDF(file)
+        try await until("the attached PDF") { !check.isWorking }
+        XCTAssertEqual(check.refineProblem, "")
+        XCTAssertTrue(try saved() == (file.lastPathComponent, file.lastPathComponent))
+
+        failures.add("from now on")
+        for act in [{ check.attachPDF(other) }, { check.detachPDF() }] {
+            act()
+            try await until("the failure") { !check.isWorking }
+            XCTAssertEqual(check.refineProblem, "No answer.")
+            XCTAssertEqual([check.report?.paperTitle, check.selection?.paper?.title], [file.lastPathComponent, file.lastPathComponent])
+            XCTAssertTrue(try saved() == (file.lastPathComponent, file.lastPathComponent))
+        }
+
+        // Opened again, it is the attached PDF that is sent, and no other.
+        outside = self.outside(log, paper: paper, sends: true)
+        let reopened = CheckModel(history: history, finder: finder, outside: outside)
+        let entry = try XCTUnwrap(history.entries.first), loaded = try XCTUnwrap(history.load(entry))
+        guard case .check(let report) = loaded.payload else { return XCTFail("No check") }
+        reopened.show(entryID: entry.id, report: report, thumbnail: nil, selection: loaded.selection)
+        reopened.again()
+        try await until("the second reading") { !reopened.isWorking }
+        XCTAssertTrue(try XCTUnwrap(log.all.last).contains(file.lastPathComponent))
+        XCTAssertFalse(try XCTUnwrap(log.all.last).contains("mine.pdf"))
+        XCTAssertEqual(history.entries.count, 1)
+    }
+
+    func testAPlotKeepsItsOwnPaper() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "quod-sending-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let log = Log(), history = HistoryModel(store: HistoryStore(directory: folder.appending(path: "history")))
+        let selections = ["first", "second"].map { Selection(clipboardText: "x", paper: Paper(title: $0, pages: [])) }
+        let id = history.record(plotReport(), thumbnail: nil, selection: selections[0])
+        history.update(id, plot: plotReport(), selection: selections[1])
+        XCTAssertEqual(history.load(history.entries[0])?.selection?.paper?.title, "second")
+        history.update(id, plot: plotReport(), selection: nil)
+        XCTAssertNil(history.load(history.entries[0])?.selection)
+        // A reading that fails leaves the plot its paper.
+        let paper = Paper(title: "mine.pdf", pages: [copied], key: "mine")
+        let finder = PaperFinder(attachedStore: AttachedPDFStore(fileURL: folder.appending(path: "attached.json")))
+        let plot = PlotModel(finder: finder, outside: outside(log, paper: paper, sends: true, fails: { true }))
+        plot.show(entryID: id, report: plotReport(), thumbnail: nil, selection: selections[1])
+        plot.attachPDF(try paperFile())
+        try await until("the failure") { !plot.isWorking }
+        XCTAssertEqual(plot.redrawProblem, "No answer.")
+        XCTAssertEqual(plot.selection?.paper?.title, "second")
+    }
+
     // MARK: Programs
 
     private func run(_ script: String) async throws -> Subprocess.Output {

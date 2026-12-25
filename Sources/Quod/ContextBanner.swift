@@ -20,7 +20,7 @@ struct ContextBanner: View {
         case .textOnly(let reason):
             return ("Paper context incomplete (text only)", reason, "doc.text.magnifyingglass")
         case .selectionOnly(let reason):
-            return ("Could not read the paper", reason, "exclamationmark.triangle.fill")
+            return ("No paper was read", reason, "exclamationmark.triangle.fill")
         case .fullPDF, .textFile, .attachedPDF:
             return nil
         }
