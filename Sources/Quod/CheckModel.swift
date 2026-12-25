@@ -18,6 +18,10 @@ final class CheckModel: ObservableObject {
     private var sourceKey: String?
     /// The window the selection was made in, to read it again once an attached PDF is removed.
     private var window: WindowInfo?
+    /// Whether it came from the clipboard, so that `window` was only in front then and need not be where it was copied from.
+    private var isCopied = false
+    /// The selection as it was before a PDF was attached to this result alone, which is not remembered for a window.
+    private var withoutPDF: Selection?
     private let history: HistoryModel?
     private let glossary: GlossaryModel?
     private var activeHistoryID: UUID?
@@ -37,7 +41,7 @@ final class CheckModel: ObservableObject {
     /// Until what was edited has been checked again, the plan and the results do not belong together, so they are not given out as one.
     var canExport: Bool { report != nil && !isEdited }
     var canAttachPDF: Bool { selection != nil }
-    var canDetachPDF: Bool { selection != nil && sourceKey != nil && report?.contextStatus == .attachedPDF }
+    var canDetachPDF: Bool { selection != nil && (withoutPDF != nil || sourceKey != nil) && report?.contextStatus == .attachedPDF }
 
     /// Paper instance suitable for rendering `Page N` quote preview popovers (even for reopened history items).
     var previewPaper: Paper? {
@@ -59,6 +63,7 @@ final class CheckModel: ObservableObject {
         copy.selection = selection
         copy.sourceKey = sourceKey
         copy.window = window
+        (copy.isCopied, copy.withoutPDF) = (isCopied, withoutPDF)
         // What is changed in the pinned window is kept beside the original, not over it.
         copy.activeHistoryID = nil
         copy.cachedPreviewPaper = cachedPreviewPaper
@@ -70,6 +75,7 @@ final class CheckModel: ObservableObject {
         activeHistoryID = nil
         selection = nil
         sourceKey = nil
+        (isCopied, withoutPDF) = (false, nil)
         thumbnail = nil
         run { model in
             let window = WindowInfo.under(rect)
@@ -111,6 +117,7 @@ final class CheckModel: ObservableObject {
         activeHistoryID = nil
         selection = nil
         sourceKey = nil
+        (isCopied, withoutPDF) = (true, nil)
         thumbnail = clipImage
         cachedPreviewPaper = nil
         run { model in
@@ -192,7 +199,7 @@ final class CheckModel: ObservableObject {
         }
     }
 
-    /// Attaches a user-supplied PDF when silent background scraping couldn't fetch it, caches it for this window, and re-runs the check.
+    /// Runs the check again with a PDF of the user's. It is remembered for the window that was read, or else used for this result only.
     func attachPDF(_ url: URL) {
         guard let currentSelection = selection else { return }
         guard let paper = Paper(file: url) else {
@@ -205,22 +212,26 @@ final class CheckModel: ObservableObject {
         updatedSelection.paperNote = nil
         updatedSelection.contextStatus = .attachedPDF
         let attached = updatedSelection
-        let (finder, key) = (finder, sourceKey)
-        readAgain("Reading the attached PDF…", with: provider) {
+        let (finder, key) = (finder, isCopied ? nil : sourceKey)
+        readAgain("Reading the attached PDF…", with: provider, withoutPDF: key == nil ? withoutPDF ?? currentSelection : nil) {
             await finder.attach(paper, for: key, fileURL: url)
             return attached
         }
     }
 
-    /// Forgets the attached PDF, reads the window again and runs the check on what it shows.
+    /// Runs the check again without the attached PDF: as before it, or, if a window's PDF was used, on what the window shows.
     func detachPDF() {
-        guard let currentSelection = selection, let key = sourceKey, let provider = outside.agreed() else { return }
-        let (finder, window, outside) = (finder, window, outside)
+        guard let currentSelection = selection, withoutPDF != nil || sourceKey != nil, let provider = outside.agreed() else { return }
+        if let withoutPDF {
+            readAgain("Reading the paper…", with: provider) { withoutPDF }
+            return
+        }
+        let (finder, window, outside, key, isCopied) = (finder, window, outside, sourceKey, isCopied)
         readAgain("Reading the paper…", with: provider) {
             await finder.detach(key)
-            var found = await outside.paper(finder, window)
+            var found = isCopied ? try await outside.paper(forCopied: currentSelection.clipboardText, finder, window) : await outside.paper(finder, window)
             // The window may show something else by now.
-            if found.sourceKey != key {
+            if !isCopied, found.sourceKey != key {
                 found = .init(status: .selectionOnly(reason: "The window now shows something else."), sourceKey: key)
             }
             var fresh = currentSelection
@@ -229,18 +240,19 @@ final class CheckModel: ObservableObject {
         }
     }
 
-    private func readAgain(_ stage: String, with provider: ModelProvider, _ reread: @escaping @Sendable () async -> Selection) {
+    private func readAgain(_ stage: String, with provider: ModelProvider, withoutPDF: Selection? = nil,
+                           _ reread: @escaping @Sendable () async throws -> Selection) {
         task?.cancel()
         refineProblem = ""
         phase = .working(stage)
         task = Task {
             do {
-                let updatedSelection = await reread()
+                let updatedSelection = try await reread()
                 try Task.checkCancellation()
                 let fresh = try await ask(updatedSelection, provider)
                 try Task.checkCancellation()
                 // Together, so that the old result keeps its own paper if this fails.
-                (selection, report) = (updatedSelection, fresh)
+                (selection, report, self.withoutPDF) = (updatedSelection, fresh, withoutPDF)
                 recordGlossary(for: fresh)
                 save(fresh)
                 isEdited = false
@@ -271,6 +283,7 @@ final class CheckModel: ObservableObject {
         self.selection = selection
         self.sourceKey = nil
         self.window = nil
+        (isCopied, withoutPDF) = (false, nil)
         refineProblem = ""
         isEdited = false
         phase = .done

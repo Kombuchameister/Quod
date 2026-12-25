@@ -11,7 +11,7 @@ struct ContextBanner: View {
     let onAttachPDF: (URL) -> Void
     var onOpenSettings: () -> Void = {}
     var paperName: String? = nil
-    /// nil where the window can't be read again, as for a result opened from history.
+    /// nil where nothing tells what was there before it, as for a result opened from history.
     var onRemovePDF: (() -> Void)? = nil
     var removeTitle = "Remove and Check Again"
 
@@ -34,7 +34,7 @@ struct ContextBanner: View {
                 Spacer(minLength: 0)
                 if let onRemovePDF {
                     Button(removeTitle, action: onRemovePDF).controlSize(.small).disabled(isWorking)
-                        .help("Forget this PDF for this window and read the window again")
+                        .help("Read this again without the PDF, and forget the PDF for this window")
                 }
             }
         } else if let info = titleAndReason {

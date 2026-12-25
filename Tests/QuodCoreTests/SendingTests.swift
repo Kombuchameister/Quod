@@ -248,6 +248,70 @@ final class SendingTests: XCTestCase {
         XCTAssertNil(check.selection?.paper)
     }
 
+    /// The window in front of which something was copied need not be the one it came from, so a PDF attached to it stays with it alone.
+    func testAPDFAttachedToAClipboardResultIsNotRememberedForTheWindow() async throws {
+        let log = Log(), picture = picture, first = try paperFile(), second = try paperFile()
+        let store = AttachedPDFStore(fileURL: FileManager.default.temporaryDirectory.appending(path: "quod-sending-\(UUID().uuidString).json"))
+        let finder = PaperFinder(attachedStore: store)
+        let mine = Paper(title: "mine.pdf", pages: [copied], key: "mine")
+        // Without a paper in front, with one that was left out, and with one that was used.
+        for (paper, sends) in [(nil, false), (Paper(title: "other.pdf", pages: ["x"], key: "other"), false), (mine, true)] as [(Paper?, Bool)] {
+            var outside = outside(log, paper: mine, sends: sends)
+            outside.paper = { _, _ in .init(paper: paper, status: paper == nil ? .selectionOnly(reason: "") : .textFile, sourceKey: "key") }
+            let check = CheckModel(finder: finder, outside: outside), plot = PlotModel(finder: finder, outside: outside)
+            check.checkClipboard(with: .gemini, from: board(copied))
+            plot.plotClipboard(with: .gemini, from: board(copied))
+            try await until("the check") { !check.isWorking && !plot.isWorking }
+            let before = [check.report?.paperTitle, check.report?.contextStatus.map { "\($0)" }]
+            XCTAssertFalse(check.canDetachPDF)
+            for file in [first, second] {
+                check.attachPDF(file)
+                plot.attachPDF(file)
+                try await until("the attached PDF") { !check.isWorking && !plot.isWorking }
+                XCTAssertEqual(check.report?.paperTitle, file.lastPathComponent)
+                XCTAssertTrue(check.canDetachPDF && check.makePinnedCopy().canDetachPDF)
+                let remembered = await finder.attachedPaper(for: "key")
+                XCTAssertNil(remembered)
+            }
+            // Both PDFs are gone then, and it is as it was.
+            check.detachPDF()
+            try await until("the check without it") { !check.isWorking }
+            XCTAssertEqual([check.report?.paperTitle, check.report?.contextStatus.map { "\($0)" }], before)
+            XCTAssertFalse(check.canDetachPDF)
+        }
+        XCTAssertTrue(store.allRecords().isEmpty)
+
+        // For a selection on the screen the window is the right one, and it is remembered until it is removed there.
+        var outside = outside(log, paper: mine, sends: false)
+        outside.images = { _, _ in (picture, nil) }
+        let mark = Paper(title: "attached", pages: [])
+        outside.paper = { finder, _ in
+            if let paper = await finder.attachedPaper(for: "key") { return .init(paper: paper, status: .attachedPDF, sourceKey: "key") }
+            return .init(paper: mark, status: .textFile, sourceKey: "key")
+        }
+        let check = CheckModel(finder: finder, outside: outside)
+        check.check(.zero, with: .gemini)
+        try await until("the check") { !check.isWorking }
+        check.attachPDF(first)
+        try await until("the attached PDF") { !check.isWorking }
+        var remembered = await finder.attachedPaper(for: "key")
+        XCTAssertNotNil(remembered)
+        // Something copied in front of that window may use its PDF if the user says so. Removed there, the window's own document is
+        // not taken without asking either.
+        let asked = log.all.filter { $0.hasPrefix("asked") }.count
+        outside.sendsPaper = { log.add("asked about \($0.title)"); return $0.title != "attached" }
+        let clipboard = CheckModel(finder: finder, outside: outside)
+        clipboard.checkClipboard(with: .gemini, from: board("J > 0"))
+        try await until("the clipboard") { !clipboard.isWorking }
+        XCTAssertTrue(clipboard.canDetachPDF)
+        clipboard.detachPDF()
+        try await until("the clipboard without it") { !clipboard.isWorking }
+        remembered = await finder.attachedPaper(for: "key")
+        XCTAssertNil(remembered)
+        XCTAssertEqual(log.all.filter { $0.hasPrefix("asked") }.count, asked + 2)
+        XCTAssertNil(clipboard.selection?.paper)
+    }
+
     func testTheQuestionAboutADocumentNamesItAndLeavesItOutOnReturn() {
         let alert = PaperNotice.alert(for: Paper(title: "other.pdf", pages: []))
         XCTAssertTrue(alert.messageText.contains("other.pdf"))
