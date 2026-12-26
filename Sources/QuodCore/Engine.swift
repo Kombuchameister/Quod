@@ -279,7 +279,7 @@ public struct Engine: Sendable {
             if !paper.hasPictures, selection.contextStatus?.isDegradedOrMissing != true {
                 limits.append("Only the paper's text could be read, so equations on other pages may be misread.")
             }
-            if let block = glossary?.promptBlock(for: paper.key, forCheck: forCheck, excludingSelection: chosenText) {
+            if let block = GlossaryStore.promptBlock(of: remembered(for: paper), forCheck: forCheck, excludingSelection: chosenText) {
                 supplementalParts.append(block)
             }
         } else {
@@ -322,7 +322,7 @@ public struct Engine: Sendable {
         let (page, screen) = (reading.page, reading.screen)
         var limits = reading.limits
         var plan = Planner.plan(from: answer, model: model, paper: paper, page: page, screen: screen)
-        let savedGlossary = paper.flatMap { glossary?.entries(for: $0.key) } ?? []
+        let savedGlossary = remembered(for: paper)
         Self.applyUserGlossary(&plan.context, from: savedGlossary)
         if plan.steps.isEmpty {
             guard !plan.defines.isEmpty else { throw QuodError(answer["problem"]?.text ?? "No claim was found to check in the selection.") }
@@ -358,13 +358,13 @@ public struct Engine: Sendable {
         try await requireMathEngine(backendPreference, false)
         prepareMathEngine(forPlot: false)
         let paper = selection?.paper
-        let savedGlossary = (report.paperKey ?? paper?.key).flatMap { glossary?.entries(for: $0) } ?? []
+        let savedGlossary = remembered(for: paper, or: report.paperKey, status: report.contextStatus)
         var document = ""
         var supplementalParts: [String] = []
         if let paper {
             let (text, _) = paper.excerpt(around: report.page)
             document = "The paper, \(paper.title), \(paper.pages.count) pages:\n\n\(text)"
-            if let block = glossary?.promptBlock(for: paper.key, forCheck: true) {
+            if let block = GlossaryStore.promptBlock(of: savedGlossary, forCheck: true) {
                 supplementalParts.append(block)
             }
         }
@@ -440,6 +440,14 @@ public struct Engine: Sendable {
                              backend: checked.active)
         updated.shown = checked.shown
         return updated
+    }
+
+    /// What Paper Memory has for a paper. A result opened again may have none at hand: then its key has to be that of a file or a PDF.
+    func remembered(for paper: Paper?, or key: String? = nil, status: ContextStatus? = nil) -> [GlossaryEntry] {
+        guard let glossary else { return [] }
+        if let paper { return glossary.entries(usableWith: paper) }
+        guard let key, key.hasPrefix("/") || status?.isDegradedOrMissing == false else { return [] }
+        return glossary.entries(for: key)
     }
 
     /// What quotes are looked up in where there is no paper.

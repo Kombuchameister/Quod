@@ -137,7 +137,7 @@ struct SettingsView: View {
                     }
                 } label: {
                     Text(glossary.factCount == 0 ? "No remembered facts yet" : "\(glossary.factCount) fact\(glossary.factCount == 1 ? "" : "s") across \(glossary.paperCount) paper\(glossary.paperCount == 1 ? "" : "s")")
-                    Text("Grounded and user-confirmed definitions are reused automatically across selections in the same paper.")
+                    Text("Definitions and assumptions found in a paper, or confirmed by you, are reused for later selections in it, and sent to the AI provider with them. Where Quod can read only the text of a window, it does not reuse what you confirmed.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }

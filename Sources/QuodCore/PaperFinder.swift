@@ -174,17 +174,24 @@ public actor PaperFinder {
     }
 
     /// What Paper Memory files a document under when only its text was read. Empty when nothing tells the document from
-    /// others, so that nothing is remembered.
+    /// others, so that nothing is remembered. An address or a title may still stand for several documents, so this only says where to
+    /// look: `GlossaryStore.entries(usableWith:)` decides what is used.
     static func memoryKey(address: URL?, app: String, windowTitle: String?) -> String {
         if let address {
             if address.isFileURL { return address.standardizedFileURL.path }
             var parts = URLComponents(url: address, resolvingAgainstBaseURL: false)
-            parts?.fragment = nil
+            if let fragment = parts?.fragment, isPlace(fragment) { parts?.fragment = nil }
             return parts?.string ?? address.absoluteString
         }
         guard let title = windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty, title != app,
               !title.lowercased().hasPrefix("untitled") else { return "" }
         return "\(app)|\(title)"
+    }
+
+    /// Whether the end of an address, after its #, reads like a place in the document, such as a section or a page. Anything else, as in
+    /// "#/document/A", may be what tells the documents of a site apart.
+    private static func isPlace(_ fragment: String) -> Bool {
+        fragment.hasPrefix(":~:") || fragment.range(of: #"^(page=\d+|[\w.:-]*)$"#, options: .regularExpression) != nil
     }
 
     /// Resolves a previously attached PDF from memory or disk store.

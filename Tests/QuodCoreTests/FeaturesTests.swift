@@ -42,7 +42,7 @@ final class FeaturesTests: XCTestCase {
         XCTAssertEqual(afterUpdate.count, 2)
         XCTAssertEqual(afterUpdate.first { $0.symbol == #"Subscript[\[Omega], 0]"# }?.wolfram, "Sqrt[2 k/m]")
 
-        let block = try XCTUnwrap(store.promptBlock(for: "/papers/osc.pdf"))
+        let block = try XCTUnwrap(GlossaryStore.promptBlock(of: store.entries(for: "/papers/osc.pdf")))
         XCTAssertTrue(block.contains("Reference context from earlier selections"))
         XCTAssertTrue(block.contains("Only a Definition"))
         XCTAssertTrue(block.contains("Sqrt[2 k/m]"))
@@ -55,7 +55,7 @@ final class FeaturesTests: XCTestCase {
         XCTAssertEqual(store.entries(for: "/papers/osc.pdf").first?.symbol, #"Subscript[\[Omega], 0]"#)
         store.deleteEntry(id: #"definition|Subscript[\[Omega], 0]"#, paperKey: "/papers/osc.pdf")
         XCTAssertTrue(store.allGlossaries().isEmpty)
-        XCTAssertNil(store.promptBlock(for: "/papers/osc.pdf"))
+        XCTAssertNil(GlossaryStore.promptBlock(of: store.entries(for: "/papers/osc.pdf")))
     }
 
     func testGlossaryPromptExcludesMatchingDefinitionWithoutDroppingDomains() throws {
@@ -83,14 +83,14 @@ final class FeaturesTests: XCTestCase {
         store.record(items: [chiDef, w0Def, mDomain], for: "/papers/osc.pdf", paperTitle: "osc.pdf")
 
         // When selecting chi(omega) itself, chiDef is excluded while w0Def and mDomain remain.
-        let checkBlock = try XCTUnwrap(store.promptBlock(for: "/papers/osc.pdf", forCheck: true, excludingSelection: "chi(omega) = 1/m * 1/(omega0^2 - omega^2 - i gamma omega)"))
+        let checkBlock = try XCTUnwrap(GlossaryStore.promptBlock(of: store.entries(for: "/papers/osc.pdf"), forCheck: true, excludingSelection: "chi(omega) = 1/m * 1/(omega0^2 - omega^2 - i gamma omega)"))
         XCTAssertTrue(checkBlock.contains("Only a Definition"))
         XCTAssertFalse(checkBlock.contains(#"symbol=\[Chi]"#))
         XCTAssertTrue(checkBlock.contains("Sqrt[k/m]"))
         XCTAssertTrue(checkBlock.contains("m > 0"))
 
         // Plot prompt omits the check-specific "Only a Definition" warning.
-        let plotBlock = try XCTUnwrap(store.promptBlock(for: "/papers/osc.pdf", forCheck: false))
+        let plotBlock = try XCTUnwrap(GlossaryStore.promptBlock(of: store.entries(for: "/papers/osc.pdf"), forCheck: false))
         XCTAssertFalse(plotBlock.contains("Only a Definition"))
         XCTAssertTrue(plotBlock.contains(#"symbol=\[Chi]"#))
     }
@@ -171,6 +171,10 @@ final class FeaturesTests: XCTestCase {
         let one = PaperFinder.memoryKey(address: URL(string: "https://example.org/papers/one#sec2"), app: "Safari", windowTitle: "One")
         XCTAssertEqual(one, "https://example.org/papers/one")
         XCTAssertNotEqual(one, PaperFinder.memoryKey(address: URL(string: "https://example.org/papers/two"), app: "Safari", windowTitle: "Two"))
+        // What follows the # may be a place in the document or the document itself.
+        func key(_ end: String) -> String { PaperFinder.memoryKey(address: URL(string: "https://example.org/" + end), app: "Safari", windowTitle: "") }
+        for end in ["#page=4", "#S3.E1", "#:~:text=mass"] { XCTAssertEqual(key(end), key(""), end) }
+        XCTAssertEqual(Set(["", "#/document/A", "#/document/B", "#!/A", "#id=A", "?id=A", "?id=B"].map(key)).count, 7)
         XCTAssertEqual(PaperFinder.memoryKey(address: nil, app: "Reader", windowTitle: "Kagome notes"), "Reader|Kagome notes")
         for title in [nil, "", "Reader", "Untitled 2"] {
             XCTAssertEqual(PaperFinder.memoryKey(address: nil, app: "Reader", windowTitle: title), "", title ?? "no title")

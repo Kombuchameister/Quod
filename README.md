@@ -152,12 +152,12 @@ If you do not already have Mathematica installed, you can set up the free **Wolf
 
 Quod says what it sends, and to whom, before your first check with each provider.
 
-**Sent to your chosen AI provider on each check or plot:** your selection, the paper's text, and images of relevant pages. If no backing paper is found, a screenshot of the window is sent instead, and the result says so. A check of the clipboard sends no screenshot. It sends the paper in the frontmost window only if the copied text is found in it, or if you say so when Quod asks. Do not use Quod on unpublished manuscripts or confidential documents you are not permitted to share with that provider.
+**Sent to your chosen AI provider on each check or plot:** your selection, the paper's text, images of relevant pages, and the definitions and assumptions that Quod remembers from your earlier checks and plots of that paper, including those you confirmed. If no backing paper is found, a screenshot of the window is sent instead, and the result says so. A check of the clipboard sends no screenshot. It sends the paper in the frontmost window only if the copied text is found in it, or if you say so when Quod asks. Do not use Quod on unpublished manuscripts or confidential documents you are not permitted to share with that provider.
 
 **Stored locally on your Mac:**
 
 - Your last 100 checks and plots (with selection thumbnails) in `~/Library/Application Support/Quod`, clearable from the History window.
-- Remembered definitions per paper, clearable in Settings.
+- Paper Memory: definitions and assumptions for each paper, found in it or confirmed by you. You can see and delete them in Settings. Quod sends them only with the paper they belong to. If it can read only the text of a window, it can not be sure which document that is, so it reuses only what it finds in that text again, and not what you confirmed.
 - Your API key, if used, in the macOS Keychain.
 
 The math runs on your Mac in a macOS sandbox. SymPy has no network access. Wolfram can not reach the internet, but it can reach other programs on your Mac through localhost, which it needs to draw plots. Neither engine can change your files in the home folder or read folders such as Documents, Mail and the keychains. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#what-the-sandboxes-allow) lists exactly what they can do.

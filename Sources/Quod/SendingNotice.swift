@@ -27,6 +27,8 @@ enum SendingNotice {
          """
          For each check or plot, Quod sends your selection, the paper's text and pictures of relevant pages to \(provider.receiver). If it does not find the paper, it sends a picture of the window instead.
 
+         Quod remembers definitions and assumptions from your earlier checks and plots of a paper, including those you confirmed, and sends them along with that paper. You can see and delete them under Paper Memory.
+
          Do not use it on unpublished or confidential documents that you may not share. The math itself runs on this Mac.
          """)
     }

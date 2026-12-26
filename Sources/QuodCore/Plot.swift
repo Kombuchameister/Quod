@@ -531,7 +531,7 @@ extension Engine {
             try PlotPlanner.plan(from: answer, model: model, paper: paper, page: reading.page, screen: reading.screen)
         }
         var planned = try plan(reading.answer, reading.model)
-        let savedGlossary = paper.flatMap { glossary?.entries(for: $0.key) } ?? []
+        let savedGlossary = remembered(for: paper)
         Self.applyUserGlossary(&planned.context, from: savedGlossary)
         let drawn: (image: Data, tex: [String], plotted: [String], notes: [String], seriesData: PlotSeriesData?, script: String, kernel: String, active: ActiveMathBackend)
         do {
@@ -563,13 +563,13 @@ extension Engine {
         try await requireMathEngine(backendPreference, true)
         prepareMathEngine(forPlot: true)
         let paper = selection?.paper
-        let savedGlossary = (report.paperKey ?? paper?.key).flatMap { glossary?.entries(for: $0) } ?? []
+        let savedGlossary = remembered(for: paper, or: report.paperKey, status: report.contextStatus)
         var document = ""
         var supplementalParts: [String] = []
         if let paper {
             let (text, _) = paper.excerpt(around: report.page)
             document = "The paper, \(paper.title), \(paper.pages.count) pages:\n\n\(text)"
-            if let block = glossary?.promptBlock(for: paper.key, forCheck: false) {
+            if let block = GlossaryStore.promptBlock(of: savedGlossary, forCheck: false) {
                 supplementalParts.append(block)
             }
         }

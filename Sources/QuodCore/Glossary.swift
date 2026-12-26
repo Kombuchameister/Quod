@@ -82,6 +82,20 @@ public struct GlossaryStore: Sendable {
         allGlossaries().first { $0.paperKey == paperKey }?.entries ?? []
     }
 
+    /// What was remembered under this paper's key and is safe to use with it, which also means to send along with it. What was found in a
+    /// paper has to stand in this one too. What the user confirmed stands in none, so it is used only where the key can mean no other
+    /// document. Where the key may, a short quote says nothing either, since it stands in many papers.
+    func entries(usableWith paper: Paper) -> [GlossaryEntry] {
+        entries(for: paper.key).filter { entry in
+            guard paper.isIdentified else { return paper.holds(entry.quote) }
+            switch entry.grounding {
+            case .user: return true
+            case .paper(let page): return paper.page(quoting: entry.quote, hint: page) != nil
+            case .screen, .notFound: return false
+            }
+        }
+    }
+
     public func record(items: [ContextItem], for paperKey: String, paperTitle: String) {
         guard !paperKey.isEmpty else { return }
         let eligible = items.filter { item in
@@ -155,11 +169,11 @@ public struct GlossaryStore: Sendable {
         write([])
     }
 
-    public func promptBlock(for paperKey: String, forCheck: Bool = true, excludingSelection selectionText: String = "") -> String? {
-        let normalizedSelection = Self.plain(selectionText)
-        let list = entries(for: paperKey).filter { entry in
+    static func promptBlock(of entries: [GlossaryEntry], forCheck: Bool = true, excludingSelection selectionText: String = "") -> String? {
+        let normalizedSelection = plain(selectionText)
+        let list = entries.filter { entry in
             guard entry.kind == .definition, !normalizedSelection.isEmpty else { return true }
-            return !Self.matchesSelection(entry, normalizedSelection: normalizedSelection)
+            return !matchesSelection(entry, normalizedSelection: normalizedSelection)
         }.prefix(25)
         guard !list.isEmpty else { return nil }
         var lines: [String]

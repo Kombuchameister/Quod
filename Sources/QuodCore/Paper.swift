@@ -62,6 +62,10 @@ public final class Paper: @unchecked Sendable {
 
     public var hasPictures: Bool { document != nil }
 
+    /// Whether `key` stands for this document alone, as the path of a file or the address of a PDF does. Where only text was read from a
+    /// window, the key is the address of a page or the title of the window, and either may show another document the next time.
+    var isIdentified: Bool { document != nil || key.hasPrefix("/") }
+
     /// A page, counted from 1, as a JPEG drawn from the file, whatever is on screen.
     public func picture(ofPage number: Int, dpi: CGFloat = 130) -> Data? {
         let cacheKey = "\(number)@\(Int(dpi.rounded()))"
@@ -197,9 +201,9 @@ public final class Paper: @unchecked Sendable {
         text.precomposedStringWithCompatibilityMapping.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count >= 3 || $0.allSatisfy(\.isNumber) }
     }
 
-    /// The page, counted from 1, on which `quote` stands; `hint` is looked at first. Spacing, case, punctuation and line breaks
-    /// don't matter, and a longer quote may have a few words read differently, as text around maths often is. A place that has the
-    /// same words but another sign, number or a "not" is no such page.
+    /// The page, counted from 1, on which `quote` stands; `hint` is looked at first. Spacing, punctuation, line breaks and the case
+    /// of words don't matter, and a longer quote may have a few words read differently, as text around maths often is. A place that has
+    /// the same words but another sign, number, symbol or a "not" is no such page. X and x are two symbols.
     public func page(quoting quote: String, hint: Int?) -> Int? {
         let wanted = QuotedText(quote)
         guard wanted.plain.count >= 4 else { return nil }
