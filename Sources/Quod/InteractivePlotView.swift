@@ -308,6 +308,44 @@ struct InteractivePlotView: View {
         }
     }
 
+    /// One unbroken piece of a visible series, with only the points that the axes can show.
+    private struct Curve: Identifiable {
+        let id: String
+        let color: Color
+        let points: [PlotSeriesData.Point]
+    }
+
+    private func drawnCurves(logX: Bool, logY: Bool) -> [Curve] {
+        var curves: [Curve] = []
+        for entry in visibleSeries {
+            let strokeColor = color(for: entry.index)
+            for (index, segment) in entry.series.segments.enumerated() {
+                let points = segment.filter { pt in
+                    guard pt.x.isFinite, pt.y.isFinite else { return false }
+                    if logX && pt.x <= 0 { return false }
+                    if logY && pt.y <= 0 { return false }
+                    return true
+                }
+                curves.append(Curve(id: "\(entry.series.id)-\(index)", color: strokeColor, points: points))
+            }
+        }
+        return curves
+    }
+
+    // Kept out of `body`: the Swift compiler on GitHub gave up on the chart when all of this was one expression.
+    @ChartContentBuilder
+    private func curveMarks(_ curve: Curve) -> some ChartContent {
+        ForEach(curve.points.indices, id: \.self) { index in
+            LineMark(
+                x: .value("x", curve.points[index].x),
+                y: .value("y", curve.points[index].y),
+                series: .value("Segment", curve.id)
+            )
+            .foregroundStyle(curve.color)
+            .lineStyle(StrokeStyle(lineWidth: 1.9))
+        }
+    }
+
     private func color(for seriesIndex: Int) -> Color {
         Self.palette[seriesIndex % Self.palette.count]
     }
@@ -325,6 +363,7 @@ struct InteractivePlotView: View {
         let effectiveLogY = data.logY && vp.yMin > 0
         let xDomain = safeDomain(vp.xMin, vp.xMax, isLog: effectiveLogX)
         let yDomain = safeDomain(vp.yMin, vp.yMax, isLog: effectiveLogY)
+        let curves = drawnCurves(logX: effectiveLogX, logY: effectiveLogY)
 
         VStack(alignment: .leading, spacing: 6) {
             readoutBar(viewport: vp, effectiveLogX: effectiveLogX, effectiveLogY: effectiveLogY)
@@ -338,23 +377,8 @@ struct InteractivePlotView: View {
                 }
 
                 Chart {
-                    ForEach(visibleSeries, id: \.series.id) { entry in
-                        let strokeColor = color(for: entry.index)
-                        ForEach(Array(entry.series.segments.enumerated()), id: \.offset) { segIdx, segment in
-                            let seriesKey = "\(entry.series.id)-\(segIdx)"
-                            ForEach(Array(segment.enumerated()), id: \.offset) { _, pt in
-                                if pt.x.isFinite, pt.y.isFinite,
-                                   (!effectiveLogX || pt.x > 0), (!effectiveLogY || pt.y > 0) {
-                                    LineMark(
-                                        x: .value("x", pt.x),
-                                        y: .value("y", pt.y),
-                                        series: .value("Segment", seriesKey)
-                                    )
-                                    .foregroundStyle(strokeColor)
-                                    .lineStyle(StrokeStyle(lineWidth: 1.9))
-                                }
-                            }
-                        }
+                    ForEach(curves) { curve in
+                        curveMarks(curve)
                     }
                 }
                 .chartXScale(domain: xDomain, type: effectiveLogX ? .log : .linear)
