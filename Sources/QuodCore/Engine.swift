@@ -85,6 +85,9 @@ public struct Engine: Sendable {
     var client: ModelClient
     /// Throws when nothing here could do the maths; asked before a model is, so that no call is paid for in vain.
     var requireMathEngine: @Sendable (_ preference: MathBackendPreference, _ forPlot: Bool) async throws -> Void = { try await MathBackendPreference.requireEngine($0, forPlot: $1) }
+    /// Reads the words in a picture, carefully or quickly, and how many seconds it may take before a check goes on without them.
+    var readsText: @Sendable (CGImage, Bool) async -> String = { await Pictures.text(in: $0, carefully: $1) }
+    var textPatience = 60.0
     let runner = WolframRunner()
     let sympyRunner = SymPyRunner()
     let backendPreference: MathBackendPreference
@@ -230,20 +233,21 @@ public struct Engine: Sendable {
         // is what quotes are looked up in; it is read while the model works.
         var page: Int?
         var chosenText = ""
-        var onScreen: Task<String, Never>?
+        var onScreen: Task<(words: String, isLate: Bool), Never>?
         let shot: Data?
         if let image = selection.image {
             if let paper {
-                async let chosen = Pictures.text(in: image, carefully: false)
-                async let around = selection.window.asyncMap { await Pictures.text(in: $0, carefully: false) }
-                chosenText = await chosen
+                async let chosen = text(in: image, carefully: false)
+                async let around = selection.window.asyncMap { await text(in: $0, carefully: false) ?? "" }
+                chosenText = await chosen ?? ""
                 page = paper.page(showing: chosenText, window: await around ?? "")
             } else {
                 let window = selection.window
                 onScreen = Task {
-                    async let chosen = Pictures.text(in: image, carefully: true)
-                    async let around = window.asyncMap { await Pictures.text(in: $0, carefully: true) }
-                    return await chosen + "\n" + (await around ?? "")
+                    async let chosen = text(in: image, carefully: true)
+                    async let around = window.asyncMap { await text(in: $0, carefully: true) }
+                    let read = [await chosen, await around ?? ""]
+                    return (read.compactMap { $0 }.joined(separator: "\n"), read.contains(nil))
                 }
             }
             guard let png = Pictures.png(image) else { throw QuodError("The selection could not be read as a picture.") }
@@ -307,7 +311,9 @@ public struct Engine: Sendable {
             shown = (shown + wanted).sorted()
             (answer, model) = try await ask()
         }
-        let screen = paper == nil ? await onScreen?.value ?? chosenText : ""
+        let read = await onScreen?.value
+        if read?.isLate == true { limits.append("macOS did not read the text on screen in time, so quotes may be missing from it.") }
+        let screen = paper == nil ? read?.words ?? chosenText : ""
         return Reading(question: question, answer: answer, model: model, page: page, limits: limits, screen: screen,
                        status: selection.contextStatus?.saying(windowWasSent: question.pictures.contains { $0.label == Self.windowLabel }))
     }
@@ -405,7 +411,7 @@ public struct Engine: Sendable {
         )
 
         progress(.refining(ModelProvider.label(client.model, client.effort)))
-        async let onScreen = Self.screenText(selection)
+        async let onScreen = screenText(selection)
         var (answer, model) = try await client.ask(question)
         let screen = await onScreen
         var plan = Planner.plan(from: answer, model: model, paper: paper, page: report.page, screen: screen)
@@ -451,10 +457,15 @@ public struct Engine: Sendable {
     }
 
     /// What quotes are looked up in where there is no paper.
-    static func screenText(_ selection: Selection?) async -> String {
+    func screenText(_ selection: Selection?) async -> String {
         guard let selection, selection.paper == nil else { return "" }
         guard let image = selection.image else { return selection.clipboardText ?? "" }
-        return await Pictures.text(in: image, carefully: false)
+        return await text(in: image, carefully: false) ?? ""
+    }
+
+    /// The words in a picture, or nothing if macOS takes too long. It can not be stopped, so it is left behind.
+    private func text(in image: CGImage, carefully: Bool) async -> String? {
+        try? await Capture.waiting(textPatience, "") { [readsText] in await readsText(image, carefully) }
     }
 
     static func applyUserGlossary(_ items: inout [ContextItem], from glossary: [GlossaryEntry]) {

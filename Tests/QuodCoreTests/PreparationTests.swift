@@ -243,5 +243,27 @@ final class ScreenTextTests: XCTestCase {
         engine.client.standIn = { _ in (.object(["steps": .array([])]), "none") }
         let reading = try await engine.read(Selection(image: picture), system: "", schema: .null, task: "", progress: { _ in })
         XCTAssertEqual(Planner.grounding(of: "damping rate gamma is always positive", hint: nil, paper: nil, screen: reading.screen), .screen, reading.screen)
+        XCTAssertEqual(reading.limits, [])
+    }
+
+    /// The answer is there, so a reading of the screen that never ends does not hold it back.
+    func testACheckGoesOnWhereTheScreenIsNeverRead() async throws {
+        let picture = try XCTUnwrap(CGContext(data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage())
+        var engine = Engine(provider: .codex)
+        engine.client.standIn = { _ in (.object(["steps": .array([])]), "none") }
+        engine.textPatience = 0.3
+        let start = Date()
+        for selection in [Selection(image: picture), Selection(image: picture, window: picture)] {
+            engine.readsText = { _, _ in await withCheckedContinuation { done in DispatchQueue.global().asyncAfter(deadline: .now() + 20) { done.resume(returning: "late") } } }
+            let reading = try await engine.read(selection, system: "", schema: .null, task: "", progress: { _ in })
+            XCTAssertEqual(reading.screen, "")
+            XCTAssertEqual(reading.limits, ["macOS did not read the text on screen in time, so quotes may be missing from it."])
+        }
+        // With a paper, reading the screen only finds the page.
+        let paper = Paper(title: "notes.tex", pages: ["Let a = b."], key: "notes")
+        let reading = try await engine.read(Selection(image: picture, window: picture, paper: paper), system: "", schema: .null, task: "", progress: { _ in })
+        XCTAssertNil(reading.page)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
     }
 }

@@ -277,13 +277,18 @@ public enum Pictures {
 
     /// The words in a picture, read on this Mac. The quick way is enough to tell pages apart. The careful one reads better, but macOS
     /// takes about half a minute to set it up the first time.
+    ///
+    /// Not in a `Task`: Vision blocks its thread and needs one of Swift's own to finish. On a Mac with few cores, two pictures at once
+    /// took all of those, and Vision waited for itself forever.
     public static func text(in image: CGImage, carefully: Bool) async -> String {
-        await Task.detached(priority: .userInitiated) {
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = carefully ? .accurate : .fast
-            request.usesLanguageCorrection = false
-            do { try VNImageRequestHandler(cgImage: image).perform([request]) } catch { NSLog("Quod: text recognition failed: %@", error.localizedDescription) }
-            return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
-        }.value
+        await withCheckedContinuation { done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = carefully ? .accurate : .fast
+                request.usesLanguageCorrection = false
+                do { try VNImageRequestHandler(cgImage: image).perform([request]) } catch { NSLog("Quod: text recognition failed: %@", error.localizedDescription) }
+                done.resume(returning: (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n"))
+            }
+        }
     }
 }

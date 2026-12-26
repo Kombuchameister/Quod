@@ -621,7 +621,7 @@ extension Engine {
         }
 
         progress(.refining(ModelProvider.label(client.model, client.effort)))
-        async let onScreen = Self.screenText(selection)
+        async let onScreen = screenText(selection)
         var (answer, model) = try await client.ask(question)
         let screen = await onScreen
         var planned = try PlotPlanner.plan(from: answer, model: model, paper: paper, page: report.page, screen: screen)
