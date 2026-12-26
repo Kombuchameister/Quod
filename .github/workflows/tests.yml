@@ -24,10 +24,8 @@ jobs:
       matrix:
         include:
           - python: "3.9"   # the one in Apple's command line tools
-            os: macos-15
           - python: "3.13"
-            os: macos-26
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-26   # GitHub never had a Mac with macOS 15 free
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -39,5 +37,15 @@ jobs:
         run: Scripts/setup_test_python.sh "${{ matrix.python }}"
       - name: Build
         run: swift build --build-tests
+      # The whole suite should take well under 15 minutes. After that, a test is taken to be stuck: the last line names it, and the sample says where.
       - name: Test
-        run: swift test --skip-build
+        timeout-minutes: 20
+        env:
+          NSUnbufferedIO: "YES"   # each line of the tests at once, not in blocks
+        run: |
+          (sleep 900 > /dev/null 2>&1; echo "::error::A test is stuck"; sample xctest 5 -file /dev/stdout; pkill -9 -x xctest) &
+          watcher=$!
+          status=0
+          swift test --skip-build || status=$?
+          kill $watcher 2> /dev/null || true
+          exit $status
