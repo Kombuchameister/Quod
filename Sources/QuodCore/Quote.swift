@@ -2,7 +2,8 @@ import Foundation
 
 /// A text as quotes are looked up in it: its letters and digits, by which a quote is found, and the signs between them, by which a
 /// place that says something else is told apart. Text from a PDF loses and garbles maths, so a sign that is missing there says little.
-/// One that is there and is another than the quote's says that this is not what the paper states.
+/// One that is there and is another than the quote's says that this is not what the paper states. So does a symbol in the other case:
+/// X is not x. Only words may begin with a capital in one place and not in the other.
 struct QuotedText: Sendable {
     enum Sign: Hashable {
         case equal, unequal, less, greater, atMost, atLeast, farLess, farGreater, near, unlike, proportional, element, noElement, subset, arrow
@@ -30,16 +31,18 @@ struct QuotedText: Sendable {
     }
 
     enum Mark: Hashable {
-        case letter(UInt32), digit(UInt32), sign(Sign)
+        /// A letter is kept as its small one, and whether it is a capital.
+        case letter(UInt32, isCapital: Bool), digit(UInt32), sign(Sign)
         /// Brackets and commas, which are often lost and change little by themselves, and what ends a sentence.
         case bracket, stop, other, dash
         case space
         var character: UInt32? {
             switch self {
-            case .letter(let value), .digit(let value): value
+            case .letter(let value, _), .digit(let value): value
             default: nil
             }
         }
+        var isCapital: Bool { if case .letter(_, true) = self { return true }; return false }
         var isLetter: Bool { if case .letter = self { return true }; return false }
         var isDigit: Bool { if case .digit = self { return true }; return false }
         var sign: Sign? { if case .sign(let sign) = self { return sign }; return nil }
@@ -52,12 +55,35 @@ struct QuotedText: Sendable {
         var isNumber: Bool
         /// A number or a single letter, as in maths, not a word of the sentence.
         var isMaths: Bool { isNumber || text.count == 1 }
+        /// Which of its letters are capitals.
+        var capitals: [Bool]
+        /// Whether it begins a sentence, or the text, and more words follow.
+        var isOpening = false
+
+        /// Whether it is a word of the sentence, whose case says nothing. A short run of letters may be a product of symbols, so only
+        /// common words count there, with a capital only where a sentence begins: "At the" but not e^(At).
+        var isWord: Bool {
+            guard !isNumber, let first = capitals.first else { return false }
+            let rest = capitals.dropFirst()
+            if capitals.count >= 4 { return !rest.contains(true) || !capitals.contains(false) }
+            return QuotedText.shortWords.contains(text) && !rest.contains(true) && (!first || isOpening)
+        }
+
+        /// Whether two runs with the same letters are the same word or symbol.
+        func isSame(as other: Token) -> Bool { text == other.text && (capitals == other.capitals || isWord && other.isWord) }
     }
+
+    private static let shortWords: Set<String> = [
+        "an", "as", "at", "by", "if", "in", "is", "it", "no", "of", "on", "or", "so", "to", "we",
+        "all", "and", "any", "are", "but", "can", "due", "for", "has", "let", "may", "not", "now", "one", "our", "set", "the", "two", "use", "via", "was", "yet",
+    ]
 
     let marks: [Mark]
     /// The letters and digits alone, and where each stands among the marks.
     let plain: [UInt32]
     let places: [Int]
+    /// The token that each of them belongs to.
+    let owners: [Int]
     let tokens: [Token]
     /// The tokens that are words of three letters or more.
     let words: [Int]
@@ -65,7 +91,7 @@ struct QuotedText: Sendable {
 
     init(_ text: String) {
         marks = Self.settled(Self.read(text))
-        var (plain, places, tokens): ([UInt32], [Int], [Token]) = ([], [], [])
+        var (plain, places, owners, tokens): ([UInt32], [Int], [Int], [Token]) = ([], [], [], [])
         for (at, mark) in marks.enumerated() {
             guard let character = mark.character, let scalar = Unicode.Scalar(character) else { continue }
             plain.append(character)
@@ -73,11 +99,18 @@ struct QuotedText: Sendable {
             if let last = tokens.last, last.marks.upperBound == at, last.isNumber == mark.isDigit {
                 tokens[tokens.count - 1].text.unicodeScalars.append(scalar)
                 tokens[tokens.count - 1].marks = last.marks.lowerBound..<at + 1
+                tokens[tokens.count - 1].capitals.append(mark.isCapital)
             } else {
-                tokens.append(Token(text: String(scalar), marks: at..<at + 1, isNumber: mark.isDigit))
+                tokens.append(Token(text: String(scalar), marks: at..<at + 1, isNumber: mark.isDigit, capitals: [mark.isCapital]))
             }
+            owners.append(tokens.count - 1)
         }
-        (self.plain, self.places, self.tokens) = (plain, places, tokens)
+        for at in tokens.indices {
+            let (start, end) = (tokens[at].marks.lowerBound, tokens[at].marks.upperBound)
+            let before = marks[..<start].last { $0 != .space }
+            tokens[at].isOpening = (before == nil || before == .stop) && end + 1 < marks.count && marks[end] == .space && marks[end + 1].isLetter
+        }
+        (self.plain, self.places, self.owners, self.tokens) = (plain, places, owners, tokens)
         words = tokens.indices.filter { !tokens[$0].isNumber && tokens[$0].text.count >= 3 }
         signs = Set(marks.compactMap(\.sign))
     }
@@ -139,10 +172,13 @@ struct QuotedText: Sendable {
             let isRaised = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿⁱ".unicodeScalars.contains(scalar), isLowered = (0x2080...0x208E).contains(scalar.value)
             if isRaised || isLowered, marks.last?.isDigit != true || !wasMoved(scalars, before: at - 1) { marks.append(.sign(isRaised ? .raised : .lowered)) }
             // Accents are left out: a PDF often stores the hats of a line of maths apart from their letters, in an order of its own.
-            for part in String(scalar).decomposedStringWithCompatibilityMapping.lowercased().unicodeScalars {
+            for part in String(scalar).decomposedStringWithCompatibilityMapping.unicodeScalars {
                 if (0x02B0...0x036F).contains(part.value) || (0x20D0...0x20FF).contains(part.value) { continue }
                 if CharacterSet.decimalDigits.contains(part) { marks.append(.digit(part.value)) }
-                else if CharacterSet.alphanumerics.contains(part) { marks.append(.letter(part.value)) }
+                else if CharacterSet.alphanumerics.contains(part) {
+                    let small = String(part).lowercased().unicodeScalars.first ?? part
+                    marks.append(.letter(small.value, isCapital: small != part))
+                }
                 else if let sign = signOf[part] { add(sign) }
                 else if ".;:!?".unicodeScalars.contains(part) { marks.append(.stop) }
                 else if part == " " { continue }
@@ -206,7 +242,11 @@ struct QuotedText: Sendable {
     /// Whether what stands from here on has the quote's letters but says something else.
     private func differs(_ quote: QuotedText, from start: Int) -> Bool {
         let end = start + quote.plain.count
-        return parts(quote, quote.places[0]...quote.places[quote.places.count - 1], places[start]...places[end - 1])
+        let isOtherSymbol = quote.plain.indices.contains { at in
+            quote.marks[quote.places[at]].isCapital != marks[places[start + at]].isCapital
+                && !(quote.tokens[quote.owners[at]].isWord && tokens[owners[start + at]].isWord)
+        }
+        return isOtherSymbol || parts(quote, quote.places[0]...quote.places[quote.places.count - 1], places[start]...places[end - 1])
             || outside(quote, places[start], places[end - 1])
     }
 
@@ -364,6 +404,8 @@ struct QuotedText: Sendable {
         let (one, other) = (Array(quoted.marks), Array(here.marks))
         let (letters, others) = (one.compactMap(\.character), other.compactMap(\.character))
         if letters == others {
+            func cases(_ tokens: [Token]) -> [(isCapital: Bool, isWord: Bool)] { tokens.flatMap { token in token.capitals.map { ($0, token.isWord) } } }
+            if zip(cases(quoted.tokens), cases(here.tokens)).contains(where: { $0.isCapital != $1.isCapital && !($0.isWord && $1.isWord) }) { return true }
             // Gap by gap, those at both ends too.
             func gaps(_ marks: [Mark]) -> [ArraySlice<Mark>] { marks.split(omittingEmptySubsequences: false) { $0.character != nil } }
             let characters = other.filter { $0.character != nil }
@@ -384,6 +426,11 @@ struct QuotedText: Sendable {
         if relations.contains(where: { sign in !printed.contains { $0.states(sign) } }), printed.contains(where: { sign in !relations.contains { sign.states($0) } }) { return true }
         let (minus, minuses) = (signs.filter { $0 == .minus }.count, shown.filter { $0 == .minus }.count)
         if minuses > minus || minus > minuses && !shown.isEmpty { return true }
+        // A symbol that stands here in the other case only is another one.
+        if quoted.tokens.contains(where: { one in
+            let alike = here.tokens.filter { $0.text == one.text }
+            return !alike.isEmpty && !alike.contains { $0.isSame(as: one) }
+        }) { return true }
         // Another plain letter in the same place is another quantity. A Greek one may have come out as a plain one.
         if quoted.tokens.count == here.tokens.count, !relations.isEmpty {
             return zip(quoted.tokens, here.tokens).contains { a, b in
@@ -395,7 +442,7 @@ struct QuotedText: Sendable {
 
     /// The tokens that are the same in both, in order, so that long words count most.
     private static func aligned(_ quoted: [Token], _ here: [Token]) -> [(quoted: Int, here: Int)] {
-        func worth(_ one: Token, _ other: Token) -> Int { one.text != other.text ? 0 : one.isNumber || one.text.count < 3 ? 2 : 5 }
+        func worth(_ one: Token, _ other: Token) -> Int { !one.isSame(as: other) ? 0 : one.isNumber || one.text.count < 3 ? 2 : 5 }
         // What is best from each pair of places on. Of equal ways, the one whose words stand closest together: a gap costs a little.
         var best = Array(repeating: Array(repeating: 0, count: here.count + 1), count: quoted.count + 1)
         for i in quoted.indices.reversed() {
@@ -414,7 +461,7 @@ struct QuotedText: Sendable {
         // The first words found may stand far before the rest, as a common word does. They are taken as late as they go.
         var next = here.count
         for at in pairs.indices.reversed() {
-            if let later = (pairs[at].here..<next).last(where: { here[$0].text == quoted[pairs[at].quoted].text }), at + 1 < pairs.count { pairs[at].here = later }
+            if let later = (pairs[at].here..<next).last(where: { here[$0].isSame(as: quoted[pairs[at].quoted]) }), at + 1 < pairs.count { pairs[at].here = later }
             next = pairs[at].here
         }
         return pairs
