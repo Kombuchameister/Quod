@@ -6,8 +6,6 @@ Quod is a macOS menu bar app for checking derivations and plotting formulas whil
 
 https://github.com/user-attachments/assets/d50ae08c-0f8d-43eb-aa72-bdd29a9b05b8
 
-*Recorded results on a [synthetic paper](TestPapers/resonance-and-ripples.pdf) and a mock desktop, sped up to skip wait times.*
-
 ## Checking derivations (`⌃⌥Q`)
 
 Press `⌃⌥Q` and drag across an equation or multi-step derivation (shortcuts can be changed in Settings). Quod locates the full paper behind the active window, pulls in relevant definitions from earlier pages, and checks each step locally.
