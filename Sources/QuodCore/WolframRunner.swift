@@ -92,6 +92,21 @@ public struct WolframRunner: Sendable {
 
     struct KernelRefused: Error { var reason: String }
 
+    /// The kernel and the program that draws for it wait for each other. This happens now and then inside Wolfram 15.0, whose kernel
+    /// then waits for a lock of its own, so that its time limit does not end it either. Nothing is wrong with the code.
+    struct Stalled: Error {}
+    /// How many seconds both may do nothing before that is taken to have happened. A picture takes a few, and keeps one of them busy.
+    static let stallTime = 10
+
+    /// Runs a job once more, on a new kernel, if the first one locked up.
+    static func despiteStalls<T>(_ job: () async throws -> T) async throws -> T {
+        do { return try await job() } catch is Stalled {}
+        try Task.checkCancellation()
+        do { return try await job() } catch is Stalled {
+            throw QuodError("Wolfram stopped responding while it drew, twice in a row. Try again, or choose SymPy in Settings → Math Engine.")
+        }
+    }
+
     public static func name(_ kernel: String) -> String {
         kernel.split(separator: "/").first { $0.hasSuffix(".app") }.map { String($0.dropLast(4)) } ?? kernel
     }
@@ -101,11 +116,11 @@ public struct WolframRunner: Sendable {
             // The warm kernel takes one job at a time. One that would wait gets a kernel of its own, where the licence allows
             // a second, so that a long check doesn't hold up a plot.
             if await WarmWolframPool.shared.isWorking {
-                do { return try await runOneShot(code, on: kernel) } catch is KernelRefused {}
+                do { return try await Self.despiteStalls { try await runOneShot(code, on: kernel) } } catch is KernelRefused {}
             }
             return try await WarmWolframPool.shared.run(code: code, on: kernel, timeLimit: timeLimit)
         }
-        return try await runOneShot(code, on: kernel)
+        return try await Self.despiteStalls { try await runOneShot(code, on: kernel) }
     }
 
     private func runOneShot(_ code: String, on kernel: String) async throws -> Answer {
@@ -130,7 +145,8 @@ public struct WolframRunner: Sendable {
             "-f", try Self.resource("sandbox.sb").path, "-D", "HOME=" + NSHomeDirectory(),
             "-D", "HOST=" + worker.deletingLastPathComponent().path, "-D", "WORK_DIR=" + work,
             kernel, "-noprompt", "-script", worker.path,
-        ], environment: environment, directory: URL(fileURLWithPath: work), timeout: TimeInterval(timeLimit) + 15)
+        ], environment: environment, directory: URL(fileURLWithPath: work), timeout: TimeInterval(timeLimit) + 15, stall: Self.stallTime)
+        if output.stalled { throw Stalled() }
         if output.timedOut { throw QuodError("Wolfram ran past \(timeLimit) seconds and was stopped.") }
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: work + "/res.json")), !data.isEmpty else {
             let said = String(decoding: output.out + output.err, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -170,6 +186,7 @@ public actor WarmWolframPool {
     private let idleTimeout: TimeInterval
     /// How long after the time limit, which the worker keeps itself, it is given up.
     private let grace: TimeInterval
+    private let stallTime: Int
 
     private final class LineReader: @unchecked Sendable {
         private let lock = NSLock()
@@ -312,9 +329,10 @@ public actor WarmWolframPool {
     private var queue: [CheckedContinuation<Void, Never>] = []
     private var idleTask: Task<Void, Never>?
 
-    public init(idleTimeout: TimeInterval = 300, grace: TimeInterval = 15) {
+    init(idleTimeout: TimeInterval = 300, grace: TimeInterval = 15, stallTime: Int = WolframRunner.stallTime) {
         self.idleTimeout = max(0.5, idleTimeout)
         self.grace = grace
+        self.stallTime = stallTime
     }
 
     public var isRunning: Bool {
@@ -396,7 +414,7 @@ public actor WarmWolframPool {
         try Task.checkCancellation()
         idleTask?.cancel()
         idleTask = nil
-        return try await perform(code: code, on: kernel, timeLimit: timeLimit)
+        return try await WolframRunner.despiteStalls { try await perform(code: code, on: kernel, timeLimit: timeLimit) }
     }
 
     private func perform(code: String, on kernel: String, timeLimit: Int) async throws -> WolframRunner.Answer {
@@ -572,19 +590,31 @@ public actor WarmWolframPool {
     }
 
     private func waitForLine(matching target: String, in worker: WorkerSession, timeout: TimeInterval) async throws -> String? {
-        let (lines, end) = (worker.lines, Subprocess.Once())
+        let (lines, end, stalled) = (worker.lines, Subprocess.Once(), Subprocess.Flag())
         // A worker that says nothing leaves the reader waiting, so the clock itself ends the wait.
         let clock = Task {
             try await Task.sleep(for: .seconds(timeout))
             if end.take() { lines.finish() }
         }
-        defer { clock.cancel() }
+        let (pid, stallTime) = (worker.process.processIdentifier, stallTime)
+        let watcher = Task {
+            try await Subprocess.Stall.wait(for: pid, seconds: stallTime)
+            stalled.set()
+            if end.take() { lines.finish() }
+        }
+        defer {
+            clock.cancel()
+            watcher.cancel()
+        }
         return try await withTaskCancellationHandler {
             var found: String?
             while let line = await lines.nextLine() {
                 if line.trimmingCharacters(in: .whitespacesAndNewlines) == target { found = line; break }
             }
-            guard end.take() else { throw QuodError("Wolfram ran past \(Int(timeout)) seconds and was stopped.") }
+            guard end.take() else {
+                if stalled.isSet { throw WolframRunner.Stalled() }
+                throw QuodError("Wolfram ran past \(Int(timeout)) seconds and was stopped.")
+            }
             return found
         } onCancel: {
             Task { await self.shutdown() }

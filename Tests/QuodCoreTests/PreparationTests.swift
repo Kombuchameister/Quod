@@ -165,6 +165,39 @@ final class PreparationKernelTests: XCTestCase {
         await pool.shutdown()
     }
 
+    /// Wolfram's kernel now and then locks up with the program that draws for it. Here it is stopped instead.
+    func testAKernelThatLocksUpWhileItDrawsIsReplaced() async throws {
+        let kernel = try wolframKernel()
+        let pool = WarmWolframPool(idleTimeout: 30, stallTime: 3)
+        let code = #"StringLength[ExportString[Plot[Sin[x], {x, 0, 1}], "PNG"]] > 1000"#
+        let first = try await pool.run(code: code, on: kernel, timeLimit: 60)
+        XCTAssertEqual(first.text, "True")
+        let id = await pool.processID
+        let worker = try XCTUnwrap(id)
+        let drawing = Subprocess.Stall.children(of: worker)
+        XCTAssertFalse(drawing.isEmpty, "The kernel draws through a program of its own")
+        XCTAssertEqual(kill(worker, SIGSTOP), 0)
+        let start = Date()
+        let second = try await pool.run(code: code, on: kernel, timeLimit: 60)
+        XCTAssertEqual(second.text, "True")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 30, "The time limit, not the lock-up, ended the wait")
+        // A kernel that only computes is let be, though it waits for the next job with the other program at its side.
+        let long = try await pool.run(code: "t = AbsoluteTime[]; n = 0; While[AbsoluteTime[] - t < 5, n++]; n > 0", on: kernel, timeLimit: 60)
+        XCTAssertEqual(long.text, "True")
+        XCTAssertNotEqual(kill(worker, 0), 0, "The locked kernel is still there")
+        for one in drawing { XCTAssertNotEqual(kill(one, 0), 0, "What drew for it is still there") }
+        await pool.shutdown()
+    }
+
+    func testAJobThatLocksUpTwiceSaysSo() async throws {
+        var tries = 0
+        do {
+            try await WolframRunner.despiteStalls { tries += 1; throw WolframRunner.Stalled() }
+            XCTFail("It locked up")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("stopped responding"), error.localizedDescription) }
+        XCTAssertEqual(tries, 2)
+    }
+
     func testAPreparedKernelIsWaitedForAndStopsWhenNothingComes() async throws {
         let kernel = try wolframKernel()
         let pool = WarmWolframPool(idleTimeout: 1.5)
