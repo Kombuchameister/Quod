@@ -17,7 +17,7 @@ What is missing or weak in Quod, and what has to be done about it before each st
 | Setup | | | |
 | Checking | | | |
 | Reading | | P1, P2, P3, P4, P5 | |
-| Distribution | D1 | D6, D12 | |
+| Distribution | | D6, D12 | |
 | App | | A4 | A5 |
 | Documentation | | | |
 
@@ -82,8 +82,7 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 
 ## Distribution
 
-- [ ] **D1. The GitHub repository is private,** so `git clone` in the README fails for everyone else. The history holds no API keys or private keys in the formats searched for.
-  *Done when:* the repository is public, a clone without an account builds, and private vulnerability reporting is switched on in its settings, since `SECURITY.md` relies on it.
+- [x] **D1. The GitHub repository is private,** so `git clone` in the README fails for everyone else. The history holds no API keys or private keys in the formats searched for. Now public, accessible without an account, and private vulnerability reporting is enabled in its settings.
 - [x] **D3. The app's identifier was a placeholder.** It is now `io.github.kombuchameister.quod`.
 - [x] **D4. It was not said that Quod is for Apple silicon.** The README now says so, and that Intel Macs are not tested.
 - [ ] **D6. The tests have not yet run on GitHub.** `.github/workflows/tests.yml` starts them on every push, with SymPy on Python 3.9 and 3.13. None has started so far: GitHub first had too few Macs, and since 2026-12-25 it refuses because of the account's payments or spending limit. That has to be settled under Billing & plans. Public repositories are not charged for these runs. A rehearsal on this Mac, without Wolfram and on Python 3.9, passes.

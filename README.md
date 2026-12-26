@@ -1,42 +1,28 @@
 # Quod
 
-**Verify the math in any paper without leaving the page.**
-
-Quod is a macOS menu bar app for checking derivations and plotting formulas while you read. Drag over an equation in a PDF viewer, Zotero, or a browser tab. Quod reads the surrounding paper in the background, translates the step into computer algebra code, and runs it locally in Wolfram or SymPy. You get a verdict backed by deterministic, inspectable code rather than an LLM's say-so.
+Quod is a macOS menu bar app for checking derivations and plotting formulas while you read a paper. Drag over an equation in a PDF viewer, Zotero, or a browser tab; Quod locates the full paper in the background, uses an AI model to pull relevant definitions from earlier pages and translate each step into computer algebra code, and runs the check locally in Wolfram or SymPy. The algebra engine decides whether each step holds, and you can inspect and re-run the exact code.
 
 > **Early version.** Checks work best with Wolfram. SymPy support is experimental ([how they compare](#math-engines)). Open problems are listed in [docs/GAPS.md](docs/GAPS.md).
 
-![Quod finds that an equation in a paper is off by a factor of 2, verifies another one, and draws a 2D and a 3D plot](docs/demo/quod-trailer.avif)
+https://github.com/user-attachments/assets/d50ae08c-0f8d-43eb-aa72-bdd29a9b05b8
 
-*Real results on a [made-up paper](TestPapers/resonance-and-ripples.pdf) and a drawn desktop, with the waiting time shortened. To pause it or see it in full quality, [download the video](docs/demo/quod-trailer.mp4?raw=true).*
-
-## Why Quod
-
-Reading a technical paper usually means taking a derivation on faith, working it out by hand, or breaking your flow to download the PDF and paste screenshots into a chat window. Even then, asking a language model whether an equation holds leaves you checking the model's algebra yourself.
-
-Quod lives in your menu bar and follows whatever you are reading. Trigger a check directly over Preview, Zotero, Skim, or a browser tab on arXiv, OpenReview, bioRxiv, medRxiv, ACL Anthology, PMLR, or NeurIPS, without downloading the PDF or switching apps.
-
-The language model reads the page and pulls definitions from earlier pages into formal expressions, while a sandboxed local computer algebra system (Wolfram or SymPy) runs the symbolic and numeric checks. The model never decides whether a step holds. Every result shows the exact code that ran, every assumption linked to its page in the paper, and inline editing so you can fix a misread symbol and click **Check Again** with no AI involved.
+*Recorded results on a [synthetic paper](TestPapers/resonance-and-ripples.pdf) and a mock desktop, sped up to skip wait times.*
 
 ## Checking derivations (`⌃⌥Q`)
 
-Press `⌃⌥Q` and drag across an equation or multi-step derivation. Quod locates the full paper behind the active window, pulls in relevant definitions from earlier pages, and checks each step locally.
+Press `⌃⌥Q` and drag across an equation or multi-step derivation (shortcuts can be changed in Settings). Quod locates the full paper behind the active window, pulls in relevant definitions from earlier pages, and checks each step locally.
 
-The floating result panel displays:
+The floating result panel shows:
 
-- A verdict for each step, with diagnostic details (such as sign flips, constant factors, or offsets) when a step fails.
-- The exact expressions and assumptions passed to the algebra engine, each linked to the page where it appeared. Click a page badge to inspect the highlighted quote in context.
-- Controls to edit any expression or assumption and re-verify without calling the AI, copy the CAS script or a Markdown summary, or pin the window for side-by-side comparison.
+- A verdict for each step, with diagnostics (such as sign flips, constant factors, or offsets) when a step fails.
+- The exact expressions and assumptions passed to the algebra engine, each linked to the page where it appeared. Click a page badge to view the highlighted quote in context.
+- Controls to edit any expression or assumption and click **Check Again** with no AI call, copy the CAS script or a Markdown summary, or pin the window beside the paper.
 
-To change more than one expression, type an instruction into the field below the result, such as "assume T > 0". This asks the AI again and then checks its new reading.
-
-To check an equation you copied, as text, LaTeX, or an image, choose **Check Clipboard** in the menu bar menu. **Plot Clipboard** draws it. If a document is open in the frontmost window and Quod does not find the copied text in it, Quod asks whether to send that document too. It always asks for short formulas and images. Press Return to leave it out.
-
-Without a mouse, place the selection with the arrow keys, size it with `⇧` and the arrow keys (add `⌥` for small steps), and press Return. With VoiceOver on, Quod says how a check came out and reads formulas in words. Checking from the clipboard needs no selection at all.
+To change more than one expression at once, type an instruction into the field below the result, such as "assume T > 0". Quod asks the AI to revise its reading and checks the new expressions.
 
 ### What a green badge means
 
-The algebra engine verifies the expressions shown in the panel. Because the AI is responsible for reading the page and turning notation into code, it can still misread a symbol or miss a local convention. Always compare the translated expressions against the paper. If the reading is wrong, fix it inline and run **Check Again**.
+The algebra engine verifies the expressions shown in the panel. Because the AI reads the page and translates notation into code, it can still misread a symbol or miss a local convention. Always compare the translated expressions against the paper. If the reading is wrong, edit it inline and click **Check Again**.
 
 Quod's end-to-end accuracy has not yet been formally benchmarked on published papers.
 
@@ -52,34 +38,18 @@ Quod's end-to-end accuracy has not yet been formally benchmarked on published pa
 | Could Not Check | Neither proved nor tested; the panel explains why |
 | Does Not Hold | Fails; the panel shows the counterexample or discrepancy |
 
-## Quick plotting (`⌃⌥P`)
+## Plotting formulas (`⌃⌥P`)
 
-When you want intuition for a formula rather than a proof, press `⌃⌥P` (or press `Tab` while dragging) and select the expression. Quod reads the formula and its parameter definitions from the paper and draws it in a floating panel.
+Press `⌃⌥P` (or press `Tab` while dragging) and select a formula. Quod reads the expression and its parameter definitions from the paper and draws it in a floating panel.
 
-You get interactive sliders for constants and parameters (with log-scale toggles and range zoom), and you can export the plot as PNG, vector PDF, LaTeX, or a script for the engine that drew it (Mathematica or Python).
-
-## How Quod finds the paper
-
-Definitions and conventions are often pages away from the equation you are reading. Quod locates the full document silently in the background without scrolling or taking focus:
-
-- Open files in macOS PDF viewers (Preview, Skim, and others).
-- Papers open in Zotero, matched against your local Zotero library.
-- Web pages backed by a PDF, including arXiv, ar5iv, alphaXiv, OpenReview, bioRxiv, medRxiv, ACL Anthology, PMLR, NeurIPS, and Hugging Face Papers.
-
-If Quod only finds part of the document, or none of it, the panel tells you. Drag and drop the PDF onto the panel to check again with it. This also works if Quod found the wrong paper. Quod remembers the PDF for that window or document until you choose **Remove and Check Again** (**Remove and Plot Again** for a plot). A PDF that you add to a result from the clipboard is used for that result only.
-
-## History
-
-Quod keeps your last 100 checks and plots. Open them from **History** in the menu bar menu, or choose **Show All History…** there to search and delete them. You can edit a reopened result and check it again without the AI.
-
-**Read Again**, in a result's title bar, asks the AI to read the same selection again with the same paper. For results reopened from History, it works only for the last 10 selections since you started Quod, because Quod does not save the paper with a result.
+Quod supports 2D curves as well as 3D surface, contour, and density plots. You get interactive sliders for constants and parameters (with log-scale toggles and range zoom), and you can export the plot as PNG, vector PDF, LaTeX, or a script for the engine that drew it (Mathematica or Python).
 
 ## Install
 
 You build Quod from source. You need:
 
 - A Mac with Apple silicon and macOS 14 or later. Intel Macs are not tested.
-- The Xcode command line tools (`xcode-select --install`)
+- The Xcode command line tools (`xcode-select --install`).
 - An AI provider: [Codex](https://developers.openai.com/codex/cli) (installed and signed in), or an API key for [Claude](https://platform.claude.com/) or [Gemini](https://aistudio.google.com/apikey). Each check or plot uses your Codex plan or is billed to your key.
 - A math engine: Wolfram (recommended) or SymPy (experimental, needs Python 3.9 or later). See [Math engines](#math-engines).
 
@@ -90,44 +60,60 @@ cd Quod
 open dist/Quod.app
 ```
 
-On the first launch, a guide leads through these steps and ends with a sample check. Everything in it is also in Settings, and **Setup Guide…** in the menu bar menu opens it again.
+On first launch, a four-step guide walks you through setup and ends with a sample check. Everything in it is also in Settings, and **Setup Guide…** in the menu bar reopens it.
 
-1. Grant **Screen Recording** (to capture your selection) and **Accessibility** (to identify which paper is open in the active window).
-2. Under **Model**, choose Codex, or choose Claude or Gemini, paste your API key, and press Return.
-3. Under **Math Engine**, check that your Wolfram kernel is listed, or choose **Set Up SymPy…**.
-4. Open the sample page, press `⌃⌥Q` and drag over its first equation.
+1. **Let Quod see your selection:** grant **Screen Recording** (to capture your selection) and **Accessibility** (to identify which paper is open in the active window).
+2. **Choose what reads the page:** choose Codex, or choose Claude or Gemini, paste your API key, and click **Save** (or press Return).
+3. **Set up the math engine:** check that your Wolfram kernel is detected, or click **Set Up SymPy** (in Settings, this is **Set Up SymPy…** under **Math Engine**).
+4. **Try a sample check:** click **Open Sample Page**, press `⌃⌥Q`, and drag over the first equation.
 
-To update, quit Quod, then run this in the `Quod` folder:
+To update, quit Quod and run:
 
 ```bash
 git pull && ./build.sh && open dist/Quod.app
 ```
 
-There are no version announcements yet. To hear about them later, choose **Watch → Custom → Releases** on GitHub.
+There are no version announcements yet. To hear about releases later, choose **Watch → Custom → Releases** on GitHub.
 
-**If you rebuild Quod:** without an Apple Development certificate on your Mac, macOS treats each build as a new app, and you have to grant both permissions again. `build.sh` uses such a certificate automatically if it finds one. The full Xcode app can create one with a free Apple Account: add the account under **Settings → Accounts**, then add an Apple Development certificate under **Manage Certificates**.
+**If you rebuild Quod:** without an Apple Development certificate on your Mac, macOS treats each build as a new app, and you must grant both permissions again. `build.sh` picks up an Apple Development certificate automatically if it finds one. You can create one in the full Xcode app with a free Apple Account: add the account under **Settings → Accounts**, then add an Apple Development certificate under **Manage Certificates**.
 
-### Math engines
+## How Quod finds the paper
 
-By default, Quod uses Wolfram when installed and falls back to SymPy otherwise. The two are not equally capable. We took the AI's recorded readings of 21 equations from published papers and checked them again with each engine. These are the results as of December 25, 2026:
+Because definitions and conventions are often pages away from the equation you are reading, Quod locates the full document in the background without scrolling or taking focus:
+
+- Open files in macOS PDF viewers (Preview, Skim, and others).
+- Papers open in Zotero, matched against your local Zotero library.
+- Web pages backed by a PDF in Safari, Chrome, and Firefox (other Firefox-based browsers are supported in code, but untested), including arXiv, ar5iv, alphaXiv, OpenReview, bioRxiv, medRxiv, ACL Anthology, PMLR, NeurIPS, and Hugging Face Papers.
+
+If Quod finds only part of the document, none of it, or the wrong paper, the panel tells you. Drag and drop the PDF onto the panel to check again with it. Quod remembers that PDF for the window or document until you choose **Remove and Check Again** (**Remove and Plot Again** for a plot). A PDF added to a clipboard result applies only to that result.
+
+### Clipboard, history, and keyboard access
+
+- **Clipboard:** choose **Check Clipboard** or **Plot Clipboard** in the menu bar to use text, LaTeX, or an image without selecting on screen. If a document is open in the frontmost window and Quod does not find the copied text in it, Quod asks whether to send that document too. It always asks for short formulas and images. Press Return to leave the document out.
+- **History:** Quod keeps your last 100 checks and plots under **History** in the menu bar; choose **Show All History…** to search or delete them. Reopened results can be edited and checked again without the AI. **Read Again** (in a result's title bar) asks the AI to read the same selection again with the same paper, and for results reopened from History it works only for the last 10 selections of the current session, because Quod does not save paper copies with results.
+- **Keyboard and VoiceOver:** move the selection with the arrow keys, resize it with `⇧` and the arrow keys (add `⌥` for smaller steps), and press Return. With VoiceOver on, Quod announces the verdict and reads formulas aloud.
+
+## Math engines
+
+By default, Quod uses Wolfram when installed and falls back to SymPy otherwise. The two engines do not perform equally. We re-checked the AI's recorded readings of 21 equations from published papers with each engine as of December 25, 2026:
 
 | | Wolfram | SymPy |
 |---|---|---|
 | Correct steps that passed (of 48) | 39 | 33 |
-| Correct steps left Conditional or Could Not Check | 9 | 15 |
+| Correct steps marked Conditional or Could Not Check | 9 | 15 |
 | Correct steps called wrong | 0 | 0 |
-| Steps made false by a wrong factor, called wrong (of 47) | 37 | 23 |
+| Steps made false by a wrong factor or flipped comparison, called wrong (of 47) | 37 | 23 |
 | Steps made false by a wrong sign, called wrong (of 40) | 26 | 16 |
 | Steps made false by wrong limits of a sum or integral, called wrong (of 8) | 4 | 1 |
 | False steps that passed (of 95) | 0 | 0 |
 
-This compares the engines only. Both were improved with the help of these same equations, so expect lower figures on other papers, above all with SymPy. False steps that were not called wrong were left open. Outside the papers, we wrote 36 textbook identities with a wrong sign, wrong limits or the wrong branch of a root in each. Wolfram called 35 of them wrong and SymPy 33, and none passed. The table does not measure how often the AI reads a page correctly. All 21 readings were made by `gpt-6.1-terra` through Codex. Claude and Gemini have not been measured.
+These figures compare the engines only. Both were tuned using these same equations, so expect lower scores on unseen papers, especially with SymPy. False steps that were not called wrong were marked Could Not Check or Missing Context. Only 1 recorded paper step had a root branch, and both engines caught the wrong branch (it is omitted from the table above). On 36 separate synthetic textbook identities (12 each with a wrong sign, wrong limits, or the wrong branch of a root), Wolfram called 35 wrong and SymPy called 33 wrong, with none passing. The table does not measure how often the AI reads a page correctly. All 21 readings were made by `gpt-6.1-terra` through Codex; Claude and Gemini have not been measured.
 
 **Wolfram** (recommended) is commercial. Quod uses an existing Mathematica or Wolfram Engine installation on your Mac under your own license. The free Wolfram Engine is limited to development and personal non-commercial use; review [Wolfram's terms](https://www.wolfram.com/legal/terms/wolfram-engine.html) before using it for research or commercial work.
 
-**SymPy** (experimental) is free and open source. Quod installs it into its own private environment when you choose **Set Up SymPy…** in Settings. It needs Python 3.9 or later, which the Xcode command line tools include. It covers less than Wolfram, so more steps come back as Could Not Check. If SymPy says that a step does not hold, look at the discrepancy it shows before you trust it.
+**SymPy** (experimental) is free and open source. Quod installs it into a private environment when you choose **Set Up SymPy…** in Settings. It needs Python 3.9 or later, which the Xcode command line tools include. It covers fewer rules than Wolfram, so more steps return Could Not Check. If SymPy reports Does Not Hold, inspect the discrepancy it shows before trusting the verdict.
 
-#### Installing and activating Wolfram Engine
+### Installing and activating Wolfram Engine
 
 If you do not already have Mathematica installed, you can set up the free **Wolfram Engine for Developers** license:
 
@@ -146,21 +132,21 @@ If you do not already have Mathematica installed, you can set up the free **Wolf
    wolframscript -code "2 + 2"
    ```
 
-   It should print `4`. Quod will detect the installed kernel automatically.
+   It should print `4`. Quod detects the installed kernel automatically.
 
 ## Privacy
 
-Quod says what it sends, and to whom, before your first check with each provider.
+Quod explains what it sends, and to whom, before your first check with each provider.
 
-**Sent to your chosen AI provider on each check or plot:** your selection, the paper's text, images of relevant pages, and the definitions and assumptions that Quod remembers from your earlier checks and plots of that paper, including those you confirmed. If no backing paper is found, a screenshot of the window is sent instead, and the result says so. A check of the clipboard sends no screenshot. It sends the paper in the frontmost window only if the copied text is found in it, or if you say so when Quod asks. Do not use Quod on unpublished manuscripts or confidential documents you are not permitted to share with that provider.
+**Sent to your chosen AI provider on each check or plot:** your selection, the paper's text, images of relevant pages, and the definitions and assumptions that Quod remembers from your earlier checks and plots of that paper (including ones you confirmed). If no backing paper is found, a screenshot of the window is sent instead, and the result says so. Clipboard checks send no screenshot; they send the frontmost window's paper only if the copied text is found in it, or if you approve the prompt. Do not use Quod on unpublished manuscripts or confidential documents you are not permitted to share with that provider.
 
 **Stored locally on your Mac:**
 
 - Your last 100 checks and plots (with selection thumbnails) in `~/Library/Application Support/Quod`, clearable from the History window.
-- Paper Memory: definitions and assumptions for each paper, found in it or confirmed by you. You can see and delete them in Settings. Quod sends them only with the paper they belong to. If it can read only the text of a window, it can not be sure which document that is, so it reuses only what it finds in that text again, and not what you confirmed.
+- Paper Memory: definitions and assumptions for each paper, either found in the paper or confirmed by you. You can view and delete entries from **Paper Memory…** in the menu bar or in Settings. Quod sends them only with the paper they belong to. When Quod can read only window text and cannot confirm which document is open, it reuses only quote-matched entries and skips entries you confirmed manually.
 - Your API key, if used, in the macOS Keychain.
 
-The math runs on your Mac in a macOS sandbox. SymPy has no network access. Wolfram can not reach the internet, but it can reach other programs on your Mac through localhost, which it needs to draw plots. Neither engine can change your files in the home folder or read folders such as Documents, Mail and the keychains. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#what-the-sandboxes-allow) lists exactly what they can do.
+The math runs on your Mac inside a macOS sandbox. SymPy has no network access. Wolfram cannot reach the internet, though it can reach localhost on your Mac, which it needs to draw plots. Neither engine can modify files in your home folder or read private folders such as Documents, Mail, and the keychains. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#what-the-sandboxes-allow) lists exactly what each sandbox allows.
 
 Quod has no backend server and collects no telemetry.
 
