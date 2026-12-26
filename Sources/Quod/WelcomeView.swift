@@ -194,7 +194,7 @@ struct WelcomeView: View {
             .accessibilityLabel("Read with")
             if model.provider.needsKey {
                 HStack {
-                    SecureField("API key", text: $key, prompt: Text("Paste your API key")).labelsHidden().textFieldStyle(.roundedBorder).onSubmit(save)
+                    SecureField("API key", text: $key, prompt: Text("Paste your API key")).labelsHidden().textFieldStyle(.roundedBorder).onSubmit(save).accessibilityLabel("API key")
                     Button("Save", action: save).disabled(key.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
                 if !model.keyProblem.isEmpty { problem(model.keyProblem) }
