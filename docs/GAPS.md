@@ -17,7 +17,7 @@ What is missing or weak in Quod, and what has to be done about it before each st
 | Setup | | | |
 | Checking | | | |
 | Reading | | P1, P2, P3, P4, P5 | |
-| Distribution | | D6, D12 | |
+| Distribution | | D12 | |
 | App | | A4 | A5 |
 | Documentation | | | |
 
@@ -85,8 +85,7 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 - [x] **D1. The GitHub repository is private,** so `git clone` in the README fails for everyone else. The history holds no API keys or private keys in the formats searched for. Now public, accessible without an account, and private vulnerability reporting is enabled in its settings.
 - [x] **D3. The app's identifier was a placeholder.** It is now `io.github.kombuchameister.quod`.
 - [x] **D4. It was not said that Quod is for Apple silicon.** The README now says so, and that Intel Macs are not tested.
-- [ ] **D6. The tests have not yet run on GitHub.** `.github/workflows/tests.yml` starts them on every push, with SymPy on Python 3.9 and 3.13. None has started so far: GitHub first had too few Macs, and since 2026-12-25 it refuses because of the account's payments or spending limit. That has to be settled under Billing & plans. Public repositories are not charged for these runs. A rehearsal on this Mac, without Wolfram and on Python 3.9, passes.
-  *Done when:* they have passed on GitHub.
+- [x] **D6. The tests had not yet run on GitHub.** They now pass there on every push that changes more than the README or `docs`, with SymPy on Python 3.9 and 3.13. Both jobs use macOS 26, because GitHub never had a Mac with macOS 15 free. The tests that need Wolfram are left out there. (`cb12558`)
 - [x] **D7. There was no way to learn of a new version.** The README now says how to update and how to follow releases on GitHub.
 - [x] **D8. The engines' sandbox uses `sandbox-exec`,** which Apple has marked as deprecated. There is now a [tested plan](ARCHITECTURE.md#if-macos-drops-sandbox-exec) for replacing it. If the tool is missing, Quod says so and runs nothing.
 - [x] **D9. Every commit shows the author's email address.** Decided: it stays, and the history is not rewritten.
