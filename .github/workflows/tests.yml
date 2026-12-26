@@ -1,8 +1,11 @@
 name: Tests
 
+# A change to the README or the documents alone starts no run, and so replaces none.
 on:
   push:
+    paths-ignore: [README.md, "docs/**"]
   pull_request:
+    paths-ignore: [README.md, "docs/**"]
 
 # A newer push to the same branch replaces the run of the one before.
 concurrency:
