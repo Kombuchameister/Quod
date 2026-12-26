@@ -81,7 +81,9 @@ final class SendingTests: XCTestCase {
             XCTAssertEqual(asked, 0, "The user agreed before the selection was made")
             (check.report, plot.report) = (report(), plotReport())
             XCTAssertTrue(check.canDetachPDF && plot.canDetachPDF)
-            for (index, act) in [{ check.attachPDF(file) }, { check.detachPDF() }, { plot.attachPDF(file) }, { plot.detachPDF() }, { check.again() }, { plot.again() }].enumerated() {
+            // Xcode 26 can not work out the type of this list by itself.
+            let actions: [@MainActor () -> Void] = [{ check.attachPDF(file) }, { check.detachPDF() }, { plot.attachPDF(file) }, { plot.detachPDF() }, { check.again() }, { plot.again() }]
+            for (index, act) in actions.enumerated() {
                 (check.report, plot.report) = (report(), plotReport())
                 let before = log.all.count
                 act()
