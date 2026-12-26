@@ -17,7 +17,7 @@ What is missing or weak in Quod, and what has to be done about it before each st
 | Setup | | | |
 | Checking | | | |
 | Reading | | P1, P2, P3, P4, P5 | |
-| Distribution | D1 | D6 | |
+| Distribution | D1 | D6, D12 | |
 | App | | A4 | A5 |
 | Documentation | | | |
 
@@ -62,6 +62,7 @@ Recorded answers for 21 equations from papers, checked again without a model. A 
 - [x] **C15. The figures could hide a missing trial.** `Scripts/papers.py` counted the false steps it planned, not those that were tried, and a side that is zero in disguise did not change. Every step is now followed by its number. Steps that were not run, came back without a verdict, did not change or have no false version are counted on their own, and the totals must add up. The counts of a full run are in [benchmark.json](benchmark.json), with the revision, the engine and the instructions the model had. (`3a778d3`)
 - [x] **C16. Text in a formula was run as Python code with SymPy.** SymPy evaluates text that its functions are given, so text that a paper got the model to write into a formula ran in the sandbox, and also in the exported script, which has no sandbox. Text that is no plain name is now refused before SymPy gets it. An older way to write scripts, which copied the model's code, is gone. (`99be196`)
 - [x] **C17. The false steps were of one kind.** They were all off by a constant factor or had a comparison turned round. `Scripts/papers.py` now also gives each recorded step a wrong sign, wrong limits or the other branch of a root, where it has one. Wolfram calls 26 of 40 wrong signs and 4 of 8 wrong limits wrong, and SymPy 16 and 1. The rest is left open, and none passes. The papers have only one step with a root, and both engines catch the wrong branch there. So there are also 36 textbook identities, 12 for each of these three kinds, in `Scripts/textbook.json`. They were written before either engine saw them. Wolfram calls 35 of the false versions wrong and SymPy 33, and none passes. No true one is called wrong. (`654d5b0`)
+- [x] **C18. X and x counted as the same symbol.** Looking up a quote ignored case, so "x > 0" was found where the paper says "X > 0", and what relied on it was Verified. The same went for the question whether copied text comes from the document in front. A symbol now has to have the same case. Only ordinary words may begin with a capital in one place and not in the other. All 104 quotes in the recorded answers are still found. (`4794e9f`)
 
 ## Reading the page
 
@@ -85,13 +86,15 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
   *Done when:* the repository is public, a clone without an account builds, and private vulnerability reporting is switched on in its settings, since `SECURITY.md` relies on it.
 - [x] **D3. The app's identifier was a placeholder.** It is now `io.github.kombuchameister.quod`.
 - [x] **D4. It was not said that Quod is for Apple silicon.** The README now says so, and that Intel Macs are not tested.
-- [ ] **D6. The tests have not yet run on GitHub.** `.github/workflows/tests.yml` starts them on every push, with SymPy on Python 3.9 and 3.13. The first two tries on 2026-12-25 got no Mac from GitHub, which had too few. A rehearsal on this Mac, without Wolfram and on Python 3.9, passes.
+- [ ] **D6. The tests have not yet run on GitHub.** `.github/workflows/tests.yml` starts them on every push, with SymPy on Python 3.9 and 3.13. None has started so far: GitHub first had too few Macs, and since 2026-12-25 it refuses because of the account's payments or spending limit. That has to be settled under Billing & plans. Public repositories are not charged for these runs. A rehearsal on this Mac, without Wolfram and on Python 3.9, passes.
   *Done when:* they have passed on GitHub.
 - [x] **D7. There was no way to learn of a new version.** The README now says how to update and how to follow releases on GitHub.
 - [x] **D8. The engines' sandbox uses `sandbox-exec`,** which Apple has marked as deprecated. There is now a [tested plan](ARCHITECTURE.md#if-macos-drops-sandbox-exec) for replacing it. If the tool is missing, Quod says so and runs nothing.
 - [x] **D9. Every commit shows the author's email address.** Decided: it stays, and the history is not rewritten.
 - [x] **D10. Wolfram's sandbox was wider than the documents said.** The kernel could write to most of `~/Library`, including Quod's own folder, and functions such as `CopyDirectory` were not refused by name. It can now write only to its own temporary folder, to `/tmp/MathLink` and to one scratch folder of Wolfram, and many more functions are refused. Wolfram 15.0 and Mathematica 13.2 still start, find their license and draw. What stays open is listed in [ARCHITECTURE.md](ARCHITECTURE.md#what-the-sandboxes-allow). (`3ddce6c`)
 - [x] **D11. Wolfram can reach other programs on this Mac.** Decided: it stays. Wolfram draws plots through a second program, which it talks to over localhost, and the sandbox can not tell that program from others. The functions that open connections are refused by name, but that list may miss one. The README and [ARCHITECTURE.md](ARCHITECTURE.md#what-the-sandboxes-allow) say so. SymPy has no network at all.
+- [ ] **D12. Wolfram's kernel listens on all of this Mac's addresses while it draws.** The sandbox allows only localhost, but macOS counts the Mac's own addresses in the network as that. It is not known whether another computer could connect. Asking Wolfram to use 127.0.0.1 only had no effect.
+  *Done when:* a try from another computer has shown that it can not connect, or the profile prevents it.
 
 ## App
 
@@ -114,6 +117,9 @@ These need a model, so each run uses a plan or an API key. Agree on the number o
 - [x] **A15. A PDF attached to a clipboard result could be tied to an unrelated window.** It is now used for that result only, and **Remove and Check Again** goes back to what the result had before. The same goes for a result opened from History. For a selection on the screen, the PDF is still remembered for its window. (`aba8ce3`)
 - [x] **A16. Quod found no paper in Firefox.** Firefox shows other apps its page only while one of them asks for it. Quod now asks while it looks for the paper, and then takes this back, unless VoiceOver or another app had asked before. Local PDFs, a paper on arXiv and an ordinary web page were found, with several tabs and two windows, and right after Firefox started. Other browsers with Firefox's engine, such as Zen, are treated the same way but were not tried. (`e3b12b9`)
 - [x] **A17. A picture of the screen that macOS never delivers held up a check forever.** This happens when two programs take pictures at the same moment, and lasts until one of them quits. A check or plot now ends after 8 seconds and says to quit Quod and open it again. If only the picture of the window is missing, Quod goes on without it. Tried with two programs that blocked each other. (`0576e4b`)
+- [x] **A18. Paper Memory could mix up two documents.** Web addresses that differ only after the `#`, and windows with the same title, counted as one document. What was remembered from one could be sent with the other, and what the user confirmed for one was taken as confirmed for the other. Addresses such as `#/document/A` are now kept apart. Besides, a remembered quote is used, and sent, only if it stands in the document at hand. What the user confirmed is reused only for a file or a PDF, not where just the text of a window could be read. A file is still known by its path, so another PDF saved under the same name takes over what was confirmed. (`977895d`)
+- [x] **A19. It was not said that remembered definitions are sent.** The notice before the first check, Settings and the README now say so. Whoever agreed to the notice before is not asked again. (`977895d`)
+- [x] **A20. A plot with Wolfram sometimes hung until its time was over.** Wolfram's kernel locked up with the program that draws for it, in 4 of about 80 tries. It is a fault in Wolfram 15.0 that Quod can not prevent. Quod now notices it after ten seconds, starts a new kernel and draws again, and says so if that locks up too. (`b91fcb6`)
 
 ## Documentation
 

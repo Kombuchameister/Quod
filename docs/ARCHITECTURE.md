@@ -33,6 +33,8 @@ These files are in `Sources/QuodCore/Resources`. The model always writes Wolfram
 
 A worker stays ready between checks and stops after a few minutes without work. If it says nothing until its time limit is over, it is ended and the next check gets a new one. It runs under `sandbox-exec`.
 
+Now and then the kernel of Wolfram 15.0 locks up while it starts or uses its front end to draw. It then waits for a lock of its own, so its time limit does not end it. Quod takes it for locked up when both programs have used almost no processor time for ten seconds, replaces it and runs the job once more (`Subprocess.Stall`).
+
 ### What the sandboxes allow
 
 | | Wolfram | SymPy |
@@ -43,7 +45,7 @@ A worker stays ready between checks and stops after a few minutes without work. 
 
 The private folders are Documents, Desktop, Downloads, Pictures, Mail, Messages, Safari, the keychains, iCloud Drive, the data of sandboxed apps, and a few that hold keys or sign-ins, such as `~/.ssh`. They are listed in the two profiles.
 
-Wolfram's kernel draws pictures through a second program, its front end, and talks to it through localhost and `/tmp/MathLink`. The profile can not tell the front end from other programs, so the kernel could also reach a server that you run on this Mac. Checking the license takes neither writing nor a network.
+Wolfram's kernel draws pictures through a second program, its front end, and talks to it through localhost and `/tmp/MathLink`. The profile can not tell the front end from other programs, so the kernel could also reach a server that you run on this Mac. While a picture is drawn, the kernel also listens for its front end on all of this Mac's addresses, not only on localhost ([D12](GAPS.md#distribution)). Checking the license takes neither writing nor a network.
 
 Before Wolfram code runs, `worker.wl` also refuses it by name if it uses functions that reach files, programs, connections or other kernels, or that run code held in text. That list is a second barrier and may miss something. The sandbox is what limits the damage.
 
@@ -65,6 +67,8 @@ The Python scripts must run on Python 3.9, the version in Apple's command line t
 ## What is stored
 
 Everything is in `~/Library/Application Support/Quod`: the history (`History`), remembered definitions for each paper (`Glossary`), links to attached PDFs (`PaperFinder`), and SymPy's Python environment. API keys are in the keychain, and settings in the app's preferences.
+
+Remembered definitions are filed under the paper's path or address, but an address or a window title can stand for several documents. So before anything is reused, and sent, `GlossaryStore.entries(usableWith:)` looks for its quote in the paper at hand. What the user confirmed has no such quote, and is reused only for a file or a PDF.
 
 ## Tests
 
